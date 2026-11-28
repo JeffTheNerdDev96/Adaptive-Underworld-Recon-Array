@@ -1,0 +1,68 @@
+// ==============================================================================
+// Adaptive Underworld Recon Array (A.U.R.A.) — Rust Edition
+// Copyright (C) 2026 JeffTheNerdDev96
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// ==============================================================================
+//
+// Decoupled typed event bus connecting all 10 tactical subsystems and UI.
+// Zero AI / LLM events.
+
+use crossbeam_channel::{unbounded, Receiver, Sender};
+
+#[derive(Debug, Clone)]
+pub enum AppEvent {
+    PilotLocationChanged {
+        system_name: String,
+        system_id: Option<i64>,
+    },
+    IntelThreatDetected {
+        system_name: String,
+        threat_level: String,
+        hops: Option<usize>,
+        summary: String,
+    },
+    FocusSystemOnMap {
+        system_name: String,
+    },
+    ImportEftToFitting {
+        eft_text: String,
+    },
+    XmppPingReceived {
+        urgency: String,
+        sender: String,
+        body: String,
+    },
+    StatusMessage(String),
+}
+
+#[derive(Clone)]
+pub struct EventBus {
+    tx: Sender<AppEvent>,
+    rx: Receiver<AppEvent>,
+}
+
+impl Default for EventBus {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EventBus {
+    pub fn new() -> Self {
+        let (tx, rx) = unbounded();
+        Self { tx, rx }
+    }
+
+    pub fn publish(&self, event: AppEvent) {
+        let _ = self.tx.send(event);
+    }
+
+    pub fn drain(&self) -> Vec<AppEvent> {
+        let mut events = Vec::new();
+        while let Ok(ev) = self.rx.try_recv() {
+            events.push(ev);
+        }
+        events
+    }
+}

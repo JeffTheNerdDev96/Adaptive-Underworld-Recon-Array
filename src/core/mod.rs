@@ -1,0 +1,12 @@
+// ==============================================================================
+// Adaptive Underworld Recon Array (A.U.R.A.) — Rust Edition
+// Copyright (C) 2026 JeffTheNerdDev96
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// ==============================================================================
+
+pub mod config;
+pub mod eve_data;
+pub mod events;
+pub mod input_safety;
+pub mod version;
