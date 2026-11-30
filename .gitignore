@@ -18,5 +18,8 @@ desktop.ini
 *.swo
 *~
 
+# Local dev tooling, screenshot scripts & artifacts
+tools/
+
 # Local AI agent working directories
 .agents/

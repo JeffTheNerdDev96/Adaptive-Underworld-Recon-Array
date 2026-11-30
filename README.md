@@ -45,28 +45,28 @@ User operations: [USER_GUIDE.md](USER_GUIDE.md). Code internals & architecture: 
 
 ## Screenshots
 
-Operations captions live in [USER_GUIDE.md](USER_GUIDE.md). Tab order matches the app *(visual layout reference shared with the v1.0-beta Angel Cartel UI; the Standard Edition omits the `A.U.R.A. Chat` tab and all `Ask A.U.R.A.` AI buttons)*:
+Operations captions live in [USER_GUIDE.md](USER_GUIDE.md). Tab order matches the **Standard Edition** native Rust desktop application (10 tabs, zero AI):
 
 <table>
 <tr>
-<td align="center"><b>Live Intel Radar</b><br><img src="docs/assets/live-intel-radar-v1.0-beta.png" alt="Live Intel Radar" width="420"></td>
-<td align="center"><b>Combat Threat HUD</b><br><img src="docs/assets/combat-hud-v1.0-beta.png" alt="Combat Threat HUD" width="420"></td>
+<td align="center"><b>Live Intel Radar</b><br><img src="docs/assets/live-intel-radar.png" alt="Live Intel Radar" width="420"></td>
+<td align="center"><b>Combat Threat HUD</b><br><img src="docs/assets/combat-hud.png" alt="Combat Threat HUD" width="420"></td>
 </tr>
 <tr>
-<td align="center"><b>D-Scan</b><br><img src="docs/assets/dscan-tool-v1.0-beta.png" alt="D-Scan" width="420"></td>
-<td align="center"><b>Composition</b><br><img src="docs/assets/comp-tool-v1.0-beta.png" alt="Composition" width="420"></td>
+<td align="center"><b>D-Scan</b><br><img src="docs/assets/dscan-tool.png" alt="D-Scan" width="420"></td>
+<td align="center"><b>Composition</b><br><img src="docs/assets/comp-tool.png" alt="Composition" width="420"></td>
 </tr>
 <tr>
-<td align="center"><b>Map</b><br><img src="docs/assets/map-tool-v1.0-beta.png" alt="Map" width="420"></td>
-<td align="center"><b>Anokis</b><br><img src="docs/assets/wh-tool-v1.0-beta.png" alt="Anokis" width="420"></td>
+<td align="center"><b>Map</b><br><img src="docs/assets/map-tool.png" alt="Map" width="420"></td>
+<td align="center"><b>Anokis</b><br><img src="docs/assets/wh-tool.png" alt="Anokis" width="420"></td>
 </tr>
 <tr>
-<td align="center"><b>Utilities</b><br><img src="docs/assets/utilities-tool-v1.0-beta.png" alt="Utilities" width="420"></td>
-<td align="center"><b>Fitting</b><br><img src="docs/assets/fitting-tool-v1.0-beta.png" alt="Fitting" width="420"></td>
+<td align="center"><b>Utilities</b><br><img src="docs/assets/utilities-tool.png" alt="Utilities" width="420"></td>
+<td align="center"><b>Fitting</b><br><img src="docs/assets/fitting-tool.png" alt="Fitting" width="420"></td>
 </tr>
 <tr>
-<td align="center"><b>XMPP</b><br><img src="docs/assets/xmpp-tool-v1.0-beta.png" alt="XMPP" width="420"></td>
-<td align="center"><b>VOIP</b><br><img src="docs/assets/voip-tool-v1.0-beta.png" alt="VOIP" width="420"></td>
+<td align="center"><b>XMPP</b><br><img src="docs/assets/xmpp-tool.png" alt="XMPP" width="420"></td>
+<td align="center"><b>VOIP</b><br><img src="docs/assets/voip-tool.png" alt="VOIP" width="420"></td>
 </tr>
 </table>
 
