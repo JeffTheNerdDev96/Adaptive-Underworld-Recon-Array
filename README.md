@@ -1,8 +1,8 @@
 # Adaptive Underworld Recon Array (A.U.R.A.)
 
-**v1.0.0** — **Adaptive Underworld Recon Array is your all-in-one EVE Online tool. This is the main edition: an offline-first tactical companion with zero ESI calls and no AI or local models.**
+**v1.0.0** — **Adaptive Underworld Recon Array is your all-in-one EVE Online tool. This is the standard edition: an offline-first tactical companion with zero ESI calls and no AI or local models.**
 
-> **Project Identity Notice:** This repository (`Adaptive-Underworld-Recon-Array`) is the **main edition** of the A.U.R.A. project — built in native **Rust** (`eframe`/`egui`) with **all AI-based features, code, and tabs removed**. It is the same project as the separate Python/PyQt6 edition ([A.U.R.A-eve-tool](https://github.com/JeffTheNerdDev96/A.U.R.A-eve-tool)), simply written in Rust without any AI/LLM copilot features. Every tactical, mapping, fitting, industrial, XMPP, and Mumble VOIP feature is preserved.
+> **Project Identity Notice:** This repository (`Adaptive-Underworld-Recon-Array`) is the **standard edition** of the A.U.R.A. project — built in native **Rust** (`eframe`/`egui`) with **all AI-based features, code, and tabs removed**. It is the same project as the separate Python/PyQt6 edition ([A.U.R.A-eve-tool](https://github.com/JeffTheNerdDev96/A.U.R.A-eve-tool)), simply written in Rust without any AI/LLM copilot features. Every tactical, mapping, fitting, industrial, XMPP, and Mumble VOIP feature is preserved.
 
 Designed with a 100% **No-ESI, No-AI, offline-first** architecture: A.U.R.A. operates via local log tailing, clipboard parsing, and embedded offline SDE Dogma & market datasets, with optional opt-in TLS network connectivity for Alliance XMPP communications and Mumble voice comms. No cloud telemetry. Zero ESI calls. Zero AI/LLM runtimes or models.
 
@@ -12,7 +12,7 @@ Designed with a 100% **No-ESI, No-AI, offline-first** architecture: A.U.R.A. ope
 
 ## Edition Comparison (`Adaptive-Underworld-Recon-Array` vs. `A.U.R.A-eve-tool`)
 
-| Aspect | Main Edition (`Adaptive-Underworld-Recon-Array`) | Python / AI Edition (`A.U.R.A-eve-tool`) |
+| Aspect | Standard Edition (`Adaptive-Underworld-Recon-Array`) | Python / AI Edition (`A.U.R.A-eve-tool`) |
 |---|---|---|
 | **Language & UI** | Native Rust + `eframe`/`egui` (single self-contained executable) | Python 3.12 + PyQt6 |
 | **AI / Local Models** | **None** — zero AI code, zero local models, zero AI tabs | Bundled Phi-4 Mini (`llama.cpp`), `A.U.R.A. Chat` tab, "Ask A.U.R.A." handovers, OCR/LLM ingestion |

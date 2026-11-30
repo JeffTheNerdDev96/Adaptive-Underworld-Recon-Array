@@ -94,7 +94,7 @@ impl WormholeChain {
         let data = &eve_data().wormhole;
         if let Some(canon) = data.canonical_wh_systems.get(&key) {
             return (
-                canon.wh_class.clone(),
+                canon.class_label(),
                 canon.effect.clone(),
                 canon.statics.clone(),
             );

@@ -105,11 +105,16 @@ pub fn appraise_cargo(raw_text: &str) -> ValuationReport {
     }
 
     // Recommend smallest hauler that fits total_m3
-    let mut haulers: Vec<(&String, &f64)> = data.market.hauler_capacities.iter().collect();
-    haulers.sort_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal));
+    let mut haulers: Vec<(&String, f64)> = data
+        .market
+        .hauler_capacities
+        .iter()
+        .map(|(n, c)| (n, *c))
+        .collect();
+    haulers.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
     report.recommended_hauler = haulers
         .iter()
-        .find(|(_, cap)| **cap >= report.total_m3)
+        .find(|(_, cap)| *cap >= report.total_m3)
         .map(|(name, cap)| format!("{} ({:.0} m³)", name, cap))
         .unwrap_or_else(|| "Multiple Freighter Loads".to_string());
 

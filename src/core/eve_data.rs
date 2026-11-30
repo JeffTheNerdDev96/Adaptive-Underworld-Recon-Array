@@ -196,7 +196,7 @@ pub struct MarketDataset {
     #[serde(rename = "BASELINE_ITEM_PRICES")]
     pub baseline_item_prices: HashMap<String, Value>,
     #[serde(rename = "HAULER_CAPACITIES")]
-    pub hauler_capacities: HashMap<String, f64>,
+    pub hauler_capacities: Vec<(String, f64)>,
 }
 
 // ============================================================================
@@ -243,13 +243,23 @@ pub struct WeatherPhenomenon {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct CanonicalWhSystem {
     #[serde(rename = "class")]
-    pub wh_class: String,
+    pub wh_class: Value,
     #[serde(default)]
     pub statics: Vec<String>,
-    #[serde(default)]
+    #[serde(alias = "weather", default)]
     pub effect: Option<String>,
     #[serde(default)]
     pub region: String,
+}
+
+impl CanonicalWhSystem {
+    pub fn class_label(&self) -> String {
+        match &self.wh_class {
+            Value::Number(n) => format!("C{}", n),
+            Value::String(s) => s.clone(),
+            _ => "J-Space".to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
