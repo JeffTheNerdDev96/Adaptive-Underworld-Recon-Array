@@ -1,5 +1,5 @@
 // ==============================================================================
-// Adaptive Underworld Recon Array (A.U.R.A.) — Rust Edition
+// Adaptive Underworld Recon Array (A.U.R.A.) — Standard Edition
 // Copyright (C) 2026 JeffTheNerdDev96
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
@@ -13,15 +13,62 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChannelFilterMode {
+    IntelChannels,
+    CustomKeywords,
+    AllChannels,
+    AllianceOnly,
+    CorpOnly,
+    LocalOnly,
+}
+
+impl Default for ChannelFilterMode {
+    fn default() -> Self {
+        Self::IntelChannels
+    }
+}
+
+impl ChannelFilterMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            ChannelFilterMode::IntelChannels => "Intel Channels (*.intel, *.imperium, *.horde, etc.)",
+            ChannelFilterMode::CustomKeywords => "Custom Channel Keywords...",
+            ChannelFilterMode::AllChannels => "All Channels",
+            ChannelFilterMode::AllianceOnly => "Alliance Only",
+            ChannelFilterMode::CorpOnly => "Corp Only",
+            ChannelFilterMode::LocalOnly => "Local Only",
+        }
+    }
+
+    pub const ALL: [ChannelFilterMode; 6] = [
+        ChannelFilterMode::IntelChannels,
+        ChannelFilterMode::CustomKeywords,
+        ChannelFilterMode::AllChannels,
+        ChannelFilterMode::AllianceOnly,
+        ChannelFilterMode::CorpOnly,
+        ChannelFilterMode::LocalOnly,
+    ];
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub eve_logs_dir: String,
     pub pilot_name: String,
+    pub monitored_character: String,
     pub current_system: String,
     pub intel_channels: Vec<String>,
+    pub channel_filter_mode: ChannelFilterMode,
+    pub custom_intel_channels: String,
+    pub max_multibox_clients: usize,
     pub alert_max_hops: usize,
     pub alert_sound_enabled: bool,
+    pub desktop_alerts_enabled: bool,
+    pub alert_min_level: String,
+    pub alert_debounce_sec: u64,
+    pub feed_in_range_only: bool,
+    pub feed_hide_system_clears: bool,
     pub intel_ttl_minutes: u64,
     pub map_max_hops: usize,
     pub avoided_systems: Vec<String>,
@@ -34,13 +81,19 @@ impl Default for AppConfig {
         Self {
             eve_logs_dir: default_logs,
             pilot_name: String::new(),
+            monitored_character: "Auto".to_string(),
             current_system: "Jita".to_string(),
-            intel_channels: vec![
-                "Intel".to_string(),
-                "Local".to_string(),
-            ],
+            intel_channels: vec!["Intel".to_string(), "Local".to_string()],
+            channel_filter_mode: ChannelFilterMode::IntelChannels,
+            custom_intel_channels: "imperium, delve, horde, frt, winter, init, brave, snuff, standing".to_string(),
+            max_multibox_clients: 4,
             alert_max_hops: 5,
             alert_sound_enabled: true,
+            desktop_alerts_enabled: true,
+            alert_min_level: "ELEVATED".to_string(),
+            alert_debounce_sec: 20,
+            feed_in_range_only: false,
+            feed_hide_system_clears: false,
             intel_ttl_minutes: 15,
             map_max_hops: 3,
             avoided_systems: Vec::new(),
@@ -49,8 +102,47 @@ impl Default for AppConfig {
     }
 }
 
+impl AppConfig {
+    /// Resolve active channel keywords based on the selected `ChannelFilterMode`.
+    pub fn effective_channel_keywords(&self) -> Vec<String> {
+        match self.channel_filter_mode {
+            ChannelFilterMode::AllChannels => Vec::new(),
+            ChannelFilterMode::LocalOnly => vec!["local".to_string()],
+            ChannelFilterMode::AllianceOnly => vec!["alliance".to_string()],
+            ChannelFilterMode::CorpOnly => vec!["corp".to_string()],
+            ChannelFilterMode::IntelChannels => {
+                let mut kws = vec![
+                    "intel".to_string(),
+                    "imperium".to_string(),
+                    "delve".to_string(),
+                    "horde".to_string(),
+                    "frt".to_string(),
+                    "winter".to_string(),
+                    "init".to_string(),
+                    "brave".to_string(),
+                    "snuff".to_string(),
+                    "standing".to_string(),
+                ];
+                for extra in self.custom_intel_channels.split(',') {
+                    let t = extra.trim().to_lowercase();
+                    if !t.is_empty() && !kws.contains(&t) {
+                        kws.push(t);
+                    }
+                }
+                kws
+            }
+            ChannelFilterMode::CustomKeywords => self
+                .custom_intel_channels
+                .split(',')
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect(),
+        }
+    }
+}
+
 pub fn config_file_path() -> PathBuf {
-    if let Some(proj) = directories::ProjectDirs::from("com", "JeffTheNerdDev96", "AURA-Rust") {
+    if let Some(proj) = directories::ProjectDirs::from("com", "JeffTheNerdDev96", "AURA") {
         let dir = proj.config_dir();
         let _ = fs::create_dir_all(dir);
         return dir.join("aura_config.json");
@@ -65,10 +157,31 @@ pub fn detect_eve_logs_dir() -> Option<String> {
             if eve_logs.is_dir() {
                 return Some(eve_logs.to_string_lossy().into_owned());
             }
-            return Some(eve_logs.to_string_lossy().into_owned());
+        }
+        // Cross-platform fallback: Steam Proton / Flatpak / Lutris / Wine on Linux
+        let home = user_dirs.home_dir();
+        let proton_candidates = [
+            home.join(".local/share/Steam/steamapps/compatdata/8500/pfx/drive_c/users/steamuser/Documents/EVE/logs"),
+            home.join(".steam/steam/steamapps/compatdata/8500/pfx/drive_c/users/steamuser/Documents/EVE/logs"),
+            home.join(".var/app/com.valvesoftware.Steam/data/Steam/steamapps/compatdata/8500/pfx/drive_c/users/steamuser/Documents/EVE/logs"),
+            home.join("Games/eve-online/drive_c/users").join(whoami_fallback()).join("Documents/EVE/logs"),
+        ];
+        for cand in proton_candidates {
+            if cand.is_dir() {
+                return Some(cand.to_string_lossy().into_owned());
+            }
+        }
+        if let Some(docs) = user_dirs.document_dir() {
+            return Some(docs.join("EVE").join("logs").to_string_lossy().into_owned());
         }
     }
     None
+}
+
+fn whoami_fallback() -> String {
+    std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_else(|_| "steamuser".to_string())
 }
 
 impl AppConfig {

@@ -1,6 +1,6 @@
 # A.U.R.A. — Developer Guide
 
-**Adaptive Underworld Recon Array (A.U.R.A.)** is your all-in-one EVE Online tool. This repository is the **main edition**: a native Rust (`eframe`/`egui`), offline-first tactical companion with zero ESI calls and no AI or local models. It is the same project as the Python/PyQt6 edition ([A.U.R.A-eve-tool](https://github.com/JeffTheNerdDev96/A.U.R.A-eve-tool)), built in Rust with all AI/LLM subsystems, dependencies, and UI tabs removed.
+**Adaptive Underworld Recon Array (A.U.R.A.)** is your all-in-one EVE Online tool. This repository is the **standard edition**: the base native Rust (`eframe`/`egui`), offline-first tactical companion with zero ESI calls and no extra AI enhancements or local models. It is the same project as the Python/PyQt6 edition ([A.U.R.A-eve-tool](https://github.com/JeffTheNerdDev96/A.U.R.A-eve-tool)), built in Rust with all AI/LLM subsystems, dependencies, and UI tabs removed.
 
 ## Architecture Overview
 

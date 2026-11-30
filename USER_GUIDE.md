@@ -1,6 +1,6 @@
 # A.U.R.A. — User Guide
 
-This guide covers daily operations for **Adaptive Underworld Recon Array (A.U.R.A.)** — your all-in-one EVE Online tool. This is the main edition: a native Rust, offline-first tactical companion with zero ESI calls and no AI or local models (the same project as the Python/AI edition at [A.U.R.A-eve-tool](https://github.com/JeffTheNerdDev96/A.U.R.A-eve-tool), in Rust with all AI features removed).
+This guide covers daily operations for **Adaptive Underworld Recon Array (A.U.R.A.)** — your all-in-one EVE Online tool. This is the **standard edition**: the base native Rust, offline-first tactical companion with zero ESI calls and no extra AI enhancements or local models (the same project as the Python/AI edition at [A.U.R.A-eve-tool](https://github.com/JeffTheNerdDev96/A.U.R.A-eve-tool), in Rust with all AI features removed).
 
 ## First-Time Setup
 

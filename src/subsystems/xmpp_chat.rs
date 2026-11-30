@@ -1,5 +1,5 @@
 // ==============================================================================
-// Adaptive Underworld Recon Array (A.U.R.A.) — Rust Edition
+// Adaptive Underworld Recon Array (A.U.R.A.) — Standard Edition
 // Copyright (C) 2026 JeffTheNerdDev96
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
@@ -121,6 +121,74 @@ fn extract_xml_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
     None
 }
 
+/// Reject XML stanzas containing DOCTYPE or ENTITY declarations (XXE hardening).
+pub fn contains_forbidden_xml_decl(xml: &str) -> bool {
+    let upper = xml.to_ascii_uppercase();
+    upper.contains("<!DOCTYPE") || upper.contains("<!ENTITY")
+}
+
+/// Depth-counted `<message ...>...</message>` extractor so nested `<message>`
+/// stanzas (XEP-0280 Message Carbons / XEP-0313 MAM) are never split at an inner tag.
+pub fn extract_next_message_stanza(accum: &mut String) -> Option<String> {
+    let start = accum.find("<message")?;
+    let bytes = accum.as_bytes();
+    let mut pos = start;
+    let mut depth = 0usize;
+
+    while pos < bytes.len() {
+        let rest = &accum[pos..];
+        let next_open = rest.find("<message").map(|i| pos + i);
+        let next_close = rest.find("</message>").map(|i| pos + i);
+
+        match (next_open, next_close) {
+            (Some(o), Some(c)) if o < c => {
+                // Verify tag boundary after "<message"
+                let after = bytes.get(o + 8).copied().unwrap_or(b' ');
+                if matches!(after, b' ' | b'>' | b'/' | b'\t' | b'\r' | b'\n') {
+                    // Check if self-closing `<message .../>`
+                    if let Some(gt_rel) = accum[o..].find('>') {
+                        let gt = o + gt_rel;
+                        let is_self_close = gt > o && bytes[gt - 1] == b'/';
+                        if !is_self_close {
+                            depth += 1;
+                        } else if depth == 0 {
+                            let stanza = accum[start..=gt].to_string();
+                            accum.drain(..=gt);
+                            return Some(stanza);
+                        }
+                        pos = gt + 1;
+                        continue;
+                    } else {
+                        return None; // Incomplete open tag
+                    }
+                }
+                pos = o + 8;
+            }
+            (_, Some(c)) => {
+                if depth > 0 {
+                    depth -= 1;
+                }
+                let end = c + "</message>".len();
+                if depth == 0 {
+                    let stanza = accum[start..end].to_string();
+                    accum.drain(..end);
+                    return Some(stanza);
+                }
+                pos = end;
+            }
+            _ => return None, // Wait for more bytes
+        }
+    }
+    None
+}
+
+/// RFC 6121 §2.1.6: Validate that an incoming roster push IQ `set` comes only
+/// from an empty `from` attribute or the client's own bare JID.
+pub fn is_authorized_roster_push(stanza: &str, own_bare_jid: &str) -> bool {
+    let from = extract_xml_attr(stanza, "from").unwrap_or("").trim();
+    from.is_empty() || from.eq_ignore_ascii_case(own_bare_jid.trim())
+}
+
 fn extract_xml_tag_body(xml: &str, tag: &str) -> Option<String> {
     let open = format!("<{}>", tag);
     let close = format!("</{}>", tag);
@@ -171,6 +239,7 @@ impl XmppService {
         mut password: String,
         host_override: String,
         port: u16,
+        direct_tls: bool,
         auto_rooms: Vec<String>,
     ) {
         self.disconnect();
@@ -181,7 +250,16 @@ impl XmppService {
         self.state = XmppConnectionState::Connecting;
 
         thread::spawn(move || {
-            let res = run_xmpp_session(&jid, &password, &host_override, port, &auto_rooms, &cmd_rx, &ev_tx);
+            let res = run_xmpp_session(
+                &jid,
+                &password,
+                &host_override,
+                port,
+                direct_tls,
+                &auto_rooms,
+                &cmd_rx,
+                &ev_tx,
+            );
             // Zeroize ephemeral password immediately on exit
             unsafe {
                 for b in password.as_bytes_mut() {
@@ -271,6 +349,7 @@ fn run_xmpp_session(
     password: &str,
     host_override: &str,
     port: u16,
+    direct_tls: bool,
     auto_rooms: &[String],
     cmd_rx: &Receiver<XmppCommand>,
     ev_tx: &Sender<XmppEvent>,
@@ -278,50 +357,61 @@ fn run_xmpp_session(
     let (user, domain) = jid
         .split_once('@')
         .ok_or_else(|| "Invalid JID format (expected user@domain)".to_string())?;
+    let bare_jid = format!("{}@{}", user, domain);
     let connect_host = if host_override.trim().is_empty() {
         domain
     } else {
         host_override.trim()
     };
 
+    // OPSEC: Do not log full pilot JID
     let _ = ev_tx.send(XmppEvent::SystemLog(format!(
-        "Connecting to {}:{} as {}@{}...",
-        connect_host, port, user, domain
+        "Connecting to {}:{} ({})...",
+        connect_host,
+        port,
+        if direct_tls { "Direct TLS" } else { "STARTTLS" }
     )));
 
     let mut tcp = TcpStream::connect((connect_host, port))
         .map_err(|e| format!("TCP connect failed: {}", e))?;
     tcp.set_read_timeout(Some(Duration::from_secs(10))).ok();
 
-    // 1. Initial XMPP stream open + STARTTLS negotiation
     let stream_open = format!(
         "<?xml version='1.0'?><stream:stream to='{}' xmlns='jabber:client' xmlns:stream='http://etherx.jabber.org/streams' version='1.0'>",
         xml_escape(domain)
     );
-    tcp.write_all(stream_open.as_bytes()).map_err(|e| e.to_string())?;
-
     let mut buf = [0u8; 4096];
-    let n = tcp.read(&mut buf).map_err(|e| format!("Read stream features failed: {}", e))?;
-    let initial = String::from_utf8_lossy(&buf[..n]);
-    if !initial.contains("starttls") {
-        return Err("Server did not advertise STARTTLS (plaintext login refused for OPSEC)".to_string());
-    }
 
-    tcp.write_all(b"<starttls xmlns='urn:ietf:params:xml:ns:xmpp-tls'/>")
-        .map_err(|e| e.to_string())?;
-    let n = tcp.read(&mut buf).map_err(|e| e.to_string())?;
-    let proceed = String::from_utf8_lossy(&buf[..n]);
-    if !proceed.contains("proceed") {
-        return Err("STARTTLS rejected by server".to_string());
-    }
+    // 1 & 2. Establish mandatory TLS (Direct TLS or STARTTLS) before SASL PLAIN
+    let mut tls = if direct_tls || port == 5223 {
+        let connector = TlsConnector::new().map_err(|e| format!("TLS init failed: {}", e))?;
+        connector
+            .connect(domain, tcp)
+            .map_err(|e| format!("Direct TLS handshake failed: {}", e))?
+    } else {
+        tcp.write_all(stream_open.as_bytes()).map_err(|e| e.to_string())?;
+        let n = tcp.read(&mut buf).map_err(|e| format!("Read stream features failed: {}", e))?;
+        let initial = String::from_utf8_lossy(&buf[..n]);
+        if contains_forbidden_xml_decl(&initial) {
+            return Err("Rejected XML DOCTYPE/ENTITY declaration from server".to_string());
+        }
+        if !initial.contains("starttls") {
+            return Err("Server did not advertise STARTTLS (plaintext login refused for OPSEC)".to_string());
+        }
+        tcp.write_all(b"<starttls xmlns='urn:ietf:params:xml:ns:xmpp-tls'/>")
+            .map_err(|e| e.to_string())?;
+        let n = tcp.read(&mut buf).map_err(|e| e.to_string())?;
+        let proceed = String::from_utf8_lossy(&buf[..n]);
+        if !proceed.contains("proceed") {
+            return Err("STARTTLS rejected by server".to_string());
+        }
+        let connector = TlsConnector::new().map_err(|e| format!("TLS init failed: {}", e))?;
+        connector
+            .connect(domain, tcp)
+            .map_err(|e| format!("TLS handshake failed: {}", e))?
+    };
 
-    // 2. Upgrade to TLS via native-tls (Windows SChannel / system roots)
-    let connector = TlsConnector::new().map_err(|e| format!("TLS init failed: {}", e))?;
-    let mut tls = connector
-        .connect(domain, tcp)
-        .map_err(|e| format!("TLS handshake failed: {}", e))?;
-
-    // 3. Re-open stream over TLS & SASL PLAIN auth
+    // 3. Re-open stream over TLS & SASL PLAIN auth (only ever over active TLS stream)
     tls.write_all(stream_open.as_bytes()).map_err(|e| e.to_string())?;
     let _ = tls.read(&mut buf).map_err(|e| e.to_string())?;
 
@@ -335,13 +425,14 @@ fn run_xmpp_session(
     let n = tls.read(&mut buf).map_err(|e| e.to_string())?;
     let auth_resp = String::from_utf8_lossy(&buf[..n]);
     if !auth_resp.contains("success") {
-        return Err("SASL authentication failed (check JID/password)".to_string());
+        // OPSEC: Redact JID from auth failure error
+        return Err("SASL authentication failed (credentials redacted)".to_string());
     }
 
     // 4. Re-open stream, bind resource, request roster, send initial presence
     tls.write_all(stream_open.as_bytes()).map_err(|e| e.to_string())?;
     let _ = tls.read(&mut buf).ok();
-    tls.write_all(b"<iq type='set' id='aura_bind'><bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'><resource>AURA-Rust</resource></bind></iq>")
+    tls.write_all(b"<iq type='set' id='aura_bind'><bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'><resource>AURA-Standard</resource></bind></iq>")
         .map_err(|e| e.to_string())?;
     let _ = tls.read(&mut buf).ok();
     tls.write_all(b"<iq type='get' id='aura_roster'><query xmlns='jabber:iq:roster'/></iq>")
@@ -402,31 +493,55 @@ fn run_xmpp_session(
         match tls.read(&mut buf) {
             Ok(0) => return Ok(()),
             Ok(n) => {
-                accum.push_str(&String::from_utf8_lossy(&buf[..n]));
-                while let Some(end_idx) = accum.find("</message>") {
-                    let end = end_idx + "</message>".len();
-                    if let Some(start) = accum[..end].rfind("<message") {
-                        let stanza = accum[start..end].to_string();
-                        if let Some(body) = extract_xml_tag_body(&stanza, "body") {
-                            let from = extract_xml_attr(&stanza, "from").unwrap_or("unknown");
-                            let is_muc = extract_xml_attr(&stanza, "type") == Some("groupchat");
-                            let (room_or_peer, sender) = if let Some((r, n)) = from.split_once('/') {
-                                (r.to_string(), n.to_string())
-                            } else {
-                                (from.to_string(), from.to_string())
-                            };
-                            let urgency = classify_ping_urgency(&body);
-                            let _ = ev_tx.send(XmppEvent::MessageReceived(XmppMessage {
-                                timestamp: Utc::now().format("%H:%M:%S").to_string(),
-                                room_or_peer,
-                                sender,
-                                body,
-                                urgency,
-                                is_muc,
-                            }));
+                let chunk = String::from_utf8_lossy(&buf[..n]);
+                if contains_forbidden_xml_decl(&chunk) {
+                    let _ = ev_tx.send(XmppEvent::SystemLog(
+                        "Dropped XML stanza containing forbidden DOCTYPE/ENTITY declaration.".to_string(),
+                    ));
+                    continue;
+                }
+                accum.push_str(&chunk);
+
+                // RFC 6121 §2.1.6: Reject unauthorized roster push IQs
+                if accum.contains("jabber:iq:roster") && accum.contains("type='set'") {
+                    if let (Some(s), Some(e_rel)) = (accum.find("<iq"), accum.find("</iq>")) {
+                        let end = e_rel + "</iq>".len();
+                        if end > s {
+                            let iq_stanza = accum[s..end].to_string();
+                            if !is_authorized_roster_push(&iq_stanza, &bare_jid) {
+                                if let Some(id) = extract_xml_attr(&iq_stanza, "id") {
+                                    let err_reply = format!(
+                                        "<iq type='error' id='{}'><error type='auth'><forbidden xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/></error></iq>",
+                                        xml_escape(id)
+                                    );
+                                    let _ = tls.write_all(err_reply.as_bytes());
+                                }
+                                accum.drain(..end);
+                            }
                         }
                     }
-                    accum.drain(..end);
+                }
+
+                // Depth-counted <message> extraction (preserves nested Carbons/MAM)
+                while let Some(stanza) = extract_next_message_stanza(&mut accum) {
+                    if let Some(body) = extract_xml_tag_body(&stanza, "body") {
+                        let from = extract_xml_attr(&stanza, "from").unwrap_or("unknown");
+                        let is_muc = extract_xml_attr(&stanza, "type") == Some("groupchat");
+                        let (room_or_peer, sender) = if let Some((r, n)) = from.split_once('/') {
+                            (r.to_string(), n.to_string())
+                        } else {
+                            (from.to_string(), from.to_string())
+                        };
+                        let urgency = classify_ping_urgency(&body);
+                        let _ = ev_tx.send(XmppEvent::MessageReceived(XmppMessage {
+                            timestamp: Utc::now().format("%H:%M:%S").to_string(),
+                            room_or_peer,
+                            sender,
+                            body,
+                            urgency,
+                            is_muc,
+                        }));
+                    }
                 }
                 if accum.len() > 65_536 {
                     accum.clear();

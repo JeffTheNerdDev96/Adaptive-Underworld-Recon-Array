@@ -1,5 +1,5 @@
 // ==============================================================================
-// Adaptive Underworld Recon Array (A.U.R.A.) — Rust Edition
+// Adaptive Underworld Recon Array (A.U.R.A.) — Standard Edition
 // Copyright (C) 2026 JeffTheNerdDev96
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
@@ -8,7 +8,7 @@
 // Regression & subsystem unit test suite covering all 10 non-AI domains.
 
 use crate::core::eve_data::eve_data;
-use crate::core::input_safety::IncrementalLogDecoder;
+use crate::core::input_safety::{parse_float_safe, parse_int_eu_safe, IncrementalLogDecoder};
 use crate::subsystems::combat::{parse_combat_line, CombatEvent, DamageType};
 use crate::subsystems::dscan::{diff_snapshots, parse_dscan};
 use crate::subsystems::fitting::{calculate_fit_stats, export_eft, parse_eft, stacking_penalty_factor};
@@ -17,7 +17,10 @@ use crate::subsystems::intel::{extract_channel_name, parse_intel_line, parse_loc
 use crate::subsystems::map::{eve_map, RouteMode};
 use crate::subsystems::utilities::{appraise_cargo, calculate_pi, calculate_reprocessing, parse_killmail};
 use crate::subsystems::wormhole::WormholeChain;
-use crate::subsystems::xmpp_chat::{classify_ping_urgency, PingUrgency};
+use crate::subsystems::xmpp_chat::{
+    classify_ping_urgency, contains_forbidden_xml_decl, extract_next_message_stanza,
+    is_authorized_roster_push, PingUrgency,
+};
 use std::path::Path;
 
 #[test]
@@ -153,4 +156,63 @@ fn test_fitting_dogma_and_wormhole_and_utilities_and_xmpp() {
     assert_eq!(classify_ping_urgency("MAX DUDES CTA RED PEN NOW"), PingUrgency::Cta);
     assert_eq!(classify_ping_urgency("Stratop armor timer in 30m"), PingUrgency::StratOp);
     assert_eq!(classify_ping_urgency("Formup in staging, x up"), PingUrgency::Formup);
+}
+
+#[test]
+fn test_v1_beta_hardening_utf8_numeric_intel_fitting_xmpp() {
+    // 1. Split multi-byte UTF-8 across chunk boundary
+    let utf8_line = "Pilot ★ reports Jita\n";
+    let bytes = utf8_line.as_bytes();
+    let mut dec = IncrementalLogDecoder::new();
+    // Split right in the middle of the 3-byte star character
+    let mid = bytes.iter().position(|&b| b >= 0x80).unwrap() + 1;
+    assert!(dec.feed(&bytes[..mid]).is_empty());
+    let lines = dec.feed(&bytes[mid..]);
+    assert_eq!(lines, vec!["Pilot ★ reports Jita"]);
+
+    // 2. Numeric parsing: 1.250 AU stays 1.25, while EU whole-integer 1.200 units -> 1200
+    assert!((parse_float_safe("1.250").unwrap() - 1.25).abs() < 1e-6);
+    assert_eq!(parse_int_eu_safe("1.200"), Some(1200));
+
+    // 3. Intel clear negation & hostile override + location anti-spoofing
+    let neg = parse_intel_line("[ 2026.11.29 12:00:00 ] Scout > Jita not clear", "Intel", "Jita").unwrap();
+    assert!(!neg.is_clear);
+    let override_hostile = parse_intel_line(
+        "[ 2026.11.29 12:00:05 ] Scout > Jita clear except Sabre on gate",
+        "Intel",
+        "Jita",
+    )
+    .unwrap();
+    assert!(!override_hostile.is_clear);
+    assert!(
+        parse_location_line("[ 2026.11.29 12:00:10 ] TrollPilot > Channel changed to Local : Amarr").is_none(),
+        "Player chat must not spoof pilot location"
+    );
+    assert_eq!(
+        parse_location_line("[ 2026.11.29 12:00:10 ] EVE System > Channel changed to Local : Amarr")
+            .map(|(s, _)| s),
+        Some("Amarr".to_string())
+    );
+
+    // 4. Fitting: Dread Guristas Co-Processor (+11.5% CPU) & Wolf-Rayet weather EHP
+    let base_fit = parse_eft("[Dramiel, Base]\n\nDamage Control II");
+    let base_stats = calculate_fit_stats(&base_fit);
+    let coproc_fit = parse_eft("[Dramiel, CoProc]\n\nDamage Control II\nDread Guristas Co-Processor");
+    let coproc_stats = calculate_fit_stats(&coproc_fit);
+    assert!(coproc_stats.cpu_max > base_stats.cpu_max * 1.10);
+
+    let mut wr_fit = base_fit.clone();
+    wr_fit.weather_effect = "Wolf-Rayet".to_string();
+    wr_fit.weather_class = "C6".to_string();
+    let wr_stats = calculate_fit_stats(&wr_fit);
+    assert!(wr_stats.armor_ehp > base_stats.armor_ehp);
+
+    // 5. XMPP: DOCTYPE rejection, nested <message> (Carbons/MAM), RFC 6121 roster push validation
+    assert!(contains_forbidden_xml_decl("<!DOCTYPE foo [<!ENTITY xxe SYSTEM 'file:///etc/passwd'>]>"));
+    let mut buf = "<message from='a@b'><received xmlns='urn:xmpp:carbons:2'><forwarded><message from='c@d'><body>Inner</body></message></forwarded></received></message>".to_string();
+    let extracted = extract_next_message_stanza(&mut buf).expect("should extract full nested message");
+    assert!(extracted.ends_with("</received></message>"));
+    assert!(buf.is_empty());
+    assert!(is_authorized_roster_push("<iq type='set' id='1'><query xmlns='jabber:iq:roster'/></iq>", "me@alliance.org"));
+    assert!(!is_authorized_roster_push("<iq type='set' from='evil@attacker.org' id='2'><query xmlns='jabber:iq:roster'/></iq>", "me@alliance.org"));
 }

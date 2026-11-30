@@ -1,11 +1,12 @@
 // ==============================================================================
-// Adaptive Underworld Recon Array (A.U.R.A.) — Rust Edition
+// Adaptive Underworld Recon Array (A.U.R.A.) — Standard Edition
 // Copyright (C) 2026 JeffTheNerdDev96
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // ==============================================================================
 //
-// Tab 5: Interactive Stargate Map with Threat Overlays, BFS Route Planner & Avoidance
+// Tab 5: Interactive Stargate Map (v1.0-beta layout: top search bar, left canvas,
+// right sidebar with System Intel, Tactical Route Planner (BFS), and Map Legend)
 
 use crate::core::config::AppConfig;
 use crate::subsystems::intel::IntelService;
@@ -14,13 +15,15 @@ use crate::ui::theme;
 use egui::{Color32, FontId, Pos2, RichText, ScrollArea, Sense, Stroke, Vec2};
 
 pub struct MapTabState {
+    pub search_input: String,
     pub center_system: String,
+    pub selected_system: String,
     pub max_hops: usize,
     pub subgraph: Option<LocalSubgraph>,
     pub dest_system: String,
+    pub avoid_csv: String,
     pub route_mode: RouteMode,
     pub route_result: Option<RouteResult>,
-    pub avoid_input: String,
     pub pan_offset: Vec2,
     pub zoom: f32,
 }
@@ -29,13 +32,15 @@ impl Default for MapTabState {
     fn default() -> Self {
         let subgraph = eve_map().build_local_subgraph("Jita", 3);
         Self {
+            search_input: String::new(),
             center_system: "Jita".to_string(),
+            selected_system: "Jita".to_string(),
             max_hops: 3,
             subgraph,
-            dest_system: "Amarr".to_string(),
+            dest_system: String::new(),
+            avoid_csv: String::new(),
             route_mode: RouteMode::Shortest,
             route_result: None,
-            avoid_input: String::new(),
             pan_offset: Vec2::ZERO,
             zoom: 1.0,
         }
@@ -45,6 +50,7 @@ impl Default for MapTabState {
 impl MapTabState {
     pub fn focus_system(&mut self, name: &str) {
         self.center_system = name.to_string();
+        self.selected_system = name.to_string();
         self.subgraph = eve_map().build_local_subgraph(name, self.max_hops);
         self.pan_offset = Vec2::ZERO;
     }
@@ -56,211 +62,241 @@ pub fn show(
     intel: &IntelService,
     config: &mut AppConfig,
 ) {
+    // Top bar: Wide search input + Go + Fit view + Alert range
     ui.horizontal(|ui| {
-        theme::section_heading(ui, "NEW EDEN STARGATE MAP");
-        ui.separator();
-        ui.label("Center:");
-        let r = ui.add(egui::TextEdit::singleline(&mut state.center_system).desired_width(120.0));
-        if ui.button("Center").clicked()
-            || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+        let search_w = (ui.available_width() - 250.0).max(200.0);
+        let r = ui.add(
+            egui::TextEdit::singleline(&mut state.search_input)
+                .desired_width(search_w)
+                .hint_text("Search system name..."),
+        );
+        if (ui.add(theme::slate_button("Go")).clicked()
+            || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))))
+            && !state.search_input.trim().is_empty()
         {
-            let name = state.center_system.clone();
-            state.focus_system(&name);
+            let target = state.search_input.trim().to_string();
+            state.focus_system(&target);
         }
-        ui.label("Hops:");
-        if ui.add(egui::DragValue::new(&mut state.max_hops).range(1..=5)).changed() {
-            config.map_max_hops = state.max_hops;
-            let name = state.center_system.clone();
-            state.focus_system(&name);
-        }
-        if ui.button("Sync Pilot Loc").clicked() && !intel.pilot_system.is_empty() {
-            state.focus_system(&intel.pilot_system);
-        }
-        if ui.button("Reset View").clicked() {
+        if ui.add(theme::slate_button("Fit view")).clicked() {
             state.pan_offset = Vec2::ZERO;
             state.zoom = 1.0;
         }
-    });
-
-    ui.separator();
-
-    // Left sidebar: Route Planner & Avoidance; Right: Interactive Canvas
-    egui::SidePanel::left("map_route_panel")
-        .resizable(true)
-        .default_width(260.0)
-        .show_inside(ui, |ui| {
-            ui.label(RichText::new("BFS ROUTE PLANNER").color(theme::HUD_AMBER).strong());
-            ui.horizontal(|ui| {
-                ui.label("Dest:");
-                ui.add(egui::TextEdit::singleline(&mut state.dest_system).desired_width(140.0));
-            });
-            ui.horizontal(|ui| {
-                ui.radio_value(&mut state.route_mode, RouteMode::Shortest, "Shortest");
-                ui.radio_value(&mut state.route_mode, RouteMode::PreferHighsec, "Safer");
-                ui.radio_value(&mut state.route_mode, RouteMode::AvoidLowNull, "Highsec");
-            });
-            if ui.button("Calculate Route").clicked() {
-                state.route_result = eve_map().find_route(
-                    &state.center_system,
-                    &state.dest_system,
-                    &config.avoided_systems,
-                    state.route_mode,
-                );
-            }
-
-            if let Some(ref route) = state.route_result {
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(format!(
-                        "{} jumps (HS:{} LS:{} NS:{})",
-                        route.total_jumps, route.highsec_count, route.lowsec_count, route.nullsec_count
-                    ))
-                    .color(theme::STATUS_ONLINE)
-                    .strong(),
-                );
-                ScrollArea::vertical().id_salt("route_hops").max_height(180.0).show(ui, |ui| {
-                    for (i, hop) in route.hops.iter().enumerate() {
-                        let sec = eve_map()
-                            .lookup_system(hop)
-                            .map(|(_, s)| s.security)
-                            .unwrap_or(0.0);
-                        ui.horizontal(|ui| {
-                            ui.label(format!("{:>2}.", i));
-                            ui.label(RichText::new(format!("{:.1}", sec)).color(theme::security_color(sec)));
-                            ui.label(hop);
-                        });
-                    }
-                });
-            }
-
-            ui.separator();
-            ui.label(RichText::new("SYSTEM AVOIDANCE").color(theme::HUD_AMBER).strong());
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut state.avoid_input).desired_width(130.0).hint_text("e.g. Tama"));
-                if ui.button("Avoid").clicked() && !state.avoid_input.trim().is_empty() {
-                    let s = state.avoid_input.trim().to_string();
-                    if !config.avoided_systems.contains(&s) {
-                        config.avoided_systems.push(s);
-                    }
-                    state.avoid_input.clear();
-                }
-            });
-            let mut remove_idx = None;
-            for (i, av) in config.avoided_systems.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(av).color(theme::CARTEL_ALERT));
-                    if ui.small_button("✕").clicked() {
-                        remove_idx = Some(i);
-                    }
-                });
-            }
-            if let Some(i) = remove_idx {
-                config.avoided_systems.remove(i);
-            }
-        });
-
-    egui::CentralPanel::default().show_inside(ui, |ui| {
-        let avail = ui.available_size();
-        let (rect, response) = ui.allocate_exact_size(avail, Sense::click_and_drag());
-        if response.dragged() {
-            state.pan_offset += response.drag_delta();
+        ui.label(RichText::new("Hops:").color(theme::BONE_MUTED).small());
+        if ui.add(egui::DragValue::new(&mut state.max_hops).range(1..=5)).changed() {
+            config.map_max_hops = state.max_hops;
+            let cur = state.center_system.clone();
+            state.focus_system(&cur);
         }
-        if response.hovered() {
-            let scroll = ui.input(|i| i.raw_scroll_delta.y);
-            if scroll.abs() > 0.1 {
-                state.zoom = (state.zoom * (1.0 + scroll * 0.0015)).clamp(0.4, 3.0);
-            }
-        }
-
-        let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 4.0, theme::BLACKENED_METAL);
-
-        let center_screen = rect.center() + state.pan_offset;
-        let Some(ref graph) = state.subgraph else {
-            painter.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "System not found in offline eve_map.json",
-                FontId::proportional(15.0),
-                theme::BONE_MUTED,
-            );
-            return;
-        };
-
-        let route_set: std::collections::HashSet<&str> = state
-            .route_result
-            .as_ref()
-            .map(|r| r.hops.iter().map(|s| s.as_str()).collect())
-            .unwrap_or_default();
-
-        // Draw stargate edges
-        for &(u, v) in &graph.edges {
-            let nu = &graph.nodes[u];
-            let nv = &graph.nodes[v];
-            let pu = center_screen + Vec2::new(nu.x, nu.y) * state.zoom;
-            let pv = center_screen + Vec2::new(nv.x, nv.y) * state.zoom;
-            let on_route = route_set.contains(nu.name.as_str()) && route_set.contains(nv.name.as_str());
-            let stroke = if on_route {
-                Stroke::new(2.5_f32, theme::HUD_AMBER)
-            } else {
-                Stroke::new(1.0_f32, theme::GRAPHITE_LIGHT)
-            };
-            painter.line_segment([pu, pv], stroke);
-        }
-
-        // Draw system nodes
-        let mut clicked_system: Option<String> = None;
-        for node in &graph.nodes {
-            let pos: Pos2 = center_screen + Vec2::new(node.x, node.y) * state.zoom;
-            let is_center = node.system_id == graph.center_id;
-            let has_threat = intel.active_threats.contains_key(&node.name);
-            let is_avoided = config
-                .avoided_systems
-                .iter()
-                .any(|a| a.eq_ignore_ascii_case(&node.name));
-            let radius = if is_center { 12.0 } else { 8.0 } * state.zoom.sqrt();
-
-            if has_threat {
-                painter.circle_stroke(pos, radius + 5.0, Stroke::new(2.5_f32, theme::CARTEL_ALERT));
-            }
-            let fill = if is_avoided {
-                theme::CARTEL_CRIMSON_DIM
-            } else {
-                theme::security_color(node.security)
-            };
-            painter.circle_filled(pos, radius, fill);
-            if is_center {
-                painter.circle_stroke(pos, radius + 2.0, Stroke::new(2.0_f32, theme::BONE_WHITE));
-            }
-
-            painter.text(
-                pos + Vec2::new(0.0, radius + 9.0),
-                egui::Align2::CENTER_TOP,
-                format!("{} ({:.1})", node.name, node.security),
-                FontId::proportional(11.0),
-                if has_threat { theme::CARTEL_ALERT } else { theme::BONE_WHITE },
-            );
-
-            if response.clicked() {
-                if let Some(pointer) = response.interact_pointer_pos() {
-                    if pointer.distance(pos) <= radius + 6.0 {
-                        clicked_system = Some(node.name.clone());
-                    }
-                }
-            }
-        }
-
-        if let Some(sys) = clicked_system {
-            state.focus_system(&sys);
-        }
-
-        // Legend overlay
-        painter.text(
-            rect.left_top() + Vec2::new(10.0, 10.0),
-            egui::Align2::LEFT_TOP,
-            "Drag to pan • Scroll to zoom • Click node to re-center • Red ring = Active Intel Threat",
-            FontId::proportional(11.0),
-            Color32::from_rgb(0x9A, 0x92, 0x88),
+        ui.label(
+            RichText::new(format!("Alert range: {} jumps", intel.alert_max_hops))
+                .color(theme::BONE_MUTED)
+                .small(),
         );
     });
+
+    // Right sidebar (matching v1.0-beta screenshot)
+    egui::SidePanel::right("map_right_sidebar")
+        .resizable(true)
+        .default_width(270.0)
+        .frame(egui::Frame::NONE.inner_margin(egui::Margin { left: 8, right: 0, top: 0, bottom: 0 }))
+        .show_inside(ui, |ui| {
+            // 1. SYSTEM INTEL card
+            theme::card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("SYSTEM INTEL").color(theme::BONE_MUTED).small().strong());
+                ui.separator();
+                if let Some((_, sys)) = eve_map().lookup_system(&state.selected_system) {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&sys.name).color(theme::BONE_WHITE).size(15.0).strong());
+                        ui.label(
+                            RichText::new(format!("{:.1}", sys.security))
+                                .color(theme::security_color(sys.security))
+                                .strong(),
+                        );
+                    });
+                    ui.label(RichText::new(format!("Region: {}", sys.region)).color(theme::BONE_MUTED).small());
+                    if let Some(rep) = intel.active_threats.get(&sys.name) {
+                        ui.label(
+                            RichText::new(format!(
+                                "⚠ {} (~{} hostiles): {}",
+                                rep.threat_level.as_str(),
+                                rep.pilot_count,
+                                rep.raw_message
+                            ))
+                            .color(theme::CARTEL_ALERT)
+                            .small(),
+                        );
+                    } else {
+                        ui.label(RichText::new("No active hostile intel.").color(theme::STATUS_ONLINE).small());
+                    }
+                } else {
+                    ui.label(RichText::new("Select a system or wait for location.").color(theme::BONE_MUTED).small());
+                }
+            });
+
+            // 2. TACTICAL ROUTE PLANNER (BFS) card
+            theme::card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("TACTICAL ROUTE PLANNER (BFS)").color(theme::BONE_WHITE).small().strong());
+                ui.add(egui::TextEdit::singleline(&mut state.center_system).desired_width(f32::INFINITY).hint_text("Origin"));
+                ui.add(egui::TextEdit::singleline(&mut state.dest_system).desired_width(f32::INFINITY).hint_text("Destination (e.g. Amarr)"));
+                ui.add(egui::TextEdit::singleline(&mut state.avoid_csv).desired_width(f32::INFINITY).hint_text("Avoid (e.g. Tama, Rancer)"));
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut state.route_mode, RouteMode::Shortest, "Short");
+                    ui.radio_value(&mut state.route_mode, RouteMode::PreferHighsec, "Safer");
+                    ui.radio_value(&mut state.route_mode, RouteMode::AvoidLowNull, "HS");
+                });
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_sized(egui::vec2(ui.available_width() - 68.0, 26.0), theme::crimson_button("Plot Route"))
+                        .clicked()
+                    {
+                        let avoided: Vec<String> = state
+                            .avoid_csv
+                            .split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        config.avoided_systems = avoided.clone();
+                        state.route_result = eve_map().find_route(
+                            &state.center_system,
+                            &state.dest_system,
+                            &avoided,
+                            state.route_mode,
+                        );
+                    }
+                    if ui.add_sized(egui::vec2(60.0, 26.0), theme::slate_button("Clear")).clicked() {
+                        state.route_result = None;
+                        state.dest_system.clear();
+                    }
+                });
+
+                if let Some(ref route) = state.route_result {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "{} jumps (HS:{} LS:{} NS:{})",
+                            route.total_jumps, route.highsec_count, route.lowsec_count, route.nullsec_count
+                        ))
+                        .color(theme::ROUTE_PURPLE)
+                        .strong()
+                        .small(),
+                    );
+                    ScrollArea::vertical().id_salt("map_route_hops").max_height(110.0).show(ui, |ui| {
+                        for (i, hop) in route.hops.iter().enumerate() {
+                            let sec = eve_map().lookup_system(hop).map(|(_, s)| s.security).unwrap_or(0.0);
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("{:>2}.", i)).small());
+                                ui.label(RichText::new(format!("{:.1}", sec)).color(theme::security_color(sec)).small());
+                                ui.label(RichText::new(hop).small());
+                            });
+                        }
+                    });
+                }
+            });
+
+            // 3. Map Legend card (matching v1.0-beta)
+            theme::card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("Map Legend").color(theme::BONE_WHITE).small().strong());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("● Highsec").color(theme::HUD_CYAN).small());
+                    ui.label(RichText::new("● Lowsec").color(theme::HUD_AMBER).small());
+                    ui.label(RichText::new("● Nullsec").color(theme::CARTEL_ALERT).small());
+                });
+                ui.label(RichText::new("◎ Gold ring: current location").color(theme::HUD_AMBER).small());
+                ui.label(RichText::new("— Purple path: stargate route").color(theme::ROUTE_PURPLE).small());
+                ui.label(RichText::new("◉ Red ring: active intel alert").color(theme::CARTEL_ALERT).small());
+            });
+        });
+
+    // Left: Blackened-Metal 2D Stargate Bubble Graph Canvas
+    egui::CentralPanel::default()
+        .frame(egui::Frame::NONE)
+        .show_inside(ui, |ui| {
+            let canvas_h = (ui.available_height() - 22.0).max(200.0);
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), canvas_h), Sense::click_and_drag());
+            if response.dragged() {
+                state.pan_offset += response.drag_delta();
+            }
+            if response.hovered() {
+                let scroll = ui.input(|i| i.raw_scroll_delta.y);
+                if scroll.abs() > 0.1 {
+                    state.zoom = (state.zoom * (1.0 + scroll * 0.0015)).clamp(0.4, 3.0);
+                }
+            }
+
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(rect, 4.0, theme::BLACKENED_METAL);
+            painter.rect_stroke(rect, 4.0, Stroke::new(1.0_f32, theme::BURNT_IRON_BORDER), egui::StrokeKind::Inside);
+
+            let center_screen = rect.center() + state.pan_offset;
+            let node_count = state.subgraph.as_ref().map(|g| g.nodes.len()).unwrap_or(0);
+
+            if let Some(ref graph) = state.subgraph {
+                let route_set: std::collections::HashSet<&str> = state
+                    .route_result
+                    .as_ref()
+                    .map(|r| r.hops.iter().map(|s| s.as_str()).collect())
+                    .unwrap_or_default();
+
+                // Edges
+                for &(u, v) in &graph.edges {
+                    let nu = &graph.nodes[u];
+                    let nv = &graph.nodes[v];
+                    let pu = center_screen + Vec2::new(nu.x, nu.y) * state.zoom;
+                    let pv = center_screen + Vec2::new(nv.x, nv.y) * state.zoom;
+                    let on_route = route_set.contains(nu.name.as_str()) && route_set.contains(nv.name.as_str());
+                    let stroke = if on_route {
+                        Stroke::new(2.2_f32, theme::ROUTE_PURPLE)
+                    } else {
+                        Stroke::new(0.8_f32, Color32::from_rgb(0x30, 0x38, 0x42))
+                    };
+                    painter.line_segment([pu, pv], stroke);
+                }
+
+                // Nodes
+                let mut clicked_system: Option<String> = None;
+                for node in &graph.nodes {
+                    let pos: Pos2 = center_screen + Vec2::new(node.x, node.y) * state.zoom;
+                    let is_center = node.system_id == graph.center_id;
+                    let has_threat = intel.active_threats.contains_key(&node.name);
+                    let radius = if is_center { 7.5 } else { 4.5 } * state.zoom.sqrt();
+
+                    if has_threat {
+                        painter.circle_stroke(pos, radius + 5.0, Stroke::new(2.0_f32, theme::CARTEL_ALERT));
+                    }
+                    if is_center {
+                        painter.circle_stroke(pos, radius + 3.5, Stroke::new(2.0_f32, theme::HUD_AMBER));
+                    }
+                    painter.circle_filled(pos, radius, theme::security_color(node.security));
+                    painter.text(
+                        pos + Vec2::new(radius + 4.0, -5.0),
+                        egui::Align2::LEFT_TOP,
+                        &node.name,
+                        FontId::proportional(10.0),
+                        if has_threat { theme::CARTEL_ALERT } else { theme::BONE_IVORY },
+                    );
+
+                    if response.clicked() {
+                        if let Some(pointer) = response.interact_pointer_pos() {
+                            if pointer.distance(pos) <= radius + 8.0 {
+                                clicked_system = Some(node.name.clone());
+                            }
+                        }
+                    }
+                }
+
+                if let Some(sys) = clicked_system {
+                    state.selected_system = sys;
+                }
+            }
+
+            ui.label(
+                RichText::new(format!("{} systems within {} jumps.", node_count, state.max_hops))
+                    .color(theme::BONE_MUTED)
+                    .small(),
+            );
+        });
 }

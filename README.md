@@ -1,52 +1,90 @@
 # Adaptive Underworld Recon Array (A.U.R.A.)
 
-**v1.0.0** — **Adaptive Underworld Recon Array is your all-in-one EVE Online tool. This is the standard edition: an offline-first tactical companion with zero ESI calls and no AI or local models.**
+> [!IMPORTANT]
+> **Standard Edition (Native Rust — No AI / No LLM)**  
+> **Adaptive Underworld Recon Array (A.U.R.A.)** is the **same goal application** as the Python/AI-enhanced companion repository ([A.U.R.A-eve-tool](https://github.com/JeffTheNerdDev96/A.U.R.A-eve-tool)), built in native **Rust** (`eframe`/`egui`) as the **base standard edition** with **all AI features, local LLM models, OCR pipelines, and AI tabs completely removed**. Every core tactical, mapping, wormhole, industrial, Dogma fitting, XMPP, and Mumble VOIP capability is preserved in a single, fast, deterministic executable.
 
-> **Project Identity Notice:** This repository (`Adaptive-Underworld-Recon-Array`) is the **standard edition** of the A.U.R.A. project — built in native **Rust** (`eframe`/`egui`) with **all AI-based features, code, and tabs removed**. It is the same project as the separate Python/PyQt6 edition ([A.U.R.A-eve-tool](https://github.com/JeffTheNerdDev96/A.U.R.A-eve-tool)), simply written in Rust without any AI/LLM copilot features. Every tactical, mapping, fitting, industrial, XMPP, and Mumble VOIP feature is preserved.
+**v1.0.0** — unofficial New Eden all-in-one tactical companion. Designed with a 100% **No-ESI, No-AI, offline-first** architecture: A.U.R.A. operates with local log tailing, clipboard parsing, and embedded offline SDE Dogma & market datasets, with optional opt-in TLS network connectivity for Alliance XMPP communications and Mumble voice comms. No cloud telemetry. Zero ESI calls. Zero AI/LLM dependencies.
 
-Designed with a 100% **No-ESI, No-AI, offline-first** architecture: A.U.R.A. operates via local log tailing, clipboard parsing, and embedded offline SDE Dogma & market datasets, with optional opt-in TLS network connectivity for Alliance XMPP communications and Mumble voice comms. No cloud telemetry. Zero ESI calls. Zero AI/LLM runtimes or models.
+**EVE Online**, the **EVE logo**, and related marks are trademarks of **Fenris Creations** (FC Games / formerly CCP Games / CCP hf). All rights are reserved worldwide. All other trademarks are the property of their respective owners. EVE Online, the EVE logo, and all associated logos, designs, artwork, screenshots, character models, hulls, storylines, world lore, and game mechanics are the intellectual property of Fenris Creations.
 
-**EVE Online**, the **EVE logo**, and related marks are trademarks of **Fenris Creations** (FC Games / formerly CCP Games / CCP hf). All rights are reserved worldwide. A.U.R.A. is an unofficial, community-developed, fan-made tactical companion and is **not** affiliated with, endorsed by, sponsored by, or operated in partnership with **Fenris Creations**, **FC Games**, or their affiliates.
-
----
-
-## Edition Comparison (`Adaptive-Underworld-Recon-Array` vs. `A.U.R.A-eve-tool`)
-
-| Aspect | Standard Edition (`Adaptive-Underworld-Recon-Array`) | Python / AI Edition (`A.U.R.A-eve-tool`) |
-|---|---|---|
-| **Language & UI** | Native Rust + `eframe`/`egui` (single self-contained executable) | Python 3.12 + PyQt6 |
-| **AI / Local Models** | **None** — zero AI code, zero local models, zero AI tabs | Bundled Phi-4 Mini (`llama.cpp`), `A.U.R.A. Chat` tab, "Ask A.U.R.A." handovers, OCR/LLM ingestion |
-| **Tactical Suite** | **All 10 core tactical, industrial, mapping, fitting, and comms tabs** with embedded offline SDE datasets and Angel Cartel HUD theme | Same 10 core tabs + 1 AI tab |
-| **Startup & Footprint** | Fast native binary with embedded SDE JSON data | Python runtime + Qt6 + GGUF model |
+A.U.R.A. is an unofficial, community-developed, fan-made tactical companion. It is **not** affiliated with, endorsed by, sponsored by, or operated in partnership with **Fenris Creations**, **FC Games**, or their affiliates.
 
 ---
 
-## Tabs & Features (10 Specialized Desktop Tabs)
+Looking for the Python edition with the optional local **Microsoft Phi-4 Mini** EVE Online AI copilot? See [A.U.R.A-eve-tool](https://github.com/JeffTheNerdDev96/A.U.R.A-eve-tool).
 
-1. **Live Intel Radar** — Real-time EVE chatlog tailer (UTF-16/UTF-8 safe, Local channel prioritized) featuring heuristic threat classification (`CLEAR` to `CRITICAL`), multi-word solar system parsing, 15-minute TTL expiration, hop-range proximity alerts, and click-to-focus map integration.
-2. **Combat & Threat HUD** — Real-time EVE gamelog tailer with rolling 10s/30s/60s incoming & outgoing DPS windows, 4-tier damage profiles (EM, Thermal, Kinetic, Explosive), active incoming hostile tackle & EWAR tracking, ship destruction & mining log parsing, and live event stream.
-3. **D-Scan** — Directional Scanner clipboard analyzer with automatic ship class grouping (`Class : Count : Specific Ships xQty`), on-grid proximity count, and snapshot diffing (`DScanSnapshotDiff`) to track arriving/departing hostiles.
-4. **Composition** — Friendly vs. hostile fleet composition analyzer with multi-role breakdowns (Mainline DPS, Logistics, Strategic Cruisers, Interdictors/Tackle, T2 Recons/EWAR, Covert Ops, Capitals) and local matchup heuristics.
-5. **Map** — Interactive 2D stargate bubble graph centered on your current solar system, with force-directed layout, pan/zoom, active intel threat overlays, BFS/Dijkstra route planner (Shortest / Safer / Highsec-only), and custom system avoidance.
-6. **Anokis** — Wormhole chain mapper for Anoikis J-Space: topology hierarchy, system class badges (`C1`–`C6`, Thera, K-Space), static exit resolution, mass & lifetime decay tracking, environmental weather multipliers (Wolf-Rayet, Pulsar, Magnetar, etc.), EVE probe scanner clipboard ingestion, and JSON save/load.
+---
+
+## Tabs / Features
+
+A.U.R.A. Standard Edition organizes its tactical suite into **ten** specialized desktop tabs:
+
+1. **Live Intel Radar** — Real-time chat log tailer (UTF-16/UTF-8 safe, Local prioritized) featuring heuristic threat classification (`CLEAR` to `CRITICAL`), hop-range proximity alerts, 15-minute TTL expiration, and full **Radar Options** (channel filter modes, custom channel keywords, multibox client limit, character tracker, jump range, in-range-only filter, hide `CLR`, and desktop threat alerts).
+2. **Combat Threat HUD** — Real-time combat telemetry tailing active gamelogs: rolling 10s/30s/60s incoming and outgoing DPS, 4-tier incoming damage profiles (EM, Thermal, Kinetic, Explosive), active hostile tackle & EWAR tracking, and live combat event stream.
+3. **D-Scan** — Dedicated Directional Scan analyzer with automatic ship class grouping (`Class : Count : Specific Ships xQty`), on-grid proximity count, snapshot diffing (`DScanSnapshotDiff`), and one-click breakdown copy.
+4. **Composition** — Friendly fleet composition vs. hostile grid analyzer. Includes multi-role breakdowns (Mainline DPS, Logistics, Strategic Cruisers, Interdictors/Tackle, T2 Recons/EWAR, Covert Ops, Capitals) with friendly/enemy deltas and local engagement heuristics.
+5. **Map** — Interactive 2D stargate bubble graph centered on your current solar system, complete with active intel threat overlays, BFS/Dijkstra route planning (`Shortest`, `Safer`, `Highsec`), and custom system avoidance.
+6. **Anokis** — Wormhole chain mapping for Anoikis J-space: interactive topology table, system class badges (`C1`–`C6`, Thera, K-space), mass/lifetime decay tracking, static exit resolution, environmental weather multipliers (Wolf-Rayet, Pulsar, Magnetar, etc.), cosmic signature management via EVE probe scanner clipboard ingestion, and JSON save/load.
 7. **Utilities** — Industrial & tactical multi-suite:
-   - *Cargo & Loot Valuation*: Offline ISK appraisal, total volume ($m^3$), and hauler sizing.
-   - *Reprocessing & Refining*: Exact-first ore refining yields (including compressed/enhanced variants) with station/citadel tax.
-   - *Survey Scanner & Mining*: Rock depletion planner and laser cycle throughput ($m^3$/hr).
-   - *Killmail Importer & EFT Exporter*: Kill report analysis with one-click export into the Fitting Lab.
+   - *Cargo & Loot Valuation*: Offline inventory appraisal ($m^3$, ISK value, hauler sizing).
+   - *Reprocessing & Refining*: Exact-first ore refining yields (48 ores including enhanced null-sec/WH & compressed variants) with station/citadel tax adjustments.
+   - *Survey Scan & Mining Ledger*: Rock depletion planner and laser cycle throughput ($m^3$/hr).
+   - *Killmail Importer & EFT Exporter*: Kill report analysis with one-click export to the Fitting tab.
    - *Planetary Industry (PI)*: P0–P4 commodity production trees and POCO customs export/import tax.
-   - *Item & Market Index*: Searchable offline SDE baseline prices.
-8. **Fitting** — Fitting Lab and EFT import/export with Dogma mathematical engine (EVE stacking penalties, Shield/Armor/Hull resists & omni EHP, capacitor stability & discharge time, align time, max velocity, weapon & drone bay DPS, pirate implants, combat boosters, J-Space weather, and hardpoint/single-module constraint checks).
-9. **XMPP** — Alliance tactical messaging and broadcast ping receiver over mandatory TLS (`STARTTLS` via `native-tls`). Supports MUC rooms, direct messages, and ping urgency classification (`CTA`, `STRATOP`, `FORMUP`, `INTEL`, `NORMAL`).
-   - *OPSEC Notice:* Credentials exist strictly in volatile memory, are zeroized on disconnect, and are **never saved to disk**.
-10. **VOIP** — Built-in Mumble client over TLS (`native-tls`) with protobuf control framing, channel tree with double-click join, hold-to-talk PTT, server-synced mute/deafen, audio device selection & live microphone level meter (`cpal`), and channel text chat.
-    - *OPSEC Notice:* Mumble credentials are volatile RAM only and wiped on disconnect. Self-signed servers require an explicit per-session opt-in checkbox.
+   - *Item & Price Index*: Searchable offline SDE baseline prices.
+8. **Fitting** — 3-column Fitting Lab and EFT import/export with visual `HIGH`/`MED`/`LOW`/`RIG` slot racks, 604 canonical Dogma modules, stacking penalties, Shield/Armor/Hull bars & 4×3 resist matrix, omni EHP, capacitor stability simulation, align time, drone bay DPS, pirate implants, J-space weather, and hardpoint/single-module constraint checks.
+9. **XMPP** — Alliance tactical messaging and broadcast ping receiver over mandatory TLS (`STARTTLS` on port `5222` or explicit **Direct TLS** on port `5223`). Features MUC broadcast channels, ping urgency classification (`CTA`, `STRATOP`, `FORMUP`, `INTEL`, `NORMAL`), roster DMs, and nested Carbons/MAM framing.
+   * *Security Notice:* XMPP credentials exist strictly in volatile memory for the active session, are zeroized on disconnect, and are **never saved to disk or configuration files**.
+10. **VOIP** — Built-in Mumble client for alliance voice comms over TLS (`native-tls`) with protobuf control framing, channel tree with double-click join, hold-to-talk PTT, server-synced mute/deafen, microphone/speaker device selection with live mic level meter (`cpal`), and channel text chat.
+    * *Security Notice:* Mumble credentials are ephemeral — volatile memory only, wiped on disconnect, **never saved to disk**. Self-signed community servers require an explicit per-session opt-in.
+
+User operations: [USER_GUIDE.md](USER_GUIDE.md). Code internals & architecture: [DEVELOPER.md](DEVELOPER.md). Security & privacy policy: [SECURITY.md](SECURITY.md). Legal terms & disclaimers: [LEGAL.md](LEGAL.md). Release notes: [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
-## Building & Running from Source
+## Screenshots
 
-Requires Rust (1.85+ / Edition 2024):
+Operations captions live in [USER_GUIDE.md](USER_GUIDE.md). Tab order matches the app *(visual layout reference shared with the v1.0-beta Angel Cartel UI; the Standard Edition omits the `A.U.R.A. Chat` tab and all `Ask A.U.R.A.` AI buttons)*:
+
+<table>
+<tr>
+<td align="center"><b>Live Intel Radar</b><br><img src="docs/assets/live-intel-radar-v1.0-beta.png" alt="Live Intel Radar" width="420"></td>
+<td align="center"><b>Combat Threat HUD</b><br><img src="docs/assets/combat-hud-v1.0-beta.png" alt="Combat Threat HUD" width="420"></td>
+</tr>
+<tr>
+<td align="center"><b>D-Scan</b><br><img src="docs/assets/dscan-tool-v1.0-beta.png" alt="D-Scan" width="420"></td>
+<td align="center"><b>Composition</b><br><img src="docs/assets/comp-tool-v1.0-beta.png" alt="Composition" width="420"></td>
+</tr>
+<tr>
+<td align="center"><b>Map</b><br><img src="docs/assets/map-tool-v1.0-beta.png" alt="Map" width="420"></td>
+<td align="center"><b>Anokis</b><br><img src="docs/assets/wh-tool-v1.0-beta.png" alt="Anokis" width="420"></td>
+</tr>
+<tr>
+<td align="center"><b>Utilities</b><br><img src="docs/assets/utilities-tool-v1.0-beta.png" alt="Utilities" width="420"></td>
+<td align="center"><b>Fitting</b><br><img src="docs/assets/fitting-tool-v1.0-beta.png" alt="Fitting" width="420"></td>
+</tr>
+<tr>
+<td align="center"><b>XMPP</b><br><img src="docs/assets/xmpp-tool-v1.0-beta.png" alt="XMPP" width="420"></td>
+<td align="center"><b>VOIP</b><br><img src="docs/assets/voip-tool-v1.0-beta.png" alt="VOIP" width="420"></td>
+</tr>
+</table>
+
+---
+
+## Offline-First Architecture
+
+A.U.R.A. Standard Edition is engineered so that it **can be used as an offline-only app**:
+* **Pure Deterministic Local Compute:** Zero AI models, zero remote APIs, zero cloud telemetry. All parsers, Dogma math, stargate routing, and appraisals execute natively in Rust.
+* **Embedded Offline SDE Database:** Solar systems, stargates, ship hulls, 604 Dogma modules, market baselines, PI trees, and wormhole phenomena are embedded directly into the binary from `data/*.json`.
+* **Passive Local Log Tailing:** Intel and combat feeds read standard client text logs directly from disk (with symlink safety and incremental UTF-16/UTF-8 decoding).
+* **Opt-In External Connectivity:** Outbound network connections are strictly opt-in and restricted to user-configured Alliance XMPP servers and Mumble voice servers over TLS.
+
+---
+
+## Building & Running A.U.R.A.
+
+Requires **Rust 1.85+** (Edition 2024):
 
 ```bash
 git clone https://github.com/JeffTheNerdDev96/Adaptive-Underworld-Recon-Array.git
@@ -55,25 +93,22 @@ cd Adaptive-Underworld-Recon-Array
 # Run unit tests
 cargo test
 
-# Run the desktop application (release build recommended)
+# Build and launch the native desktop application
 cargo run --release
 ```
 
-The compiled executable (`target/release/aura.exe` on Windows, `target/release/aura` on Linux/macOS) embeds all offline SDE datasets, fonts, and brand assets directly into the binary.
+On Windows, the compiled binary (`target/release/aura.exe`) is completely self-contained with all SDE data, Orbitron display font, and brand icon embedded.
 
 ---
 
-## Documentation
+## Credits & Attributions
 
-- [USER_GUIDE.md](USER_GUIDE.md) — Operations guide for all 10 tabs
-- [DEVELOPER.md](DEVELOPER.md) — Rust architecture, modules, and testing
-- [SECURITY.md](SECURITY.md) — Offline-first OPSEC model and ephemeral credential policy
-- [LEGAL.md](LEGAL.md) — Licensing, trademarks, and EVE Online fan-tool disclaimer
-- [CREDITS.md](CREDITS.md) — Attributions and inspirations
-- [CHANGELOG.md](CHANGELOG.md) — Release history
+Full attributions: [CREDITS.md](CREDITS.md) and the **Credits** modal in the application.
+
+Inspired by [RIFT](https://riftforeve.online), [PYFA](https://github.com/pyfa-org/Pyfa), [dscan.info](https://dscan.info), [Tripwire](https://tripwire.eve-apps.com), [Pathfinder](https://www.pathfinder-w.space), and [Wanderer](https://github.com/the-wanderer-project). Map data from [Fuzzwork](https://www.fuzzwork.co.uk). XMPP protocol specifications by the XMPP Standards Foundation (XSF). Mumble protocol specifications by the Mumble Project. EVE Online is intellectual property of Fenris Creations / CCP Games.
 
 ---
 
 ## License
 
-Adaptive Underworld Recon Array (A.U.R.A.) is free and open-source software distributed under the **[GNU Affero General Public License Version 3 (AGPL-3.0)](LICENSE)**.
+Adaptive Underworld Recon Array (A.U.R.A.) is free and open-source software distributed under the terms of the **[GNU Affero General Public License Version 3 (AGPL-3.0)](LICENSE)**.

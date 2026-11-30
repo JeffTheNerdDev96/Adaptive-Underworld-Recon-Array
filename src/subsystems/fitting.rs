@@ -1,5 +1,5 @@
 // ==============================================================================
-// Adaptive Underworld Recon Array (A.U.R.A.) — Rust Edition
+// Adaptive Underworld Recon Array (A.U.R.A.) — Standard Edition
 // Copyright (C) 2026 JeffTheNerdDev96
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
@@ -109,7 +109,19 @@ pub fn calculate_layer_ehp(hp: f64, r: &ResistProfile) -> f64 {
     }
 }
 
+/// Maximum EFT import payload size (1 MiB) to prevent UI stalls on huge pastes.
+pub const MAX_EFT_BYTES: usize = 1_048_576;
+
 pub fn parse_eft(raw_text: &str) -> ShipFit {
+    let bounded = if raw_text.len() > MAX_EFT_BYTES {
+        let mut end = MAX_EFT_BYTES;
+        while !raw_text.is_char_boundary(end) && end > 0 {
+            end -= 1;
+        }
+        &raw_text[..end]
+    } else {
+        raw_text
+    };
     let data = eve_data();
     let mut fit = ShipFit {
         implant_set: "None".to_string(),
@@ -123,7 +135,7 @@ pub fn parse_eft(raw_text: &str) -> ShipFit {
     let mut seen_header = false;
     let mut prev_blank = false;
 
-    for raw_line in raw_text.lines() {
+    for raw_line in bounded.lines() {
         let line = raw_line.trim();
         if line.is_empty() {
             if seen_header && !prev_blank {
@@ -399,10 +411,34 @@ pub fn calculate_fit_stats(fit: &ShipFit) -> FitStats {
             if cm.rep_amount > 0.0 && cm.duration > 0.0 {
                 stats.active_rep_hps += cm.rep_amount / cm.duration;
             }
+            if cm.cpu_bonus_pct > 0.0 {
+                stats.cpu_max *= 1.0 + cm.cpu_bonus_pct;
+            }
+            if cm.pg_bonus_pct > 0.0 {
+                stats.pg_max *= 1.0 + cm.pg_bonus_pct;
+            }
+            if cm.shield_hp_pct > 0.0 {
+                shield_hp *= 1.0 + cm.shield_hp_pct;
+            }
+            if cm.armor_hp_pct > 0.0 {
+                armor_hp *= 1.0 + cm.armor_hp_pct;
+            }
             let cat_low = cm.category.to_lowercase();
-            if cat_low.contains("turret") || cat_low.contains("laser") || cat_low.contains("blaster") || cat_low.contains("railgun") || cat_low.contains("projectile") {
+            let is_launcher = cat_low.contains("launcher")
+                || cat_low.contains("missile")
+                || low_name.contains("breacher pod launcher");
+            let is_turret_excluded = low_name.contains("tuning system") || low_name.contains("radiation sink");
+            let is_turret = !is_turret_excluded
+                && !is_launcher
+                && (cat_low.contains("turret")
+                    || cat_low.contains("laser")
+                    || cat_low.contains("blaster")
+                    || cat_low.contains("railgun")
+                    || cat_low.contains("projectile")
+                    || cat_low.contains("vorton"));
+            if is_turret {
                 stats.turrets_used += 1;
-            } else if cat_low.contains("launcher") || cat_low.contains("missile") {
+            } else if is_launcher {
                 stats.launchers_used += 1;
             }
 
@@ -424,14 +460,36 @@ pub fn calculate_fit_stats(fit: &ShipFit) -> FitStats {
                 }
             }
             if !cm.resist_bonus.is_empty() {
-                let em = *cm.resist_bonus.get("em").unwrap_or(&0.0);
-                let th = *cm.resist_bonus.get("thermal").unwrap_or(&0.0);
-                let ki = *cm.resist_bonus.get("kinetic").unwrap_or(&0.0);
-                let ex = *cm.resist_bonus.get("explosive").unwrap_or(&0.0);
-                if cat_low.contains("shield") {
-                    shield_res_mods.push((em, th, ki, ex, true));
-                } else if cat_low.contains("armor") {
-                    armor_res_mods.push((em, th, ki, ex, true));
+                let extract_layer = |map: &serde_json::Map<String, serde_json::Value>| {
+                    let em = map.get("em").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let th = map.get("thermal").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let ki = map.get("kinetic").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let ex = map.get("explosive").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    (em, th, ki, ex)
+                };
+                if let Some(serde_json::Value::Object(m)) = cm.resist_bonus.get("shield") {
+                    let (em, th, ki, ex) = extract_layer(m);
+                    shield_res_mods.push((em, th, ki, ex, !low_name.contains("damage control")));
+                }
+                if let Some(serde_json::Value::Object(m)) = cm.resist_bonus.get("armor") {
+                    let (em, th, ki, ex) = extract_layer(m);
+                    armor_res_mods.push((em, th, ki, ex, !low_name.contains("damage control")));
+                }
+                if let Some(serde_json::Value::Object(m)) = cm.resist_bonus.get("hull") {
+                    let (em, th, ki, ex) = extract_layer(m);
+                    hull_res_mods.push((em, th, ki, ex, !low_name.contains("damage control")));
+                }
+                // Flat resist map fallback (e.g. {"em": 0.2, ...})
+                if cm.resist_bonus.values().any(|v| v.is_number()) {
+                    let em = cm.resist_bonus.get("em").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let th = cm.resist_bonus.get("thermal").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let ki = cm.resist_bonus.get("kinetic").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let ex = cm.resist_bonus.get("explosive").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    if cat_low.contains("shield") {
+                        shield_res_mods.push((em, th, ki, ex, true));
+                    } else if cat_low.contains("armor") {
+                        armor_res_mods.push((em, th, ki, ex, true));
+                    }
                 }
             }
         }

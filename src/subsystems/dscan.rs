@@ -1,5 +1,5 @@
 // ==============================================================================
-// Adaptive Underworld Recon Array (A.U.R.A.) — Rust Edition
+// Adaptive Underworld Recon Array (A.U.R.A.) — Standard Edition
 // Copyright (C) 2026 JeffTheNerdDev96
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
@@ -8,7 +8,7 @@
 // Directional Scanner (D-Scan) Parser, Class Grouping & Snapshot Diffing Engine.
 
 use crate::core::eve_data::eve_data;
-use crate::core::input_safety::parse_float_safe;
+use crate::core::input_safety::{parse_float_safe, parse_int_eu_safe};
 use regex::Regex;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
@@ -77,7 +77,7 @@ fn parse_distance_au(text: &str) -> Option<(f64, bool)> {
         return Some((km / 149_597_870.7, km <= 1000.0));
     }
     if let Some(c) = rx.dist_m.captures(text) {
-        let m = parse_float_safe(&c[1])?;
+        let m = parse_int_eu_safe(&c[1]).map(|v| v as f64).or_else(|| parse_float_safe(&c[1]))?;
         return Some((m / 149_597_870_700.0, true));
     }
     None

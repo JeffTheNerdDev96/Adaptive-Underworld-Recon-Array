@@ -1,5 +1,5 @@
 // ==============================================================================
-// Adaptive Underworld Recon Array (A.U.R.A.) — Rust Edition
+// Adaptive Underworld Recon Array (A.U.R.A.) — Standard Edition
 // Copyright (C) 2026 JeffTheNerdDev96
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
@@ -14,7 +14,7 @@
 // - 15-minute TTL intel expiration & hop-range proximity alerts
 
 use crate::core::eve_data::eve_data;
-use crate::core::input_safety::{clamp_text, strip_control_chars, IncrementalLogDecoder};
+use crate::core::input_safety::{clamp_text, is_safe_log_file, strip_control_chars, IncrementalLogDecoder};
 use crate::subsystems::map::eve_map;
 use chrono::{DateTime, Utc};
 use regex::Regex;
@@ -74,6 +74,7 @@ struct IntelRegexes {
     count_kw: Regex,
     count_x: Regex,
     clear: Regex,
+    clear_negated: Regex,
     cyno: Regex,
     bubble: Regex,
     super_intensifier: Regex,
@@ -103,6 +104,10 @@ fn re() -> &'static IntelRegexes {
         .unwrap(),
         count_x: Regex::new(r"(?i)\bx\s*(\d{1,3})\b").unwrap(),
         clear: Regex::new(r"(?i)\b(?:clear|clr|clean|safe)\b").unwrap(),
+        clear_negated: Regex::new(
+            r"(?i)\b(?:not|no\s+longer|isn'?t|ain'?t|never|hardly)\s+(?:clear|clr|clean|safe)\b|\bunsafe\b|\bnot\s+safe\b",
+        )
+        .unwrap(),
         cyno: Regex::new(r"(?i)\b(?:cyno|cynos|cynou|lit|beacon|dropper|hotdrop|hot-drop)\b")
             .unwrap(),
         bubble: Regex::new(r"(?i)\b(?:bubble|bubbled|bubbles|drag)\b").unwrap(),
@@ -156,9 +161,18 @@ pub fn extract_channel_name(path: &Path) -> String {
 }
 
 /// Extract pilot solar system location from Local chatlog lines (BUG-PARSER-06).
+/// Anti-spoofing: only accepts `EVE System >`, `(none)`, `(notify)`, or header
+/// lines without a player chat `speaker >` prefix.
 pub fn parse_location_line(line: &str) -> Option<(String, Option<i64>)> {
     let clean = strip_control_chars(line);
-    if let Some(cap) = re().local_change.captures(&clean) {
+    let trimmed = clean.trim();
+    if let Some(cap) = re().chat_line.captures(trimmed) {
+        let speaker = cap[2].trim();
+        if !speaker.eq_ignore_ascii_case("EVE System") {
+            return None;
+        }
+    }
+    if let Some(cap) = re().local_change.captures(trimmed) {
         let sys_raw = cap[1].trim();
         if let Some((id, sys)) = eve_map().lookup_system(sys_raw) {
             return Some((sys.name.clone(), Some(id)));
@@ -167,7 +181,7 @@ pub fn parse_location_line(line: &str) -> Option<(String, Option<i64>)> {
             return Some((sys_raw.to_string(), None));
         }
     }
-    if let Some(cap) = re().channel_id.captures(&clean) {
+    if let Some(cap) = re().channel_id.captures(trimmed) {
         if let Ok(sid) = cap[1].parse::<i64>() {
             let abs_id = sid.abs();
             if abs_id > 30_000_000 {
@@ -271,10 +285,9 @@ pub fn parse_intel_line(
 
     let system_name = matched_system?;
 
-    let is_clear = rx.clear.is_match(&message);
     let has_cyno = rx.cyno.is_match(&message);
     let has_bubble = rx.bubble.is_match(&message);
-    let pilot_count = if is_clear { 0 } else { extract_pilot_count(&message) };
+    let raw_count = extract_pilot_count(&message);
 
     // Detect mentioned ship hulls
     let mut ships = Vec::new();
@@ -288,6 +301,12 @@ pub fn parse_intel_line(
             }
         }
     }
+
+    // Clear negation & hostile override: negated clear ("not clear", "unsafe") or
+    // explicit hostile indicators (ships, cyno, bubble, count > 1) override CLEAR.
+    let has_explicit_hostile = has_cyno || has_bubble || !ships.is_empty() || raw_count > 1;
+    let is_clear = rx.clear.is_match(&message) && !rx.clear_negated.is_match(&message) && !has_explicit_hostile;
+    let pilot_count = if is_clear { 0 } else { raw_count };
 
     let sanitized_for_cap = rx.super_intensifier.replace_all(&message, "");
     let has_capital = rx.capital_kw.is_match(&sanitized_for_cap);
@@ -394,6 +413,22 @@ impl IntelService {
             }
             self.active_threats
                 .insert(report.system_name.clone(), report.clone());
+            // Bound active_threats to 200 entries with inline expiration pruning
+            if self.active_threats.len() > 200 {
+                self.expire_old_threats();
+                while self.active_threats.len() > 200 {
+                    if let Some(oldest_key) = self
+                        .active_threats
+                        .iter()
+                        .min_by_key(|(_, r)| r.received_at)
+                        .map(|(k, _)| k.clone())
+                    {
+                        self.active_threats.remove(&oldest_key);
+                    } else {
+                        break;
+                    }
+                }
+            }
         }
 
         self.reports.push_front(report);
@@ -488,6 +523,9 @@ impl IntelService {
 
         let mut new_reports = Vec::new();
         for tf in self.tailed_files.values_mut() {
+            if !is_safe_log_file(&tf.path) {
+                continue;
+            }
             let Ok(mut file) = File::open(&tf.path) else {
                 continue;
             };

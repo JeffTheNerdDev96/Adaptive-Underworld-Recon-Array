@@ -1,5 +1,5 @@
 // ==============================================================================
-// Adaptive Underworld Recon Array (A.U.R.A.) — Rust Edition
+// Adaptive Underworld Recon Array (A.U.R.A.) — Standard Edition
 // Copyright (C) 2026 JeffTheNerdDev96
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
@@ -459,7 +459,7 @@ fn run_mumble_session(
     // 1. Send Version (1.4.0 => (1<<16)|(4<<8)|0)
     let mut ver_pb = Vec::new();
     pb_write_field_varint(&mut ver_pb, 1, (1 << 16) | (4 << 8));
-    pb_write_field_bytes(&mut ver_pb, 2, b"A.U.R.A. Rust 1.0");
+    pb_write_field_bytes(&mut ver_pb, 2, b"A.U.R.A. Standard 1.0");
     pb_write_field_bytes(&mut ver_pb, 3, std::env::consts::OS.as_bytes());
     send_mumble_packet(&mut tls, MSG_VERSION, &ver_pb)?;
 

@@ -1,41 +1,93 @@
 // ==============================================================================
-// Adaptive Underworld Recon Array (A.U.R.A.) — Rust Edition
+// Adaptive Underworld Recon Array (A.U.R.A.) — Standard Edition
 // Copyright (C) 2026 JeffTheNerdDev96
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // ==============================================================================
 //
-// Tab 1: Live Intel Radar
+// Tab 1: Live Intel Radar (v1.0-beta layout + full Radar Options modal, zero AI)
 
-use crate::core::config::AppConfig;
+use crate::core::config::{AppConfig, ChannelFilterMode};
 use crate::core::events::{AppEvent, EventBus};
 use crate::subsystems::intel::{parse_intel_line, IntelService, ThreatLevel};
+use crate::subsystems::map::eve_map;
 use crate::ui::theme;
-use egui::{Color32, RichText, ScrollArea};
+use egui::{Color32, RichText, ScrollArea, Stroke};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntelFeedFilter {
+    AllActivity,
+    LowAndUp,
+    ElevatedAndUp,
+    HighAndCritical,
+    CriticalOnly,
+}
+
+impl IntelFeedFilter {
+    fn label(&self) -> &'static str {
+        match self {
+            IntelFeedFilter::AllActivity => "All Activity",
+            IntelFeedFilter::LowAndUp => "LOW & Above",
+            IntelFeedFilter::ElevatedAndUp => "ELEVATED & Above",
+            IntelFeedFilter::HighAndCritical => "HIGH & CRITICAL",
+            IntelFeedFilter::CriticalOnly => "CRITICAL Only",
+        }
+    }
+
+    fn matches(&self, t: ThreatLevel) -> bool {
+        match self {
+            IntelFeedFilter::AllActivity => true,
+            IntelFeedFilter::LowAndUp => t >= ThreatLevel::Low,
+            IntelFeedFilter::ElevatedAndUp => t >= ThreatLevel::Elevated,
+            IntelFeedFilter::HighAndCritical => t >= ThreatLevel::High,
+            IntelFeedFilter::CriticalOnly => t == ThreatLevel::Critical,
+        }
+    }
+}
 
 pub struct IntelTabState {
+    pub feed_filter: IntelFeedFilter,
+    pub show_radar_options: bool,
     pub manual_input: String,
-    pub filter_text: String,
-    pub only_within_alert_hops: bool,
 }
 
 impl Default for IntelTabState {
     fn default() -> Self {
         Self {
+            feed_filter: IntelFeedFilter::AllActivity,
+            show_radar_options: false,
             manual_input: String::new(),
-            filter_text: String::new(),
-            only_within_alert_hops: false,
         }
     }
 }
 
-fn threat_color(t: ThreatLevel) -> Color32 {
+fn threat_colors(t: ThreatLevel) -> (Color32, Color32, Color32) {
     match t {
-        ThreatLevel::Clear => theme::STATUS_ONLINE,
-        ThreatLevel::Low => theme::HUD_CYAN,
-        ThreatLevel::Elevated => theme::HUD_AMBER,
-        ThreatLevel::High => Color32::from_rgb(0xEA, 0x58, 0x0C),
-        ThreatLevel::Critical => theme::CARTEL_ALERT,
+        ThreatLevel::Clear => (
+            theme::STATUS_ONLINE,
+            Color32::from_rgb(0x10, 0x24, 0x1B),
+            theme::STATUS_ONLINE,
+        ),
+        ThreatLevel::Low => (
+            theme::HUD_CYAN,
+            Color32::from_rgb(0x10, 0x1D, 0x26),
+            theme::HUD_CYAN,
+        ),
+        ThreatLevel::Elevated => (
+            Color32::from_rgb(0xD4, 0xAF, 0x17),
+            Color32::from_rgb(0x26, 0x20, 0x0A),
+            theme::HUD_AMBER,
+        ),
+        ThreatLevel::High => (
+            Color32::from_rgb(0xEA, 0x58, 0x0C),
+            Color32::from_rgb(0x2B, 0x16, 0x0B),
+            Color32::from_rgb(0xFB, 0x92, 0x3C),
+        ),
+        ThreatLevel::Critical => (
+            theme::CARTEL_ALERT,
+            Color32::from_rgb(0x2E, 0x10, 0x10),
+            theme::CARTEL_ALERT,
+        ),
     }
 }
 
@@ -46,189 +98,407 @@ pub fn show(
     config: &mut AppConfig,
     bus: &EventBus,
 ) {
+    // Row 1: Title + Watching Logs pill (left) | Feed Filter + Radar Options (right)
     ui.horizontal(|ui| {
-        theme::section_heading(ui, "LIVE INTEL RADAR");
-        ui.separator();
-        let toggle_lbl = if intel.monitoring_active {
-            "⏹ Stop Log Tailing"
+        ui.label(RichText::new("Live Intel").color(theme::CARTEL_VERMILION).size(14.0).strong());
+        ui.label(RichText::new("Radar").color(theme::BONE_WHITE).size(14.0).strong());
+        ui.add_space(6.0);
+        let pill_txt = if intel.monitoring_active {
+            "● WATCHING LOGS"
         } else {
-            "▶ Start Log Tailing"
+            "○ LOG WATCHER STANDBY"
         };
-        if ui.button(toggle_lbl).clicked() {
+        let pill_fg = if intel.monitoring_active {
+            theme::STATUS_ONLINE
+        } else {
+            theme::BONE_MUTED
+        };
+        let pill_bg = if intel.monitoring_active {
+            theme::STATUS_ONLINE_BG
+        } else {
+            theme::VOID_PANEL
+        };
+        let pill_btn = egui::Button::new(RichText::new(pill_txt).color(pill_fg).strong().small())
+            .fill(pill_bg)
+            .stroke(Stroke::new(1.0_f32, pill_fg))
+            .corner_radius(egui::CornerRadius::same(4));
+        if ui.add(pill_btn).clicked() {
             intel.monitoring_active = !intel.monitoring_active;
         }
-        ui.separator();
-        ui.label("Pilot System:");
-        let resp = ui.add(
-            egui::TextEdit::singleline(&mut intel.pilot_system)
-                .desired_width(120.0)
-                .hint_text("e.g. Jita"),
-        );
-        if resp.changed() {
-            config.current_system = intel.pilot_system.clone();
-            intel.recompute_hops();
-        }
-        ui.label("Alert Hops:");
-        if ui
-            .add(egui::DragValue::new(&mut intel.alert_max_hops).range(1..=15))
-            .changed()
-        {
-            config.alert_max_hops = intel.alert_max_hops;
-        }
-        ui.checkbox(&mut state.only_within_alert_hops, "Within Alert Range");
-        if ui.button("Clear Feed").clicked() {
-            intel.reports.clear();
-            intel.active_threats.clear();
-            intel.last_alert_banner = None;
-        }
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.add(theme::slate_button("⚙ Radar Options")).clicked() {
+                state.show_radar_options = !state.show_radar_options;
+            }
+            egui::ComboBox::from_id_salt("intel_feed_filter")
+                .selected_text(state.feed_filter.label())
+                .width(155.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut state.feed_filter, IntelFeedFilter::AllActivity, "All Activity");
+                    ui.selectable_value(&mut state.feed_filter, IntelFeedFilter::LowAndUp, "LOW & Above");
+                    ui.selectable_value(&mut state.feed_filter, IntelFeedFilter::ElevatedAndUp, "ELEVATED & Above");
+                    ui.selectable_value(&mut state.feed_filter, IntelFeedFilter::HighAndCritical, "HIGH & CRITICAL");
+                    ui.selectable_value(&mut state.feed_filter, IntelFeedFilter::CriticalOnly, "CRITICAL Only");
+                });
+            ui.label(RichText::new("Feed Filter:").color(theme::BONE_IVORY).small());
+        });
     });
 
-    if let Some(ref banner) = intel.last_alert_banner {
-        egui::Frame::NONE
-            .fill(theme::CARTEL_CRIMSON_DIM)
-            .stroke(egui::Stroke::new(1.0_f32, theme::CARTEL_ALERT))
-            .inner_margin(6.0)
-            .corner_radius(4.0)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("⚠ PROXIMITY ALERT:").color(theme::HUD_AMBER).strong());
-                    ui.label(RichText::new(banner).color(theme::BONE_WHITE).strong());
+    // Subheader telemetry lines matching v1.0-beta screenshot
+    let active_mode = config.channel_filter_mode.label();
+    ui.label(
+        RichText::new(format!(
+            "Channel Filter: {}  ·  Tracker: {}  ·  Multibox Limit: {}",
+            active_mode, config.monitored_character, config.max_multibox_clients
+        ))
+        .color(theme::BONE_MUTED)
+        .small(),
+    );
+    let region_label = eve_map()
+        .lookup_system(&intel.pilot_system)
+        .map(|(_, s)| format!("{} · {}", s.name, s.region))
+        .unwrap_or_else(|| intel.pilot_system.clone());
+    let mut flags = Vec::new();
+    if config.feed_in_range_only {
+        flags.push("In-Range Only");
+    }
+    if config.feed_hide_system_clears {
+        flags.push("Hiding CLR");
+    }
+    if config.desktop_alerts_enabled {
+        flags.push("Desktop Alerts ON");
+    }
+    ui.label(
+        RichText::new(format!(
+            "Current system: {} — alerting within {} jumps.{}",
+            region_label,
+            intel.alert_max_hops,
+            if flags.is_empty() {
+                String::new()
+            } else {
+                format!("  [{}]", flags.join(" · "))
+            }
+        ))
+        .color(theme::CARTEL_VERMILION)
+        .small(),
+    );
+
+    // Popout Modal: Live Intel Radar Options (port of Python RadarOptionsDialog, zero AI)
+    if state.show_radar_options {
+        let mut open = true;
+        let mut close_done = false;
+        egui::Window::new("A.U.R.A. — Live Intel Radar Options")
+            .open(&mut open)
+            .resizable(true)
+            .default_width(560.0)
+            .show(ui.ctx(), |ui| {
+                ui.label(
+                    RichText::new("Configure tactical chatlog tracking, monitored channels, threat alert radius, and feed filters.")
+                        .color(theme::BONE_MUTED)
+                        .small(),
+                );
+                ui.add_space(6.0);
+
+                // Section 1: LOG DIRECTORY & MONITORED CHANNELS
+                theme::card_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    theme::tab_kicker(ui, "LOG DIRECTORY & MONITORED CHANNELS");
+                    ui.add_space(4.0);
+
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut config.eve_logs_dir)
+                                .desired_width((ui.available_width() - 120.0).max(200.0))
+                                .hint_text("EVE Online Logs Directory"),
+                        );
+                        if ui.add(theme::slate_button("📁 Browse Folder")).clicked() {
+                            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                config.eve_logs_dir = dir.to_string_lossy().into_owned();
+                            }
+                        }
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Channel Filter:").strong().small());
+                        egui::ComboBox::from_id_salt("radar_ch_filter_mode")
+                            .selected_text(config.channel_filter_mode.label())
+                            .width((ui.available_width() - 10.0).max(220.0))
+                            .show_ui(ui, |ui| {
+                                for mode in ChannelFilterMode::ALL {
+                                    ui.selectable_value(&mut config.channel_filter_mode, mode, mode.label());
+                                }
+                            });
+                    });
+
+                    ui.add(
+                        egui::TextEdit::singleline(&mut config.custom_intel_channels)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("Custom channel keywords (e.g. imperium, delve, horde, standing)"),
+                    );
+
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Multibox Clients:").strong().small());
+                        ui.add(egui::DragValue::new(&mut config.max_multibox_clients).range(1..=32));
+                        ui.label(
+                            RichText::new("(Max concurrent EVE gamelog tails; defaults to 4)")
+                                .color(theme::BONE_MUTED)
+                                .small(),
+                        );
+                    });
+                });
+
+                ui.add_space(6.0);
+
+                // Section 2: PROXIMITY & NOTIFICATION ALERTS
+                theme::card_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    theme::tab_kicker(ui, "PROXIMITY & NOTIFICATION ALERTS");
+                    ui.add_space(4.0);
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Character Tracker:").strong().small());
+                        ui.add(
+                            egui::TextEdit::singleline(&mut config.monitored_character)
+                                .desired_width(130.0)
+                                .hint_text("Auto"),
+                        );
+                        ui.label(RichText::new("Pilot System:").strong().small());
+                        let r_sys = ui.add(
+                            egui::TextEdit::singleline(&mut intel.pilot_system)
+                                .desired_width(120.0)
+                                .hint_text("e.g. Jita"),
+                        );
+                        if r_sys.changed() {
+                            config.current_system = intel.pilot_system.clone();
+                            intel.recompute_hops();
+                        }
+                    });
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Alert Range (jumps):").strong().small());
+                        if ui.add(egui::DragValue::new(&mut intel.alert_max_hops).range(0..=20)).changed() {
+                            config.alert_max_hops = intel.alert_max_hops;
+                        }
+                        ui.label(RichText::new("Min Alert Level:").strong().small());
+                        egui::ComboBox::from_id_salt("radar_min_alert_lvl")
+                            .selected_text(&config.alert_min_level)
+                            .width(100.0)
+                            .show_ui(ui, |ui| {
+                                for lvl in ["LOW", "ELEVATED", "HIGH", "CRITICAL"] {
+                                    ui.selectable_value(&mut config.alert_min_level, lvl.to_string(), lvl);
+                                }
+                            });
+                        ui.label(RichText::new("Debounce (s):").strong().small());
+                        ui.add(egui::DragValue::new(&mut config.alert_debounce_sec).range(0..=120));
+                    });
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Intel TTL (min):").strong().small());
+                        if ui.add(egui::DragValue::new(&mut config.intel_ttl_minutes).range(1..=120)).changed() {
+                            intel.ttl_minutes = config.intel_ttl_minutes;
+                        }
+                    });
+
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(&mut config.feed_in_range_only, "Show in-range only");
+                        ui.checkbox(&mut config.desktop_alerts_enabled, "Desktop threat alerts");
+                        ui.checkbox(&mut config.feed_hide_system_clears, "Hide System Clear (CLR)");
+                    });
+                });
+
+                ui.add_space(6.0);
+
+                // Section 3: Manual Intel Test Input
+                theme::card_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Manual Intel Line:").strong().small());
+                        let m = ui.add(
+                            egui::TextEdit::singleline(&mut state.manual_input)
+                                .desired_width((ui.available_width() - 75.0).max(160.0))
+                                .hint_text("Paste intel line and press Enter..."),
+                        );
+                        if (ui.add(theme::slate_button("Ingest")).clicked()
+                            || (m.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))))
+                            && !state.manual_input.trim().is_empty()
+                        {
+                            if let Some(rep) = parse_intel_line(&state.manual_input, "Manual", &intel.pilot_system) {
+                                intel.ingest_report(rep);
+                                state.manual_input.clear();
+                            }
+                        }
+                    });
+                });
+
+                ui.add_space(6.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add_sized(egui::vec2(120.0, 30.0), theme::crimson_button("Done")).clicked() {
+                        let _ = config.save();
+                        close_done = true;
+                    }
                 });
             });
+        if !open || close_done {
+            state.show_radar_options = false;
+        }
     }
 
-    ui.add_space(4.0);
-
-    // Manual / Paste Intel Test Bar
-    ui.horizontal(|ui| {
-        ui.label("Paste / Test Intel Line:");
-        let resp = ui.add(
-            egui::TextEdit::singleline(&mut state.manual_input)
-                .desired_width(420.0)
-                .hint_text("e.g. [ 2026.11.28 12:00:00 ] Scout > Old Man Star +5 Sabre Locus cyno"),
-        );
-        if (ui.button("Ingest").clicked()
-            || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))))
-            && !state.manual_input.trim().is_empty()
-        {
-            if let Some(rep) = parse_intel_line(&state.manual_input, "Manual", &intel.pilot_system) {
-                intel.ingest_report(rep);
-                state.manual_input.clear();
-            }
-        }
-        ui.separator();
-        ui.label("Filter:");
-        ui.add(
-            egui::TextEdit::singleline(&mut state.filter_text)
-                .desired_width(140.0)
-                .hint_text("system / ship / pilot"),
-        );
-    });
-
-    ui.separator();
-
-    // Split: Active Threat Radar (left) & Live Feed Stream (right)
-    ui.columns(2, |cols| {
-        cols[0].label(
-            RichText::new(format!(
-                "Active Threats ({} systems, {}m TTL)",
-                intel.active_threats.len(),
-                intel.ttl_minutes
-            ))
-            .color(theme::HUD_AMBER)
-            .strong(),
-        );
+    // Center: Large blackened-metal feed well with full-width alert cards
+    let feed_height = (ui.available_height() - 42.0).max(200.0);
+    theme::well_frame().show(ui, |ui| {
+        ui.set_min_size(egui::vec2(ui.available_width(), feed_height));
         ScrollArea::vertical()
-            .id_salt("intel_active_threats")
-            .max_height(cols[0].available_height() - 10.0)
-            .show(&mut cols[0], |ui| {
-                let mut threats: Vec<_> = intel.active_threats.values().cloned().collect();
-                threats.sort_by(|a, b| {
-                    b.threat_level
-                        .cmp(&a.threat_level)
-                        .then_with(|| a.hops_from_pilot.cmp(&b.hops_from_pilot))
-                });
-                for rep in threats {
-                    if state.only_within_alert_hops
+            .id_salt("intel_radar_cards")
+            .max_height(feed_height)
+            .show(ui, |ui| {
+                if intel.reports.is_empty() {
+                    ui.add_space(12.0);
+                    ui.label(
+                        RichText::new("No intel reports yet. Click 'WATCHING LOGS' to tail EVE Chatlogs, or click 'Test Threat Ping' below.")
+                            .color(theme::BONE_MUTED)
+                            .italics(),
+                    );
+                }
+                for rep in &intel.reports {
+                    if !state.feed_filter.matches(rep.threat_level) {
+                        continue;
+                    }
+                    if config.feed_hide_system_clears && rep.is_clear {
+                        continue;
+                    }
+                    if config.feed_in_range_only
                         && rep.hops_from_pilot.is_none_or(|h| h > intel.alert_max_hops)
                     {
                         continue;
                     }
+
+                    let (border_col, bg_col, badge_col) = threat_colors(rep.threat_level);
+                    let hop_str = rep
+                        .hops_from_pilot
+                        .map(|h| format!("{}j", h))
+                        .unwrap_or_else(|| "?".to_string());
+                    let time_short = rep
+                        .timestamp_str
+                        .split_whitespace()
+                        .last()
+                        .unwrap_or(&rep.timestamp_str);
+
                     egui::Frame::NONE
-                        .fill(theme::VOID_PANEL)
-                        .stroke(egui::Stroke::new(1.0_f32, threat_color(rep.threat_level)))
-                        .inner_margin(6.0)
-                        .corner_radius(4.0)
+                        .fill(bg_col)
+                        .stroke(Stroke::new(1.0_f32, border_col))
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .corner_radius(egui::CornerRadius::same(4))
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label(
-                                    RichText::new(format!("[{}]", rep.threat_level.as_str()))
-                                        .color(threat_color(rep.threat_level))
-                                        .strong(),
+                                    RichText::new(format!("[{}]", time_short))
+                                        .monospace()
+                                        .color(theme::BONE_IVORY),
                                 );
-                                if ui.link(RichText::new(&rep.system_name).strong()).clicked() {
+                                if ui
+                                    .link(
+                                        RichText::new(rep.system_name.to_uppercase())
+                                            .monospace()
+                                            .color(theme::BONE_WHITE)
+                                            .strong(),
+                                    )
+                                    .clicked()
+                                {
                                     bus.publish(AppEvent::FocusSystemOnMap {
                                         system_name: rep.system_name.clone(),
                                     });
                                 }
-                                let hop_str = rep
-                                    .hops_from_pilot
-                                    .map(|h| format!("{}j", h))
-                                    .unwrap_or_else(|| "?j".to_string());
-                                ui.label(RichText::new(hop_str).color(theme::HUD_AMBER));
-                                if rep.has_cyno {
-                                    ui.label(RichText::new("CYNO").color(theme::CARTEL_ALERT).strong());
-                                }
-                                if rep.has_bubble {
-                                    ui.label(RichText::new("BUBBLE").color(theme::HUD_AMBER).strong());
-                                }
-                                ui.label(format!("~{} hostiles", rep.pilot_count));
+                                ui.label(
+                                    RichText::new(format!(
+                                        " · range {} · {} · [{}]",
+                                        hop_str,
+                                        rep.threat_level.as_str(),
+                                        rep.channel
+                                    ))
+                                    .monospace()
+                                    .color(badge_col)
+                                    .strong(),
+                                );
                             });
+
+                            let mut tags = Vec::new();
+                            if rep.has_cyno {
+                                tags.push("[CYNO LIT]");
+                            }
+                            if rep.has_bubble {
+                                tags.push("[BUBBLE]");
+                            }
                             if !rep.ship_classes.is_empty() {
                                 ui.label(
-                                    RichText::new(format!("Ships: {}", rep.ship_classes.join(", ")))
-                                        .color(theme::BONE_IVORY)
-                                        .small(),
+                                    RichText::new(format!(
+                                        "  • {} Hostile(s)  [{}] {}",
+                                        rep.pilot_count,
+                                        rep.ship_classes.join(", "),
+                                        tags.join(" ")
+                                    ))
+                                    .monospace()
+                                    .color(theme::BONE_WHITE)
+                                    .small(),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "  • {} Hostile(s) {}",
+                                        rep.pilot_count,
+                                        tags.join(" ")
+                                    ))
+                                    .monospace()
+                                    .color(theme::BONE_WHITE)
+                                    .small(),
                                 );
                             }
-                            ui.label(RichText::new(&rep.raw_message).color(theme::BONE_MUTED).small());
-                        });
-                    ui.add_space(4.0);
-                }
-            });
 
-        cols[1].label(
-            RichText::new(format!("Live Intel Stream ({} events)", intel.reports.len()))
-                .color(theme::HUD_AMBER)
-                .strong(),
-        );
-        let filter_low = state.filter_text.trim().to_lowercase();
-        ScrollArea::vertical()
-            .id_salt("intel_feed_scroll")
-            .max_height(cols[1].available_height() - 10.0)
-            .show(&mut cols[1], |ui| {
-                for rep in &intel.reports {
-                    if !filter_low.is_empty()
-                        && !rep.system_name.to_lowercase().contains(&filter_low)
-                        && !rep.raw_message.to_lowercase().contains(&filter_low)
-                        && !rep.reporter.to_lowercase().contains(&filter_low)
-                    {
-                        continue;
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(&rep.timestamp_str).color(theme::BONE_MUTED).small());
-                        ui.label(
-                            RichText::new(format!("[{}]", rep.threat_level.as_str()))
-                                .color(threat_color(rep.threat_level))
-                                .strong()
-                                .small(),
-                        );
-                        ui.label(RichText::new(&rep.system_name).color(theme::BONE_WHITE).strong());
-                        ui.label(RichText::new(format!("({}):", rep.reporter)).color(theme::HUD_CYAN).small());
-                        ui.label(RichText::new(&rep.raw_message).color(theme::BONE_IVORY));
-                    });
-                    ui.separator();
+                            ui.label(
+                                RichText::new(format!("  {} > \"{}\"", rep.reporter, rep.raw_message))
+                                    .monospace()
+                                    .color(theme::BONE_IVORY)
+                                    .small(),
+                            );
+                        });
+                    ui.add_space(6.0);
                 }
             });
+    });
+
+    // Bottom full-width 2-button bar: Clear Feed (left) + Test Threat Ping (right)
+    ui.add_space(4.0);
+    ui.columns(2, |cols| {
+        if cols[0]
+            .add_sized(
+                egui::vec2(cols[0].available_width(), 28.0),
+                theme::slate_button("Clear Feed"),
+            )
+            .clicked()
+        {
+            intel.reports.clear();
+            intel.active_threats.clear();
+            intel.last_alert_banner = None;
+        }
+        if cols[1]
+            .add_sized(
+                egui::vec2(cols[1].available_width(), 28.0),
+                theme::crimson_button("Test Threat Ping"),
+            )
+            .clicked()
+        {
+            let sample = format!(
+                "[ 2026.11.30 12:55:50 ] ReconScout > {} +4 Sabre Dramiel bubble",
+                if intel.pilot_system.is_empty() {
+                    "Jita"
+                } else {
+                    &intel.pilot_system
+                }
+            );
+            if let Some(rep) = parse_intel_line(&sample, "alliance.intel", &intel.pilot_system) {
+                intel.ingest_report(rep);
+            }
+        }
     });
 }

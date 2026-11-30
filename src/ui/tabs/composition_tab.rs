@@ -1,13 +1,13 @@
 // ==============================================================================
-// Adaptive Underworld Recon Array (A.U.R.A.) — Rust Edition
+// Adaptive Underworld Recon Array (A.U.R.A.) — Standard Edition
 // Copyright (C) 2026 JeffTheNerdDev96
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // ==============================================================================
 //
-// Tab 4: Fleet Composition Analyzer (Friendly vs. Hostile)
+// Tab 4: Composition Analyzer (v1.0-beta layout, zero AI buttons)
 
-use crate::subsystems::fleet_comp::{evaluate_matchup, FleetBreakdown, MatchupAssessment};
+use crate::subsystems::fleet_comp::{evaluate_matchup, MatchupAssessment};
 use crate::ui::theme;
 use egui::{RichText, ScrollArea};
 
@@ -27,84 +27,114 @@ impl Default for CompositionTabState {
     }
 }
 
-fn render_breakdown_card(ui: &mut egui::Ui, title: &str, accent: egui::Color32, fb: &FleetBreakdown) {
-    egui::Frame::NONE
-        .fill(theme::VOID_PANEL)
-        .stroke(egui::Stroke::new(1.0_f32, accent))
-        .inner_margin(8.0)
-        .corner_radius(4.0)
-        .show(ui, |ui| {
-            ui.label(RichText::new(format!("{} ({} ships)", title, fb.total_ships)).color(accent).strong());
-            egui::Grid::new(format!("grid_{}", title)).striped(true).show(ui, |ui| {
-                ui.label("Mainline DPS:"); ui.label(fb.mainline_dps.to_string()); ui.end_row();
-                ui.label("Logistics:"); ui.label(fb.logistics.to_string()); ui.end_row();
-                ui.label("Strategic Cruisers (T3C):"); ui.label(fb.strategic_cruisers.to_string()); ui.end_row();
-                ui.label("Interdictors / Tackle:"); ui.label(fb.tackle_dictors.to_string()); ui.end_row();
-                ui.label("T2 Recons / EWAR:"); ui.label(fb.recons_ewar.to_string()); ui.end_row();
-                ui.label("Covert Ops / Bombers:"); ui.label(fb.covert_ops.to_string()); ui.end_row();
-                ui.label("Capitals / Supers:"); ui.label(fb.capitals.to_string()); ui.end_row();
-                ui.label("Support / Other:"); ui.label(fb.support_other.to_string()); ui.end_row();
-            });
-        });
-}
-
 pub fn show(ui: &mut egui::Ui, state: &mut CompositionTabState) {
-    ui.horizontal(|ui| {
-        theme::section_heading(ui, "FLEET COMPOSITION & MATCHUP ANALYZER");
-        ui.separator();
-        if ui.button("Evaluate Matchup").clicked() {
-            state.assessment = evaluate_matchup(&state.friendly_input, &state.hostile_input);
-        }
-        if ui.button("Clear").clicked() {
-            state.friendly_input.clear();
-            state.hostile_input.clear();
-            state.assessment = evaluate_matchup("", "");
-        }
-    });
+    theme::tab_kicker(ui, "COMPOSITION");
 
-    ui.add_space(4.0);
-
+    // Top 2-column paste cards
     ui.columns(2, |cols| {
-        cols[0].label(RichText::new("Friendly Fleet (Fleet Comp / D-Scan):").color(theme::STATUS_ONLINE).strong());
-        let r1 = cols[0].add(
-            egui::TextEdit::multiline(&mut state.friendly_input)
-                .desired_width(f32::INFINITY)
-                .desired_rows(8)
-                .code_editor(),
-        );
-        cols[1].label(RichText::new("Hostile Fleet (D-Scan / Intel):").color(theme::CARTEL_ALERT).strong());
-        let r2 = cols[1].add(
-            egui::TextEdit::multiline(&mut state.hostile_input)
-                .desired_width(f32::INFINITY)
-                .desired_rows(8)
-                .code_editor(),
-        );
-        if r1.changed() || r2.changed() {
-            state.assessment = evaluate_matchup(&state.friendly_input, &state.hostile_input);
-        }
+        theme::card_frame().show(&mut cols[0], |ui| {
+            ui.label(RichText::new("Friendly fleet (Fleet window / chat)").color(theme::BONE_IVORY).small().strong());
+            let r = ui.add(
+                egui::TextEdit::multiline(&mut state.friendly_input)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(5)
+                    .code_editor()
+                    .hint_text("Paste friendly hulls — fleet window, overview, intel, or a list."),
+            );
+            if r.changed() {
+                state.assessment = evaluate_matchup(&state.friendly_input, &state.hostile_input);
+            }
+            ui.label(
+                RichText::new(format!("{} hulls", state.assessment.friendly.total_ships))
+                    .color(theme::BONE_MUTED)
+                    .small(),
+            );
+        });
+
+        theme::card_frame().show(&mut cols[1], |ui| {
+            ui.label(RichText::new("Hostile D-scan / grid").color(theme::BONE_IVORY).small().strong());
+            let r = ui.add(
+                egui::TextEdit::multiline(&mut state.hostile_input)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(5)
+                    .code_editor()
+                    .hint_text("Paste hostile D-scan, overview, or intel channel lines."),
+            );
+            if r.changed() {
+                state.assessment = evaluate_matchup(&state.friendly_input, &state.hostile_input);
+            }
+            ui.label(
+                RichText::new(format!("{} hulls", state.assessment.hostile.total_ships))
+                    .color(theme::BONE_MUTED)
+                    .small(),
+            );
+        });
     });
 
-    ui.add_space(6.0);
+    // Full-width crimson Auto-Analyze Matchup button (no AI button)
+    if ui
+        .add_sized(
+            egui::vec2(ui.available_width(), 30.0),
+            theme::crimson_button("Auto-Analyze Matchup"),
+        )
+        .clicked()
+    {
+        state.assessment = evaluate_matchup(&state.friendly_input, &state.hostile_input);
+    }
 
-    // Verdict banner
-    egui::Frame::NONE
-        .fill(theme::BURNT_IRON)
-        .stroke(egui::Stroke::new(1.0_f32, theme::HUD_AMBER))
-        .inner_margin(8.0)
-        .corner_radius(4.0)
-        .show(ui, |ui| {
-            ui.label(RichText::new(&state.assessment.verdict).color(theme::HUD_AMBER).strong());
-            for note in &state.assessment.tactical_notes {
-                ui.label(RichText::new(format!("• {}", note)).color(theme::BONE_WHITE));
-            }
+    // Middle: Tactical breakdown table (Role / Category | Friendly | Enemy | Delta)
+    ui.label(RichText::new("Tactical breakdown").color(theme::BONE_IVORY).small().strong());
+    let f = &state.assessment.friendly;
+    let h = &state.assessment.hostile;
+    let rows = [
+        ("Mainline DPS", f.mainline_dps, h.mainline_dps),
+        ("Logistics", f.logistics, h.logistics),
+        ("Strategic Cruisers (T3C)", f.strategic_cruisers, h.strategic_cruisers),
+        ("Interdictors / Tackle", f.tackle_dictors, h.tackle_dictors),
+        ("T2 Recons / EWAR", f.recons_ewar, h.recons_ewar),
+        ("Covert Ops / Bombers", f.covert_ops, h.covert_ops),
+        ("Capitals / Supers", f.capitals, h.capitals),
+        ("Support / Other", f.support_other, h.support_other),
+    ];
+
+    theme::well_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ScrollArea::vertical().id_salt("comp_table").max_height(185.0).show(ui, |ui| {
+            egui::Grid::new("comp_delta_grid")
+                .striped(true)
+                .min_col_width(140.0)
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Role / Category").strong());
+                    ui.label(RichText::new("Friendly (Count)").strong());
+                    ui.label(RichText::new("Enemy (Count)").strong());
+                    ui.label(RichText::new("Delta").strong());
+                    ui.end_row();
+                    for (role, fc, hc) in rows {
+                        let delta = fc as isize - hc as isize;
+                        let d_col = if delta > 0 {
+                            theme::STATUS_ONLINE
+                        } else if delta < 0 {
+                            theme::CARTEL_ALERT
+                        } else {
+                            theme::BONE_MUTED
+                        };
+                        ui.label(role);
+                        ui.label(fc.to_string());
+                        ui.label(hc.to_string());
+                        ui.label(RichText::new(format!("{:+}", delta)).color(d_col).strong());
+                        ui.end_row();
+                    }
+                });
         });
+    });
 
-    ui.add_space(6.0);
-
-    ScrollArea::vertical().id_salt("comp_breakdown").show(ui, |ui| {
-        ui.columns(2, |cols| {
-            render_breakdown_card(&mut cols[0], "FRIENDLY FLEET", theme::STATUS_ONLINE, &state.assessment.friendly);
-            render_breakdown_card(&mut cols[1], "HOSTILE FLEET", theme::CARTEL_ALERT, &state.assessment.hostile);
-        });
+    // Bottom: Engagement assessment well
+    ui.label(RichText::new("Engagement assessment").color(theme::BONE_IVORY).small().strong());
+    theme::well_frame().show(ui, |ui| {
+        ui.set_min_size(egui::vec2(ui.available_width(), ui.available_height().max(70.0)));
+        ui.label(RichText::new(&state.assessment.verdict).color(theme::HUD_AMBER).strong());
+        for note in &state.assessment.tactical_notes {
+            ui.label(RichText::new(format!("• {}", note)).color(theme::BONE_WHITE).small());
+        }
     });
 }

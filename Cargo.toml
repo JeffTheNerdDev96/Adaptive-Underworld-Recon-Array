@@ -3,7 +3,7 @@ name = "aura-rust"
 version = "1.0.0"
 edition = "2024"
 authors = ["JeffTheNerdDev96"]
-description = "Adaptive Underworld Recon Array (A.U.R.A.) — your all-in-one EVE Online tool. Main edition: offline-first tactical companion with zero ESI calls and no AI or local models."
+description = "Adaptive Underworld Recon Array (A.U.R.A.) — your all-in-one EVE Online tool. Standard edition: the base offline-first tactical companion with zero ESI calls and no AI enhancements or local models."
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/JeffTheNerdDev96/Adaptive-Underworld-Recon-Array"
 

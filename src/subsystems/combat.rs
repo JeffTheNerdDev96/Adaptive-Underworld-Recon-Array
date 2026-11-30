@@ -1,5 +1,5 @@
 // ==============================================================================
-// Adaptive Underworld Recon Array (A.U.R.A.) — Rust Edition
+// Adaptive Underworld Recon Array (A.U.R.A.) — Standard Edition
 // Copyright (C) 2026 JeffTheNerdDev96
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
@@ -13,7 +13,7 @@
 // - Rolling 10s / 30s / 60s incoming & outgoing DPS windows
 // - 4-tier damage profile (EM, Thermal, Kinetic, Explosive)
 
-use crate::core::input_safety::{parse_float_safe, IncrementalLogDecoder};
+use crate::core::input_safety::{is_safe_log_file, parse_float_safe, parse_int_eu_safe, IncrementalLogDecoder};
 use regex::Regex;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
@@ -200,7 +200,7 @@ pub fn parse_combat_line(raw_line: &str) -> Option<CombatEvent> {
     // 1. Mining lines
     if channel == "mining" || body_low.contains("mined") {
         if let Some(m) = rx.mined_1.captures(&body).or_else(|| rx.mined_2.captures(&body)) {
-            let units = parse_float_safe(&m[1]).unwrap_or(0.0).round() as u64;
+            let units = parse_int_eu_safe(&m[1]).unwrap_or(0);
             let ore_name = m[2].trim().to_string();
             let vol = units as f64 * ore_unit_volume(&ore_name);
             return Some(CombatEvent::Mining(MiningCycle {
@@ -557,7 +557,8 @@ impl CombatService {
 
         let mut new_events = Vec::new();
         if let Some((path, offset, decoder)) = &mut self.active_file {
-            if let Ok(mut file) = File::open(&*path) {
+            if is_safe_log_file(path) {
+                if let Ok(mut file) = File::open(&*path) {
                 if let Ok(meta) = file.metadata() {
                     let len = meta.len();
                     if len > *offset && file.seek(SeekFrom::Start(*offset)).is_ok() {
@@ -574,6 +575,7 @@ impl CombatService {
                         }
                     }
                 }
+            }
             }
         }
 

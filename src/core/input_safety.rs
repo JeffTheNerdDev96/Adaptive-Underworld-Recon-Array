@@ -1,5 +1,5 @@
 // ==============================================================================
-// Adaptive Underworld Recon Array (A.U.R.A.) — Rust Edition
+// Adaptive Underworld Recon Array (A.U.R.A.) — Standard Edition
 // Copyright (C) 2026 JeffTheNerdDev96
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
@@ -113,9 +113,15 @@ impl IncrementalLogDecoder {
                 }
             }
             LogEncoding::Utf8 | LogEncoding::Unknown => {
-                let s = String::from_utf8_lossy(&self.pending_bytes).into_owned();
-                self.pending_bytes.clear();
-                s
+                // Preserve incomplete trailing multi-byte UTF-8 sequence across chunk boundaries
+                let complete_len = complete_utf8_prefix_len(&self.pending_bytes);
+                if complete_len == 0 {
+                    String::new()
+                } else {
+                    let s = String::from_utf8_lossy(&self.pending_bytes[..complete_len]).into_owned();
+                    self.pending_bytes.drain(0..complete_len);
+                    s
+                }
             }
         };
 
@@ -126,6 +132,19 @@ impl IncrementalLogDecoder {
         // Strip stray NULs and BOMs
         let clean = decoded.replace(['\0', '\u{feff}'], "");
         self.partial_line.push_str(&clean);
+
+        // Cap partial line buffer at 64 KiB to prevent unbounded memory growth on malformed logs
+        const MAX_PARTIAL_BYTES: usize = 65_536;
+        if self.partial_line.len() > MAX_PARTIAL_BYTES {
+            let cut = self.partial_line.len() - MAX_PARTIAL_BYTES;
+            let safe_cut = self
+                .partial_line
+                .char_indices()
+                .map(|(i, _)| i)
+                .find(|&i| i >= cut)
+                .unwrap_or(self.partial_line.len());
+            self.partial_line.drain(..safe_cut);
+        }
 
         let mut lines = Vec::new();
         while let Some(pos) = self.partial_line.find('\n') {
@@ -188,6 +207,75 @@ pub fn parse_float_safe(raw: &str) -> Option<f64> {
     normalized.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
+/// Compute the longest prefix length of `bytes` that does not end mid-UTF-8 character.
+fn complete_utf8_prefix_len(bytes: &[u8]) -> usize {
+    if bytes.is_empty() {
+        return 0;
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(_) => bytes.len(),
+        Err(e) => {
+            if e.error_len().is_none() {
+                // Incomplete multi-byte sequence at the tail — keep trailing bytes buffered
+                e.valid_up_to()
+            } else {
+                // Genuine invalid byte sequence — let from_utf8_lossy replace it,
+                // while still checking the tail (last 3 bytes) for an incomplete lead byte
+                let mut end = bytes.len();
+                let start = end.saturating_sub(3);
+                for i in (start..end).rev() {
+                    let b = bytes[i];
+                    if (b & 0b1100_0000) != 0b1000_0000 {
+                        let expected = if b < 0x80 {
+                            1
+                        } else if (b & 0b1110_0000) == 0b1100_0000 {
+                            2
+                        } else if (b & 0b1111_0000) == 0b1110_0000 {
+                            3
+                        } else if (b & 0b1111_1000) == 0b1111_0000 {
+                            4
+                        } else {
+                            1
+                        };
+                        if bytes.len() - i < expected {
+                            end = i;
+                        }
+                        break;
+                    }
+                }
+                end
+            }
+        }
+    }
+}
+
+/// Reject symlinks and non-regular files before reading EVE log files.
+pub fn is_safe_log_file(path: &std::path::Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta.is_file() && !meta.file_type().is_symlink(),
+        Err(_) => false,
+    }
+}
+
 pub fn parse_u64_safe(raw: &str) -> Option<u64> {
     parse_float_safe(raw).map(|v| v.max(0.0).round() as u64)
+}
+
+/// Parse whole-integer quantities where a single dot followed by 3 digits
+/// (e.g. European locale "1.200 units" or "1.500 m") is a thousands separator.
+pub fn parse_int_eu_safe(raw: &str) -> Option<u64> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '\u{00a0}' | '\u{202f}' | '\t'))
+        .collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    if cleaned.contains('.') && !cleaned.contains(',') {
+        let parts: Vec<&str> = cleaned.split('.').collect();
+        if parts.len() >= 2 && parts[1..].iter().all(|p| p.len() == 3 && p.chars().all(|c| c.is_ascii_digit())) {
+            return cleaned.replace('.', "").parse::<u64>().ok();
+        }
+    }
+    parse_u64_safe(&cleaned)
 }

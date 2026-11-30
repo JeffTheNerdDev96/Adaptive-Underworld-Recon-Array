@@ -1,5 +1,5 @@
 // ==============================================================================
-// Adaptive Underworld Recon Array (A.U.R.A.) — Rust Edition
+// Adaptive Underworld Recon Array (A.U.R.A.) — Standard Edition
 // Copyright (C) 2026 JeffTheNerdDev96
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
@@ -163,13 +163,21 @@ pub struct CanonicalModule {
     #[serde(default)]
     pub hp_mult: f64,
     #[serde(default)]
+    pub shield_hp_pct: f64,
+    #[serde(default)]
+    pub armor_hp_pct: f64,
+    #[serde(default)]
+    pub cpu_bonus_pct: f64,
+    #[serde(default)]
+    pub pg_bonus_pct: f64,
+    #[serde(default)]
     pub dps: f64,
     #[serde(default)]
     pub volley: f64,
     #[serde(default)]
     pub rep_amount: f64,
-    #[serde(default)]
-    pub resist_bonus: HashMap<String, f64>,
+    #[serde(alias = "resists", default)]
+    pub resist_bonus: HashMap<String, Value>,
     #[serde(default)]
     pub bonuses: HashMap<String, Value>,
     #[serde(default)]
