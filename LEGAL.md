@@ -14,7 +14,7 @@ A.U.R.A. source code is licensed under the **[GNU Affero General Public License 
 
 * **Application Core:** Licensed under **GNU AGPLv3**.
 * **Third-Party Rust Crates:** Libraries compiled into this binary (e.g., `eframe`, `egui`, `serde`, `serde_json`, `native-tls`, `cpal`, `crossbeam-channel`, `regex`, `chrono`, `directories`, `rfd`, `image`) are governed by their respective upstream licenses (MIT, Apache-2.0, BSD-3-Clause).
-* **Typography Assets:** Typefaces bundled within this application (including the Orbitron Font Family) are distributed under the **SIL Open Font License 1.1 (OFL-1.1)**. The original OFL license text and copyright notices are preserved intact within the repository (`assets/fonts/Orbitron-OFL.txt`).
+* **Typography Assets:** Typefaces bundled within this application (including the Orbitron Font Family) are distributed under the **SIL Open Font License 1.1 (OFL-1.1)**. The original OFL license text and copyright notices are preserved intact within the repository (`Adaptive-Underworld-Recon-Array/assets/fonts/Orbitron-OFL.txt`).
 * **Zero AI Models or Weights:** The Standard Edition contains **no** machine learning models, neural network weights, LLM runtimes, or OCR binaries.
 
 ---

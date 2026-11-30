@@ -88,7 +88,7 @@ Requires **Rust 1.85+** (Edition 2024):
 
 ```bash
 git clone https://github.com/JeffTheNerdDev96/Adaptive-Underworld-Recon-Array.git
-cd Adaptive-Underworld-Recon-Array
+cd Adaptive-Underworld-Recon-Array/Adaptive-Underworld-Recon-Array
 
 # Run unit tests
 cargo test
@@ -97,7 +97,7 @@ cargo test
 cargo run --release
 ```
 
-On Windows, the compiled binary (`target/release/aura.exe`) is completely self-contained with all SDE data, Orbitron display font, and brand icon embedded.
+On Windows, the compiled binary (`Adaptive-Underworld-Recon-Array/target/release/aura.exe`) is completely self-contained with all SDE data, Orbitron display font, and brand icon embedded.
 
 ---
 

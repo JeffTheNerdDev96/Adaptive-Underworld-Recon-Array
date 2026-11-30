@@ -75,7 +75,7 @@ A.U.R.A. synthesizes and unifies core concepts from the most trusted tools in th
 
 | Asset | Author / Origin | License / Usage |
 | :--- | :--- | :--- |
-| **[Orbitron Font Family](https://fonts.google.com/specimen/Orbitron)** | Matt McInerney | Sci-fi header and tactical HUD display typeface ([SIL Open Font License 1.1](assets/fonts/Orbitron-OFL.txt)) |
+| **[Orbitron Font Family](https://fonts.google.com/specimen/Orbitron)** | Matt McInerney | Sci-fi header and tactical HUD display typeface ([SIL Open Font License 1.1](Adaptive-Underworld-Recon-Array/assets/fonts/Orbitron-OFL.txt)) |
 | **[Google Fonts](https://fonts.google.com)** | Google LLC | Typeface distribution |
 | **A.U.R.A. Tactical Brand Mark** | JeffTheNerdDev96 | Original fan-made glyph inspired by Angel Cartel visual motifs (`assets/brand/aura_mark.png`, `app_icon.png`, `app_icon.ico`) |
 
