@@ -15,17 +15,74 @@ use crate::subsystems::fitting::{
 };
 use crate::ui::theme;
 use egui::{Color32, ProgressBar, RichText, ScrollArea, Stroke};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedFitEntry {
+    pub name: String,
+    pub hull: String,
+    pub eft: String,
+}
+
+fn saved_fits_path() -> PathBuf {
+    if let Some(proj) = directories::ProjectDirs::from("com", "JeffTheNerdDev96", "AURA") {
+        let dir = proj.config_dir();
+        let _ = std::fs::create_dir_all(dir);
+        return dir.join("aura_saved_fits.json");
+    }
+    PathBuf::from("aura_saved_fits.json")
+}
+
+fn load_saved_fits() -> Vec<SavedFitEntry> {
+    if let Ok(text) = std::fs::read_to_string(saved_fits_path()) {
+        if let Ok(list) = serde_json::from_str::<Vec<SavedFitEntry>>(&text) {
+            return list;
+        }
+    }
+    Vec::new()
+}
+
+fn persist_saved_fits(list: &[SavedFitEntry]) {
+    if let Ok(json) = serde_json::to_string_pretty(list) {
+        let _ = std::fs::write(saved_fits_path(), json);
+    }
+}
+
+/// Estimate offline ISK cost of hull + all fitted modules + drones using bundled `market.json`.
+pub fn estimate_fit_isk(fit: &ShipFit) -> f64 {
+    let data = eve_data();
+    let mut total = data.lookup_item_price(&fit.hull).map(|(_, p, _)| p).unwrap_or(0.0);
+    for slot in fit
+        .high_slots
+        .iter()
+        .chain(fit.med_slots.iter())
+        .chain(fit.low_slots.iter())
+        .chain(fit.rig_slots.iter())
+        .chain(fit.sub_slots.iter())
+    {
+        total += data.lookup_item_price(&slot.name).map(|(_, p, _)| p).unwrap_or(0.0);
+    }
+    for drone in &fit.drones {
+        let p = data.lookup_item_price(&drone.name).map(|(_, p, _)| p).unwrap_or(0.0);
+        total += p * (drone.qty as f64);
+    }
+    total
+}
 
 pub struct FittingTabState {
     pub eft_input: String,
     pub fit: ShipFit,
     pub stats: FitStats,
+    pub est_isk: f64,
     pub ship_search: String,
     pub module_search: String,
     pub slot_filter: String,
     pub selected_module: Option<String>,
     pub drone_input: String,
     pub fitting_alert: Option<String>,
+    pub saved_fits: Vec<SavedFitEntry>,
+    pub compare_baseline: Option<(String, FitStats, f64)>,
 }
 
 impl Default for FittingTabState {
@@ -33,16 +90,20 @@ impl Default for FittingTabState {
         let sample = "[Cynabal, Angel Recon]\n\nDamage Control II\nGyrostabilizer II\nGyrostabilizer II\nNanofiber Internal Structure II\n\n50MN Quad LiF Restrained Microwarpdrive\nWarp Disruptor II\nLarge Shield Extender II\nMultispectrum Shield Hardener II\n\n425mm AutoCannon II, Hail M\n425mm AutoCannon II, Hail M\n425mm AutoCannon II, Hail M\n425mm AutoCannon II, Hail M\n\nValkyrie II x5";
         let fit = parse_eft(sample);
         let stats = calculate_fit_stats(&fit);
+        let est_isk = estimate_fit_isk(&fit);
         Self {
             eft_input: sample.to_string(),
             ship_search: fit.hull.clone(),
             fit,
             stats,
+            est_isk,
             module_search: String::new(),
             slot_filter: "All slots".to_string(),
             selected_module: None,
             drone_input: "Valkyrie II x5".to_string(),
             fitting_alert: None,
+            saved_fits: load_saved_fits(),
+            compare_baseline: None,
         }
     }
 }
@@ -64,11 +125,13 @@ impl FittingTabState {
         self.ship_search = self.fit.hull.clone();
         self.fitting_alert = None;
         self.stats = calculate_fit_stats(&self.fit);
+        self.est_isk = estimate_fit_isk(&self.fit);
     }
 
     pub fn sync_from_fit(&mut self) {
         self.eft_input = export_eft(&self.fit);
         self.stats = calculate_fit_stats(&self.fit);
+        self.est_isk = estimate_fit_isk(&self.fit);
     }
 
     pub fn fit_module_by_name(&mut self, mod_name: &str) {
@@ -586,6 +649,93 @@ pub fn show(ui: &mut egui::Ui, state: &mut FittingTabState) {
                             ui.ctx().copy_text(exp);
                         }
                     });
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("Est. Cost: {}", theme::format_isk(state.est_isk)))
+                                .color(theme::HUD_AMBER)
+                                .strong()
+                                .small(),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Pin A/B").on_hover_text("Pin current fit as A/B comparison baseline").clicked() {
+                                let label = format!("{} - {}", state.fit.hull, state.fit.fit_name);
+                                state.compare_baseline = Some((label, state.stats.clone(), state.est_isk));
+                            }
+                            if state.compare_baseline.is_some() && ui.small_button("Clear A/B").clicked() {
+                                state.compare_baseline = None;
+                            }
+                        });
+                    });
+
+                    if let Some((ref b_name, ref b_stats, b_isk)) = state.compare_baseline {
+                        let d_ehp = state.stats.total_ehp - b_stats.total_ehp;
+                        let d_dps = state.stats.total_dps - b_stats.total_dps;
+                        let d_spd = state.stats.max_velocity - b_stats.max_velocity;
+                        let d_isk = state.est_isk - b_isk;
+                        ui.label(
+                            RichText::new(format!("Δ vs {}", b_name))
+                                .color(theme::HUD_CYAN)
+                                .small()
+                                .strong(),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "EHP: {:+.0} | DPS: {:+.1} | Spd: {:+.0} m/s | Cost: {}{}",
+                                d_ehp,
+                                d_dps,
+                                d_spd,
+                                if d_isk >= 0.0 { "+" } else { "-" },
+                                theme::format_isk(d_isk.abs())
+                            ))
+                            .color(theme::BONE_IVORY)
+                            .small(),
+                        );
+                    }
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("SAVED FITS LIBRARY").color(theme::BONE_MUTED).small().strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("💾 Save Fit").clicked() && !state.fit.hull.is_empty() {
+                                let entry = SavedFitEntry {
+                                    name: if state.fit.fit_name.is_empty() {
+                                        format!("{} Fit", state.fit.hull)
+                                    } else {
+                                        state.fit.fit_name.clone()
+                                    },
+                                    hull: state.fit.hull.clone(),
+                                    eft: export_eft(&state.fit),
+                                };
+                                state.saved_fits.retain(|f| !(f.hull == entry.hull && f.name == entry.name));
+                                state.saved_fits.insert(0, entry);
+                                persist_saved_fits(&state.saved_fits);
+                            }
+                        });
+                    });
+                    let mut load_eft_idx: Option<usize> = None;
+                    let mut del_fit_idx: Option<usize> = None;
+                    for (idx, sf) in state.saved_fits.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            if ui.selectable_label(false, format!("[{}] {}", sf.hull, sf.name)).clicked() {
+                                load_eft_idx = Some(idx);
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("×").clicked() {
+                                    del_fit_idx = Some(idx);
+                                }
+                            });
+                        });
+                    }
+                    if let Some(idx) = load_eft_idx {
+                        let eft = state.saved_fits[idx].eft.clone();
+                        state.load_eft(&eft);
+                    }
+                    if let Some(idx) = del_fit_idx {
+                        state.saved_fits.remove(idx);
+                        persist_saved_fits(&state.saved_fits);
+                    }
                 });
             });
         });

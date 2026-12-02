@@ -22,6 +22,9 @@ pub struct MapTabState {
     pub subgraph: Option<LocalSubgraph>,
     pub dest_system: String,
     pub avoid_csv: String,
+    pub avoid_active_hostiles: bool,
+    pub bridge_from: String,
+    pub bridge_to: String,
     pub route_mode: RouteMode,
     pub route_result: Option<RouteResult>,
     pub pan_offset: Vec2,
@@ -39,6 +42,9 @@ impl Default for MapTabState {
             subgraph,
             dest_system: String::new(),
             avoid_csv: String::new(),
+            avoid_active_hostiles: true,
+            bridge_from: String::new(),
+            bridge_to: String::new(),
             route_mode: RouteMode::Shortest,
             route_result: None,
             pan_offset: Vec2::ZERO,
@@ -94,6 +100,22 @@ pub fn show(
         );
     });
 
+    // Live system autocomplete suggestions via EveMap::search_systems
+    if state.search_input.trim().len() >= 2 {
+        let matches = eve_map().search_systems(state.search_input.trim(), 7);
+        if !matches.is_empty() && !matches.iter().any(|m| m.eq_ignore_ascii_case(state.search_input.trim())) {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Matches:").color(theme::BONE_MUTED).small());
+                for sys in matches {
+                    if ui.small_button(&sys).clicked() {
+                        state.search_input = sys.clone();
+                        state.focus_system(&sys);
+                    }
+                }
+            });
+        }
+    }
+
     // Right sidebar: system intel, route planner, map legend
     egui::SidePanel::right("map_right_sidebar")
         .resizable(true)
@@ -146,22 +168,31 @@ pub fn show(
                     ui.radio_value(&mut state.route_mode, RouteMode::PreferHighsec, "Safer");
                     ui.radio_value(&mut state.route_mode, RouteMode::AvoidLowNull, "HS");
                 });
+                ui.checkbox(&mut state.avoid_active_hostiles, "Avoid active intel hostiles");
                 ui.horizontal(|ui| {
                     if ui
                         .add_sized(egui::vec2(ui.available_width() - 68.0, 26.0), theme::crimson_button("Plot Route"))
                         .clicked()
                     {
-                        let avoided: Vec<String> = state
+                        let mut avoided: Vec<String> = state
                             .avoid_csv
                             .split(',')
                             .map(|s| s.trim().to_string())
                             .filter(|s| !s.is_empty())
                             .collect();
                         config.avoided_systems = avoided.clone();
-                        state.route_result = eve_map().find_route(
+                        if state.avoid_active_hostiles {
+                            for hostile_sys in intel.active_threats.keys() {
+                                if !avoided.iter().any(|s| s.eq_ignore_ascii_case(hostile_sys)) {
+                                    avoided.push(hostile_sys.clone());
+                                }
+                            }
+                        }
+                        state.route_result = eve_map().find_route_with_bridges(
                             &state.center_system,
                             &state.dest_system,
                             &avoided,
+                            &config.ansiblex_bridges,
                             state.route_mode,
                         );
                     }
@@ -171,6 +202,7 @@ pub fn show(
                     }
                 });
 
+                let mut focus_hop: Option<String> = None;
                 if let Some(ref route) = state.route_result {
                     ui.add_space(4.0);
                     ui.label(
@@ -182,16 +214,60 @@ pub fn show(
                         .strong()
                         .small(),
                     );
-                    ScrollArea::vertical().id_salt("map_route_hops").max_height(110.0).show(ui, |ui| {
+                    ScrollArea::vertical().id_salt("map_route_hops").max_height(96.0).show(ui, |ui| {
                         for (i, hop) in route.hops.iter().enumerate() {
                             let sec = eve_map().lookup_system(hop).map(|(_, s)| s.security).unwrap_or(0.0);
+                            let has_threat = intel.active_threats.contains_key(hop);
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(format!("{:>2}.", i)).small());
                                 ui.label(RichText::new(format!("{:.1}", sec)).color(theme::security_color(sec)).small());
-                                ui.label(RichText::new(hop).small());
+                                let lbl = if has_threat { format!("⚠ {}", hop) } else { hop.clone() };
+                                if ui.selectable_label(state.selected_system == *hop, lbl).clicked() {
+                                    focus_hop = Some(hop.clone());
+                                }
                             });
                         }
                     });
+                }
+                if let Some(hop) = focus_hop {
+                    state.focus_system(&hop);
+                }
+            });
+
+            // 2b. Ansiblex Jump Bridges card
+            theme::card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("ANSIBLEX JUMP BRIDGES").color(theme::HUD_CYAN).small().strong());
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut state.bridge_from).desired_width(84.0).hint_text("From"));
+                    ui.add(egui::TextEdit::singleline(&mut state.bridge_to).desired_width(84.0).hint_text("To"));
+                    if ui.add(theme::slate_button("+")).clicked()
+                        && !state.bridge_from.trim().is_empty()
+                        && !state.bridge_to.trim().is_empty()
+                    {
+                        config.ansiblex_bridges.push((
+                            state.bridge_from.trim().to_string(),
+                            state.bridge_to.trim().to_string(),
+                        ));
+                        let _ = config.save();
+                        state.bridge_from.clear();
+                        state.bridge_to.clear();
+                    }
+                });
+                let mut remove_idx: Option<usize> = None;
+                for (idx, (a, b)) in config.ansiblex_bridges.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("{} ↔ {}", a, b)).color(theme::HUD_CYAN).small());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("×").clicked() {
+                                remove_idx = Some(idx);
+                            }
+                        });
+                    });
+                }
+                if let Some(idx) = remove_idx {
+                    config.ansiblex_bridges.remove(idx);
+                    let _ = config.save();
                 }
             });
 

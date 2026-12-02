@@ -7,7 +7,10 @@
 //
 // Tab 3: Directional Scanner (D-Scan) Analyzer
 
-use crate::subsystems::dscan::{diff_snapshots, parse_dscan, DScanAnalysis, DScanSnapshotDiff};
+use crate::core::events::{AppEvent, EventBus};
+use crate::subsystems::dscan::{
+    diff_snapshots, format_distance_au, parse_dscan, DScanAnalysis, DScanSnapshotDiff,
+};
 use crate::ui::theme;
 use egui::{RichText, ScrollArea};
 
@@ -19,7 +22,7 @@ pub struct DScanTabState {
     pub last_diff: Option<DScanSnapshotDiff>,
 }
 
-pub fn show(ui: &mut egui::Ui, state: &mut DScanTabState) {
+pub fn show(ui: &mut egui::Ui, state: &mut DScanTabState, bus: &EventBus) {
     theme::tab_kicker(ui, "D-SCAN");
 
     // Top Card: Directional Scan Input
@@ -56,6 +59,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut DScanTabState) {
                 state.previous = Some(state.current.clone());
                 state.last_diff = None;
             }
+            if state.current.total_ships > 0
+                && ui.add(theme::slate_button("Send to Hostile Comp ->")).clicked()
+            {
+                bus.publish(AppEvent::SendDScanToHostileComp {
+                    raw_text: state.raw_input.clone(),
+                });
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.add(theme::crimson_button("⚡ Analyze D-Scan")).clicked() {
                     let new_scan = parse_dscan(&state.raw_input);
@@ -69,9 +79,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut DScanTabState) {
         });
     });
 
-    // Bottom Card: Breakdown Matrix Table
+    // Bottom Card: Breakdown Matrix Table + Tactical Objects
     theme::card_frame().show(ui, |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             theme::status_pill(
                 ui,
                 &format!("Total Hostiles: {}", state.current.total_ships),
@@ -89,6 +99,24 @@ pub fn show(ui: &mut egui::Ui, state: &mut DScanTabState) {
                     theme::CARTEL_CRIMSON_DIM,
                     theme::CARTEL_ALERT,
                 );
+                if state.current.closest_ship_au.is_some() {
+                    theme::status_pill(
+                        ui,
+                        &format!("Closest: {}", format_distance_au(state.current.closest_ship_au)),
+                        theme::HUD_AMBER,
+                        theme::VOID_PANEL,
+                        theme::GRAPHITE_LIGHT,
+                    );
+                }
+            }
+            for (obj, cnt) in &state.current.tactical_objects {
+                theme::status_pill(
+                    ui,
+                    &format!("⚠ {} x{}", obj, cnt),
+                    theme::HUD_AMBER,
+                    theme::CARTEL_CRIMSON_DIM,
+                    theme::HUD_AMBER,
+                );
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.add(theme::slate_button("Copy Breakdown")).clicked() {
@@ -97,7 +125,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut DScanTabState) {
                         .class_summaries
                         .iter()
                         .map(|cs| {
-                            let ships: Vec<String> = cs.ships.iter().map(|(n, q)| format!("{} x{}", n, q)).collect();
+                            let ships: Vec<String> = cs.ships.iter().map(|(n, q, _)| format!("{} x{}", n, q)).collect();
                             format!("{} : {} : {}", cs.ship_class, cs.total_count, ships.join(", "))
                         })
                         .collect();
@@ -116,20 +144,22 @@ pub fn show(ui: &mut egui::Ui, state: &mut DScanTabState) {
                 .show(ui, |ui| {
                     egui::Grid::new("dscan_matrix_grid")
                         .striped(true)
-                        .min_col_width(90.0)
+                        .min_col_width(82.0)
                         .show(ui, |ui| {
                             ui.label(RichText::new("Ship Class / Category").strong());
                             ui.label(RichText::new("Count").strong());
+                            ui.label(RichText::new("Closest").strong());
                             ui.label(RichText::new("Vessel Breakdown (Types & Quantities)").strong());
                             ui.end_row();
                             for cs in &state.current.class_summaries {
                                 let ships_str: Vec<String> = cs
                                     .ships
                                     .iter()
-                                    .map(|(n, q)| format!("{} x{}", n, q))
+                                    .map(|(n, q, _)| format!("{} x{}", n, q))
                                     .collect();
                                 ui.label(RichText::new(&cs.ship_class).color(theme::HUD_AMBER).strong());
                                 ui.label(RichText::new(cs.total_count.to_string()).color(theme::BONE_WHITE).strong());
+                                ui.label(RichText::new(format_distance_au(cs.closest_au)).color(theme::HUD_CYAN));
                                 ui.label(RichText::new(ships_str.join(", ")).color(theme::BONE_IVORY));
                                 ui.end_row();
                             }

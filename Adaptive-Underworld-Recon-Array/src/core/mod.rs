@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // ==============================================================================
 
+pub mod alerts;
 pub mod config;
 pub mod eve_data;
 pub mod events;

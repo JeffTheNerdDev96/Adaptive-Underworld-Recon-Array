@@ -7,12 +7,15 @@
 //
 // Anokis Wormhole Chain Mapper:
 // - Interactive topology tree for J-Space (C1-C6, Thera, Pochven, K-Space)
+// - Full WORMHOLE_TYPES lookup (max mass, jump mass, lifetime hours, dest class)
+// - Rolling mass jump logger with automatic Fresh -> Reduced -> Critical state
+// - Real-time connection lifetime countdowns with automatic EOL & Clear Expired
 // - Static exit resolution & environmental weather effects from wormhole.json
-// - Mass & lifetime decay tracking
-// - EVE Probe Scanner clipboard ingestion for cosmic signatures
+// - EVE Probe Scanner clipboard ingestion & signature filtering/deletion
 // - Local JSON save/load
 
-use crate::core::eve_data::eve_data;
+use crate::core::eve_data::{eve_data, WormholeTypeInfo};
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -56,6 +59,14 @@ pub struct CosmicSignature {
     pub signal_pct: String,
 }
 
+fn default_timestamp() -> i64 {
+    Utc::now().timestamp()
+}
+
+fn default_lifetime() -> u32 {
+    24
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WormholeNode {
     pub id: usize,
@@ -67,8 +78,32 @@ pub struct WormholeNode {
     pub incoming_wh_type: String,
     pub mass_state: MassState,
     pub lifetime_state: LifetimeState,
+    #[serde(default = "default_timestamp")]
+    pub created_at_utc: i64,
+    #[serde(default)]
+    pub max_mass_kg: u64,
+    #[serde(default)]
+    pub jump_mass_kg: u64,
+    #[serde(default)]
+    pub mass_used_kg: u64,
+    #[serde(default = "default_lifetime")]
+    pub lifetime_hours: u32,
     pub notes: String,
     pub signatures: Vec<CosmicSignature>,
+}
+
+impl WormholeNode {
+    pub fn remaining_hours(&self) -> f64 {
+        if self.parent_id.is_none() || self.lifetime_hours == 0 {
+            return f64::INFINITY;
+        }
+        let elapsed_secs = (Utc::now().timestamp() - self.created_at_utc).max(0) as f64;
+        (self.lifetime_hours as f64) - (elapsed_secs / 3600.0)
+    }
+
+    pub fn is_expired(&self) -> bool {
+        self.parent_id.is_some() && self.remaining_hours() <= 0.0
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,6 +124,11 @@ impl Default for WormholeChain {
 }
 
 impl WormholeChain {
+    pub fn lookup_wormhole_type(code: &str) -> Option<&'static WormholeTypeInfo> {
+        let key = code.trim().to_uppercase();
+        eve_data().wormhole.wormhole_types.get(&key)
+    }
+
     pub fn lookup_system_metadata(name: &str) -> (String, Option<String>, Vec<String>) {
         let key = name.trim().to_uppercase();
         let data = &eve_data().wormhole;
@@ -121,7 +161,13 @@ impl WormholeChain {
 
     pub fn add_system(&mut self, name: &str, parent_id: Option<usize>, wh_type: &str) -> usize {
         let trimmed = name.trim();
+        let wh_code = wh_type.trim().to_uppercase();
         let (wh_class, effect, statics) = Self::lookup_system_metadata(trimmed);
+        let wh_info = Self::lookup_wormhole_type(&wh_code);
+        let max_mass_kg = wh_info.map(|w| w.max_mass_kg).unwrap_or(2_000_000_000);
+        let jump_mass_kg = wh_info.map(|w| w.jump_mass_kg).unwrap_or(300_000_000);
+        let lifetime_hours = wh_info.map(|w| w.lifetime_hours).unwrap_or(24);
+
         let id = self.next_id;
         self.next_id += 1;
         self.nodes.push(WormholeNode {
@@ -131,17 +177,99 @@ impl WormholeChain {
             effect,
             statics,
             parent_id,
-            incoming_wh_type: wh_type.trim().to_uppercase(),
+            incoming_wh_type: wh_code,
             mass_state: MassState::Fresh,
             lifetime_state: LifetimeState::Stable,
+            created_at_utc: Utc::now().timestamp(),
+            max_mass_kg,
+            jump_mass_kg,
+            mass_used_kg: 0,
+            lifetime_hours,
             notes: String::new(),
             signatures: Vec::new(),
         });
         id
     }
 
+    pub fn log_mass_jump(&mut self, node_id: usize, mass_kg: u64) {
+        if let Some(node) = self.nodes.iter_mut().find(|n| n.id == node_id) {
+            node.mass_used_kg = node.mass_used_kg.saturating_add(mass_kg);
+            let max_m = node.max_mass_kg.max(1);
+            let pct_used = (node.mass_used_kg as f64) / (max_m as f64);
+            node.mass_state = if pct_used >= 0.90 {
+                MassState::Critical
+            } else if pct_used >= 0.50 {
+                MassState::Reduced
+            } else {
+                MassState::Fresh
+            };
+        }
+    }
+
+    pub fn reset_mass(&mut self, node_id: usize) {
+        if let Some(node) = self.nodes.iter_mut().find(|n| n.id == node_id) {
+            node.mass_used_kg = 0;
+            node.mass_state = MassState::Fresh;
+        }
+    }
+
+    /// Update EOL statuses based on elapsed time; returns `(eol_count, expired_count)`.
+    pub fn update_timers(&mut self) -> (usize, usize) {
+        let mut eol = 0usize;
+        let mut expired = 0usize;
+        for node in &mut self.nodes {
+            if node.parent_id.is_none() {
+                continue;
+            }
+            let rem = node.remaining_hours();
+            if rem <= 0.0 {
+                node.lifetime_state = LifetimeState::EndOfLife;
+                expired += 1;
+            } else if rem <= 4.0 {
+                node.lifetime_state = LifetimeState::EndOfLife;
+                eol += 1;
+            }
+        }
+        (eol, expired)
+    }
+
+    /// Remove all expired non-root wormhole branches and their descendants.
+    pub fn clear_expired(&mut self) -> usize {
+        let expired_ids: Vec<usize> = self
+            .nodes
+            .iter()
+            .filter(|n| n.is_expired())
+            .map(|n| n.id)
+            .collect();
+        let before = self.nodes.len();
+        for id in expired_ids {
+            self.remove_system(id);
+        }
+        before.saturating_sub(self.nodes.len())
+    }
+
+    /// Auto-track a pilot jump from EVE Local chat: selects existing node or appends child to `active_node_id`.
+    pub fn track_pilot_jump(&mut self, system_name: &str, active_node_id: usize) -> usize {
+        let trimmed = system_name.trim();
+        if trimmed.is_empty() {
+            return active_node_id;
+        }
+        if let Some(existing) = self
+            .nodes
+            .iter()
+            .find(|n| n.system_name.eq_ignore_ascii_case(trimmed))
+        {
+            return existing.id;
+        }
+        let parent = if self.nodes.iter().any(|n| n.id == active_node_id) {
+            Some(active_node_id)
+        } else {
+            self.nodes.first().map(|n| n.id)
+        };
+        self.add_system(trimmed, parent, "K162")
+    }
+
     pub fn remove_system(&mut self, id: usize) {
-        // Remove node and all its descendants
         let mut to_remove = vec![id];
         let mut idx = 0;
         while idx < to_remove.len() {
@@ -156,6 +284,12 @@ impl WormholeChain {
         self.nodes.retain(|n| !to_remove.contains(&n.id));
     }
 
+    pub fn remove_signature(&mut self, node_id: usize, sig_id: &str) {
+        if let Some(node) = self.nodes.iter_mut().find(|n| n.id == node_id) {
+            node.signatures.retain(|s| !s.sig_id.eq_ignore_ascii_case(sig_id));
+        }
+    }
+
     /// Parse EVE Probe Scanner clipboard copy-paste into cosmic signatures for a node.
     pub fn ingest_probe_scanner(&mut self, node_id: usize, raw_text: &str) -> usize {
         let Some(node) = self.nodes.iter_mut().find(|n| n.id == node_id) else {
@@ -168,7 +302,6 @@ impl WormholeChain {
                 continue;
             }
             let sig_id = cols[0].to_uppercase();
-            // Standard EVE signature ID: ABC-123
             if sig_id.len() != 7 || sig_id.as_bytes()[3] != b'-' {
                 continue;
             }

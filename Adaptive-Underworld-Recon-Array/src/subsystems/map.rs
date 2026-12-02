@@ -167,6 +167,18 @@ impl EveMap {
         avoided: &[String],
         mode: RouteMode,
     ) -> Option<RouteResult> {
+        self.find_route_with_bridges(origin, destination, avoided, &[], mode)
+    }
+
+    /// Route planner supporting custom bidirectional Ansiblex Jump Bridges.
+    pub fn find_route_with_bridges(
+        &self,
+        origin: &str,
+        destination: &str,
+        avoided: &[String],
+        bridges: &[(String, String)],
+        mode: RouteMode,
+    ) -> Option<RouteResult> {
         let start = self.lookup_id(origin)?;
         let goal = self.lookup_id(destination)?;
         let avoided_ids: HashSet<i64> = avoided
@@ -174,6 +186,14 @@ impl EveMap {
             .filter_map(|s| self.lookup_id(s))
             .filter(|&id| id != start && id != goal)
             .collect();
+
+        let mut extra_adj: HashMap<i64, Vec<i64>> = HashMap::new();
+        for (a, b) in bridges {
+            if let (Some(id_a), Some(id_b)) = (self.lookup_id(a), self.lookup_id(b)) {
+                extra_adj.entry(id_a).or_default().push(id_b);
+                extra_adj.entry(id_b).or_default().push(id_a);
+            }
+        }
 
         if start == goal {
             let sys = self.systems_by_id.get(&start)?;
@@ -206,36 +226,36 @@ impl EveMap {
             if cost > *dist.get(&curr).unwrap_or(&u64::MAX) {
                 continue;
             }
-            if let Some(neighbors) = self.adjacency.get(&curr) {
-                for &nxt in neighbors {
-                    if avoided_ids.contains(&nxt) {
-                        continue;
-                    }
-                    let sec = self.systems_by_id.get(&nxt).map(|s| s.security).unwrap_or(0.0);
-                    let edge_cost: u64 = match mode {
-                        RouteMode::Shortest => 1,
-                        RouteMode::PreferHighsec => {
-                            if sec >= 0.45 {
-                                1
-                            } else if sec > 0.0 {
-                                25
-                            } else {
-                                60
-                            }
-                        }
-                        RouteMode::AvoidLowNull => {
-                            if nxt != goal && sec < 0.45 {
-                                continue;
-                            }
+            let gate_neighbors = self.adjacency.get(&curr).map(|v| v.as_slice()).unwrap_or(&[]);
+            let bridge_neighbors = extra_adj.get(&curr).map(|v| v.as_slice()).unwrap_or(&[]);
+            for &nxt in gate_neighbors.iter().chain(bridge_neighbors.iter()) {
+                if avoided_ids.contains(&nxt) {
+                    continue;
+                }
+                let sec = self.systems_by_id.get(&nxt).map(|s| s.security).unwrap_or(0.0);
+                let edge_cost: u64 = match mode {
+                    RouteMode::Shortest => 1,
+                    RouteMode::PreferHighsec => {
+                        if sec >= 0.45 {
                             1
+                        } else if sec > 0.0 {
+                            25
+                        } else {
+                            60
                         }
-                    };
-                    let next_cost = cost.saturating_add(edge_cost);
-                    if next_cost < *dist.get(&nxt).unwrap_or(&u64::MAX) {
-                        dist.insert(nxt, next_cost);
-                        parent.insert(nxt, curr);
-                        heap.push(Reverse((next_cost, nxt)));
                     }
+                    RouteMode::AvoidLowNull => {
+                        if nxt != goal && sec < 0.45 {
+                            continue;
+                        }
+                        1
+                    }
+                };
+                let next_cost = cost.saturating_add(edge_cost);
+                if next_cost < *dist.get(&nxt).unwrap_or(&u64::MAX) {
+                    dist.insert(nxt, next_cost);
+                    parent.insert(nxt, curr);
+                    heap.push(Reverse((next_cost, nxt)));
                 }
             }
         }

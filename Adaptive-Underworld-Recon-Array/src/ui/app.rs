@@ -11,14 +11,16 @@
 // - Burnt-iron framed central content pane
 // - Bottom Orbitron brand footer with GitHub / issue links
 
+use crate::core::alerts::{is_global_ptt_key_pressed, AlertManager, AlertTone, PTT_KEY_OPTIONS};
 use crate::core::config::AppConfig;
 use crate::core::events::{AppEvent, EventBus};
 use crate::core::version;
 use crate::subsystems::combat::CombatService;
-use crate::subsystems::intel::IntelService;
+use crate::subsystems::fleet_comp::evaluate_matchup;
+use crate::subsystems::intel::{IntelService, ThreatLevel};
 use crate::subsystems::map::eve_map;
-use crate::subsystems::voip_mumble::VoipService;
-use crate::subsystems::xmpp_chat::XmppService;
+use crate::subsystems::voip_mumble::{VoipConnectionState, VoipService};
+use crate::subsystems::xmpp_chat::{PingUrgency, XmppService};
 use crate::ui::tabs::{
     combat_tab::{self, CombatTabState},
     composition_tab::{self, CompositionTabState},
@@ -53,6 +55,7 @@ pub struct AuraApp {
     active_tab: ActiveTab,
     config: AppConfig,
     bus: EventBus,
+    alerts: AlertManager,
     intel: IntelService,
     combat: CombatService,
     xmpp: XmppService,
@@ -91,6 +94,7 @@ impl AuraApp {
             active_tab: ActiveTab::Intel,
             config,
             bus: EventBus::new(),
+            alerts: AlertManager::new(),
             intel,
             combat: CombatService::new(),
             xmpp: XmppService::new(),
@@ -112,18 +116,96 @@ impl AuraApp {
     }
 
     fn poll_subsystems(&mut self) {
+        self.alerts.prune_expired_toasts();
+
+        // Poll global Push-to-Talk key even when on another tab or while EVE has focus
+        if self.voip.state == VoipConnectionState::Connected && self.active_tab != ActiveTab::Voip {
+            let held = is_global_ptt_key_pressed(&self.config.voip_ptt_key);
+            if held != self.voip.ptt_active {
+                self.voip.set_ptt_active(held);
+            }
+        }
+
         if self.last_poll.elapsed() >= Duration::from_millis(250) {
             self.last_poll = Instant::now();
             let keywords = self.config.effective_channel_keywords();
-            if let Some(new_loc) = self
-                .intel
-                .poll_chatlogs(&self.config.chatlogs_dir(), &keywords)
-            {
-                self.config.current_system = new_loc.clone();
-                self.map_ui.focus_system(&new_loc);
+            let (new_loc, new_intel) = self.intel.poll_chatlogs(
+                &self.config.chatlogs_dir(),
+                &keywords,
+                &self.config.monitored_character,
+                self.config.max_multibox_clients,
+            );
+            if let Some(loc) = new_loc {
+                self.config.current_system = loc.clone();
+                self.map_ui.focus_system(&loc);
+                if self.wh_ui.auto_track_local {
+                    let next_id = self
+                        .wh_ui
+                        .chain
+                        .track_pilot_jump(&loc, self.wh_ui.selected_node_id);
+                    self.wh_ui.selected_node_id = next_id;
+                }
             }
-            self.combat.poll_gamelogs(&self.config.gamelogs_dir());
-            let _ = self.xmpp.poll();
+
+            // Trigger Intel audio/desktop alerts respecting alert_min_level & alert_max_hops
+            let min_lvl = match self.config.alert_min_level.to_ascii_uppercase().as_str() {
+                "LOW" => ThreatLevel::Low,
+                "HIGH" => ThreatLevel::High,
+                "CRITICAL" => ThreatLevel::Critical,
+                _ => ThreatLevel::Elevated,
+            };
+            for rep in new_intel {
+                if rep.is_clear || rep.threat_level < min_lvl {
+                    continue;
+                }
+                if let Some(hops) = rep.hops_from_pilot {
+                    if hops <= self.intel.alert_max_hops {
+                        let tone = if rep.threat_level >= ThreatLevel::High || rep.has_cyno {
+                            AlertTone::IntelCritical
+                        } else {
+                            AlertTone::IntelWarning
+                        };
+                        self.alerts.trigger(
+                            &format!("intel:{}", rep.system_name),
+                            format!("[{}] {} ({}j)", rep.threat_level.as_str(), rep.system_name, hops),
+                            rep.raw_message.clone(),
+                            tone,
+                            self.config.alert_debounce_sec,
+                            self.config.alert_sound_enabled,
+                            self.config.alert_volume_pct,
+                            self.config.desktop_alerts_enabled,
+                        );
+                    }
+                }
+            }
+
+            self.combat.poll_gamelogs(
+                &self.config.gamelogs_dir(),
+                &self.config.monitored_character,
+                self.config.max_multibox_clients,
+            );
+
+            // Trigger XMPP broadcast ping alerts for CTA / StratOp / Formup
+            for msg in self.xmpp.poll() {
+                if matches!(msg.urgency, PingUrgency::Cta | PingUrgency::StratOp | PingUrgency::Formup) {
+                    let tone = if msg.urgency == PingUrgency::Cta {
+                        AlertTone::XmppCta
+                    } else {
+                        AlertTone::XmppStratOp
+                    };
+                    self.alerts.trigger(
+                        &format!("xmpp:{}:{}", msg.room_or_peer, msg.urgency.as_str()),
+                        format!("XMPP [{}] — {}", msg.urgency.as_str(), msg.sender),
+                        msg.body.clone(),
+                        tone,
+                        self.config.alert_debounce_sec,
+                        self.config.alert_sound_enabled,
+                        self.config.alert_volume_pct,
+                        self.config.desktop_alerts_enabled,
+                    );
+                }
+            }
+
             self.voip.poll();
         }
 
@@ -136,6 +218,16 @@ impl AuraApp {
                 AppEvent::ImportEftToFitting { eft_text } => {
                     self.fit_ui.load_eft(&eft_text);
                     self.active_tab = ActiveTab::Fitting;
+                }
+                AppEvent::JoinMumbleChannel { channel_path } => {
+                    let _ = self.voip.join_channel_by_path(&channel_path);
+                    self.active_tab = ActiveTab::Voip;
+                }
+                AppEvent::SendDScanToHostileComp { raw_text } => {
+                    self.comp_ui.hostile_input = raw_text;
+                    self.comp_ui.assessment =
+                        evaluate_matchup(&self.comp_ui.friendly_input, &self.comp_ui.hostile_input);
+                    self.active_tab = ActiveTab::Composition;
                 }
                 AppEvent::PilotLocationChanged { system_name, .. } => {
                     self.intel.pilot_system = system_name.clone();
@@ -392,7 +484,7 @@ impl eframe::App for AuraApp {
                                 combat_tab::show(ui, &mut self.combat_ui, &mut self.combat);
                             }
                             ActiveTab::DScan => {
-                                dscan_tab::show(ui, &mut self.dscan_ui);
+                                dscan_tab::show(ui, &mut self.dscan_ui, &self.bus);
                             }
                             ActiveTab::Composition => {
                                 composition_tab::show(ui, &mut self.comp_ui);
@@ -404,20 +496,57 @@ impl eframe::App for AuraApp {
                                 wormhole_tab::show(ui, &mut self.wh_ui);
                             }
                             ActiveTab::Utilities => {
-                                utilities_tab::show(ui, &mut self.util_ui, &self.bus);
+                                utilities_tab::show(ui, &mut self.util_ui, &mut self.combat, &self.bus);
                             }
                             ActiveTab::Fitting => {
                                 fitting_tab::show(ui, &mut self.fit_ui);
                             }
                             ActiveTab::Xmpp => {
-                                xmpp_tab::show(ui, &mut self.xmpp_ui, &mut self.xmpp);
+                                xmpp_tab::show(ui, &mut self.xmpp_ui, &mut self.xmpp, &self.bus);
                             }
                             ActiveTab::Voip => {
-                                voip_tab::show(ui, &mut self.voip_ui, &mut self.voip);
+                                voip_tab::show(ui, &mut self.voip_ui, &mut self.voip, &mut self.config);
                             }
                         }
                     });
             });
+
+        // In-app tactical toast overlay (top-right)
+        if !self.alerts.toasts.is_empty() {
+            let mut dismiss_idx: Option<usize> = None;
+            egui::Area::new(egui::Id::new("aura_toast_overlay"))
+                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 52.0))
+                .show(ctx, |ui| {
+                    for (idx, toast) in self.alerts.toasts.iter().enumerate() {
+                        let border = if toast.is_critical {
+                            theme::CARTEL_ALERT
+                        } else {
+                            theme::HUD_AMBER
+                        };
+                        egui::Frame::NONE
+                            .fill(theme::VOID_PANEL)
+                            .stroke(Stroke::new(1.5_f32, border))
+                            .inner_margin(egui::Margin::symmetric(12, 8))
+                            .corner_radius(CornerRadius::same(6))
+                            .show(ui, |ui| {
+                                ui.set_max_width(340.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(&toast.title).color(border).strong().small());
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.small_button("×").clicked() {
+                                            dismiss_idx = Some(idx);
+                                        }
+                                    });
+                                });
+                                ui.label(RichText::new(&toast.body).color(theme::BONE_WHITE).small());
+                            });
+                        ui.add_space(4.0);
+                    }
+                });
+            if let Some(idx) = dismiss_idx {
+                self.alerts.toasts.remove(idx);
+            }
+        }
 
         // Settings Modal
         if self.show_settings_modal {
@@ -442,10 +571,32 @@ impl eframe::App for AuraApp {
                     ui.horizontal(|ui| {
                         ui.label("Intel TTL (minutes):");
                         ui.add(egui::DragValue::new(&mut self.config.intel_ttl_minutes).range(1..=120));
+                        ui.label("Alert Hops:");
+                        ui.add(egui::DragValue::new(&mut self.config.alert_max_hops).range(1..=15));
+                        ui.label("Multibox Clients:");
+                        ui.add(egui::DragValue::new(&mut self.config.max_multibox_clients).range(1..=16));
                     });
                     ui.horizontal(|ui| {
-                        ui.label("Default Alert Hops:");
-                        ui.add(egui::DragValue::new(&mut self.config.alert_max_hops).range(1..=15));
+                        ui.checkbox(&mut self.config.alert_sound_enabled, "Audio Alert Chimes");
+                        ui.checkbox(&mut self.config.desktop_alerts_enabled, "Windows Desktop Toasts");
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Alert Volume:");
+                        ui.add(egui::Slider::new(&mut self.config.alert_volume_pct, 0..=100).suffix("%"));
+                        if ui.add(theme::slate_button("Test Chime")).clicked() {
+                            crate::core::alerts::play_alert_tone(AlertTone::IntelWarning, self.config.alert_volume_pct);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Global VOIP PTT Key:");
+                        egui::ComboBox::from_id_salt("settings_ptt_key")
+                            .selected_text(&self.config.voip_ptt_key)
+                            .width(160.0)
+                            .show_ui(ui, |ui| {
+                                for &k in PTT_KEY_OPTIONS {
+                                    ui.selectable_value(&mut self.config.voip_ptt_key, k.to_string(), k);
+                                }
+                            });
                     });
                     ui.add_space(6.0);
                     if ui.add(theme::crimson_button("Save Settings")).clicked() {

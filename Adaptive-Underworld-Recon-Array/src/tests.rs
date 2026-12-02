@@ -364,3 +364,207 @@ fn test_fitting_slot_and_hardpoint_limits() {
     let err_no_turret = validate_module_addition(&drake, &drake_stats, "425mm AutoCannon II").unwrap_err();
     assert!(err_no_turret.contains("no Turret hardpoints"), "Unexpected error: {}", err_no_turret);
 }
+
+#[test]
+fn test_mumble_pure_rust_opus_audio_framing_and_resampler() {
+    use crate::subsystems::voip_mumble::{
+        decode_mumble_opus_packet, encode_mumble_opus_packet, mumble_varint_decode, mumble_varint_encode,
+        resolve_channel_path, split_channel_path, LinearResampler, MumbleChannel, OPUS_FRAME_SAMPLES,
+        OPUS_SAMPLE_RATE,
+    };
+    use rusty_opus::{Application, OpusDecoder, OpusEncoder};
+    use std::collections::BTreeMap;
+
+    // 1. Mumble varint roundtrip across 7/14/21/28/32/64-bit boundaries
+    for &val in &[0u64, 1, 127, 128, 16_383, 16_384, 2_097_151, 2_097_152, 0x0FFF_FFFF, 0x1000_0000, 0x1_2345_6789] {
+        let mut buf = Vec::new();
+        mumble_varint_encode(&mut buf, val);
+        let mut pos = 0;
+        let decoded = mumble_varint_decode(&buf, &mut pos).expect("varint decode");
+        assert_eq!(decoded, val, "Mumble varint mismatch for {}", val);
+        assert_eq!(pos, buf.len());
+    }
+
+    // 2. Real 48 kHz mono Opus encode -> Mumble UDPTunnel wire packet -> decode -> Opus decode
+    let mut enc = OpusEncoder::new(OPUS_SAMPLE_RATE as i32, 1, Application::Voip).expect("encoder");
+    enc.bitrate_bps = 40_000;
+    let mut dec = OpusDecoder::new(OPUS_SAMPLE_RATE as i32, 1).expect("decoder");
+
+    // Generate a 440 Hz sine wave (20 ms = 960 samples at 48 kHz)
+    let mut pcm_in = vec![0.0f32; OPUS_FRAME_SAMPLES];
+    for (i, sample) in pcm_in.iter_mut().enumerate() {
+        let t = i as f32 / OPUS_SAMPLE_RATE as f32;
+        *sample = 0.5 * (2.0 * std::f32::consts::PI * 440.0 * t).sin();
+    }
+
+    let mut opus_out = [0u8; 1500];
+    let encoded_len = enc.encode(&pcm_in, OPUS_FRAME_SAMPLES, &mut opus_out).expect("opus encode");
+    assert!(encoded_len > 0 && encoded_len < 400);
+
+    // Outbound client packet (no session field); simulate server rebroadcasting with speaker session=42
+    let client_pkt = encode_mumble_opus_packet(10, &opus_out[..encoded_len], false);
+    assert_eq!(client_pkt[0], 0x80);
+
+    let mut server_pkt = Vec::new();
+    server_pkt.push(0x80); // Opus normal speech
+    mumble_varint_encode(&mut server_pkt, 42); // speaker session
+    mumble_varint_encode(&mut server_pkt, 10); // sequence
+    mumble_varint_encode(&mut server_pkt, encoded_len as u64);
+    server_pkt.extend_from_slice(&opus_out[..encoded_len]);
+
+    let parsed = decode_mumble_opus_packet(&server_pkt).expect("parse server opus pkt");
+    assert_eq!(parsed.session, 42);
+    assert_eq!(parsed.sequence, 10);
+    assert!(!parsed.is_terminator);
+    assert_eq!(parsed.opus_payload.len(), encoded_len);
+
+    let mut pcm_out = vec![0.0f32; 5760];
+    let decoded_samples = dec.decode(&parsed.opus_payload, 5760, &mut pcm_out).expect("opus decode");
+    assert_eq!(decoded_samples, OPUS_FRAME_SAMPLES);
+    let energy: f32 = pcm_out[..decoded_samples].iter().map(|s| s * s).sum();
+    assert!(energy > 1.0, "Decoded 440 Hz tone should have non-trivial energy, got {}", energy);
+
+    // Terminator packet flag
+    let mut term_pkt = Vec::new();
+    term_pkt.push(0x80);
+    mumble_varint_encode(&mut term_pkt, 42);
+    mumble_varint_encode(&mut term_pkt, 12);
+    mumble_varint_encode(&mut term_pkt, 0x2000); // terminator, 0 bytes
+    let parsed_term = decode_mumble_opus_packet(&term_pkt).expect("parse terminator");
+    assert!(parsed_term.is_terminator);
+    assert!(parsed_term.opus_payload.is_empty());
+
+    // 3. Linear resampler (44.1 kHz -> 48 kHz)
+    let mut rs = LinearResampler::new(44_100, 48_000);
+    let in_44k = vec![0.25f32; 441]; // 10 ms at 44.1 kHz
+    let mut out_48k = Vec::new();
+    rs.process(&in_44k, &mut out_48k);
+    assert!((out_48k.len() as isize - 480).abs() <= 2, "Expected ~480 samples, got {}", out_48k.len());
+
+    // 4. Hierarchical channel path resolution
+    assert_eq!(split_channel_path("Fleet 1 / Alpha > Logi"), vec!["Fleet 1", "Alpha", "Logi"]);
+    let mut channels = BTreeMap::new();
+    channels.insert(0, MumbleChannel { id: 0, parent_id: None, name: "Root".into(), description: String::new() });
+    channels.insert(1, MumbleChannel { id: 1, parent_id: Some(0), name: "Fleet 1".into(), description: String::new() });
+    channels.insert(2, MumbleChannel { id: 2, parent_id: Some(1), name: "Alpha".into(), description: String::new() });
+    assert_eq!(resolve_channel_path(&channels, "Fleet 1 / Alpha"), Some(2));
+    assert_eq!(resolve_channel_path(&channels, "alpha"), Some(2));
+}
+
+#[test]
+fn test_xmpp_full_stanza_dispatcher_and_broadcast_ping_parser() {
+    use crate::subsystems::xmpp_chat::{
+        classify_ping_urgency, extract_next_stanza, extract_xml_tag_body, parse_broadcast_ping, PingUrgency,
+    };
+
+    // 1. General stanza extraction across <iq>, <presence/>, and <message> with xml:lang body
+    let mut stream = concat!(
+        "  <iq type='get' id='p1' from='xmpp.alliance.org'><ping xmlns='urn:xmpp:ping'/></iq>",
+        "<presence from='fc@alliance.org/PC' type='unavailable'/>",
+        "<message from='broadcasts@conference.alliance.org/Director' type='groupchat'><body xml:lang='en'>STRATOP &amp; Formup</body></message>"
+    )
+    .to_string();
+
+    let (t1, s1) = extract_next_stanza(&mut stream).expect("iq stanza");
+    assert_eq!(t1, "iq");
+    assert!(s1.contains("urn:xmpp:ping"));
+
+    let (t2, s2) = extract_next_stanza(&mut stream).expect("presence stanza");
+    assert_eq!(t2, "presence");
+    assert!(s2.contains("unavailable"));
+
+    let (t3, s3) = extract_next_stanza(&mut stream).expect("message stanza");
+    assert_eq!(t3, "message");
+    assert_eq!(extract_xml_tag_body(&s3, "body").as_deref(), Some("STRATOP & Formup"));
+    assert!(stream.is_empty());
+
+    // 2. Structured broadcast ping extraction
+    let raw_ping = "*** ALLIANCE BROADCAST ***\nSTRATOP: Fortizar Timer\nFC Name: Commander Vex\nStaging: 1DQ1-A\nDoctrine: Cynabal / Muninn\nComms: Fleet 1 / Alpha\nPAP: https://auth.alliance.net/pap/99";
+    let parsed = parse_broadcast_ping(raw_ping).expect("should parse alliance broadcast");
+    assert_eq!(parsed.urgency, Some(PingUrgency::StratOp));
+    assert_eq!(parsed.fc_name, "Commander Vex");
+    assert_eq!(parsed.staging_system, "1DQ1-A");
+    assert_eq!(parsed.doctrine, "Cynabal / Muninn");
+    assert_eq!(parsed.mumble_channel, "Fleet 1 / Alpha");
+    assert_eq!(parsed.pap_link, "https://auth.alliance.net/pap/99");
+
+    // 3. Stand down classification
+    assert_eq!(classify_ping_urgency("STAND DOWN — hostile fleet went home"), PingUrgency::StandDown);
+}
+
+#[test]
+fn test_full_feature_parity_alerts_wormhole_combat_map_dscan_comp() {
+    use crate::core::alerts::AlertManager;
+    use crate::subsystems::combat::{parse_combat_line, CombatEvent, CombatService};
+    use crate::subsystems::dscan::parse_dscan;
+    use crate::subsystems::fleet_comp::evaluate_matchup;
+    use crate::subsystems::map::{eve_map, RouteMode};
+    use crate::subsystems::wormhole::{MassState, WormholeChain};
+
+    // 1. AlertManager cooldown deduplication
+    let mut am = AlertManager::new();
+    assert!(am.should_fire("intel:Jita", 20));
+    assert!(!am.should_fire("intel:Jita", 20));
+    assert!(am.should_fire("intel:Amarr", 20));
+
+    // 2. Anokis Wormhole rolling mass & WORMHOLE_TYPES lookup
+    let mut wh = WormholeChain::default();
+    let child_id = wh.add_system("J105382", Some(1), "B274");
+    let node = wh.nodes.iter().find(|n| n.id == child_id).unwrap();
+    assert_eq!(node.max_mass_kg, 500_000_000);
+    let half = (node.max_mass_kg / 2) + 10_000_000;
+    wh.log_mass_jump(child_id, half);
+    assert_eq!(
+        wh.nodes.iter().find(|n| n.id == child_id).unwrap().mass_state,
+        MassState::Reduced
+    );
+    wh.log_mass_jump(child_id, half);
+    assert_eq!(
+        wh.nodes.iter().find(|n| n.id == child_id).unwrap().mass_state,
+        MassState::Critical
+    );
+    let tracked = wh.track_pilot_jump("Jita", child_id);
+    assert_ne!(tracked, child_id);
+
+    // 3. Combat Repairs, Cap Warfare, Mining Ledger & CSV export
+    let rep_line = "[ 2026.11.30 12:00:03 ] (combat) 360 remote shield boosted to you by LogiWing - Large Remote Shield Booster II";
+    assert!(matches!(parse_combat_line(rep_line), Some(CombatEvent::Repair(_))));
+    let cap_line = "[ 2026.11.30 12:00:04 ] (combat) 240 GJ energy neutralized from BhaalgornPilot - Heavy Energy Neutralizer II";
+    assert!(matches!(parse_combat_line(cap_line), Some(CombatEvent::Cap(_))));
+
+    let mut cs = CombatService::new();
+    cs.ingest_text_block("[ 2026.11.30 12:00:01 ] (mining) You mined 1000 units of Veldspar\n[ 2026.11.30 12:00:02 ] (combat) 500 from Hostile [Sabre] - 200mm AutoCannon II - Hits");
+    let ledger = cs.mining_ledger_summary();
+    assert_eq!(ledger.total_units, 1000);
+    assert!(ledger.total_m3 > 0.0);
+    let metrics = cs.metrics();
+    assert_eq!(metrics.top_attackers.len(), 1);
+    assert!(cs.export_session_csv().contains("Hostile"));
+
+    // 4. Map Ansiblex Jump Bridge shortcut
+    let normal = eve_map().find_route("Jita", "Amarr", &[], RouteMode::Shortest).unwrap();
+    let bridged = eve_map()
+        .find_route_with_bridges(
+            "Jita",
+            "Amarr",
+            &[],
+            &[("Jita".to_string(), "Amarr".to_string())],
+            RouteMode::Shortest,
+        )
+        .unwrap();
+    assert_eq!(bridged.total_jumps, 1);
+    assert!(normal.total_jumps > 1);
+
+    // 5. D-Scan closest distance & tactical non-ship objects
+    let scan = parse_dscan("11987\tPilot\tSabre\t50 km\n30488\tProbe\tCombat Scanner Probe I\t2.5 AU\n26888\tBubble\tMobile Warp Disruptor II\t15 km");
+    assert_eq!(scan.total_ships, 1);
+    assert!(scan.closest_ship_au.is_some());
+    assert!(scan.tactical_objects.contains_key("Combat Scanner Probes"));
+    assert!(scan.tactical_objects.contains_key("Warp Disruption Bubble"));
+
+    // 6. Fleet Comp columnar overview + primary priority + per-role hulls
+    let comp = evaluate_matchup("5x Muninn\n2x Scimitar", "100 km\tHostilePilot\tBasilisk\n120 km\tBadGuy\tHuginn\n150 km\tMainline\tMuninn");
+    assert_eq!(comp.hostile.logistics, 1);
+    assert_eq!(comp.hostile.recons_ewar, 1);
+    assert!(!comp.primary_order.is_empty());
+}

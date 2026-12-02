@@ -7,7 +7,7 @@
 //
 // Tab 4: Fleet Composition & Matchup Analyzer
 
-use crate::subsystems::fleet_comp::{evaluate_matchup, MatchupAssessment};
+use crate::subsystems::fleet_comp::{evaluate_matchup, format_role_cell, MatchupAssessment};
 use crate::ui::theme;
 use egui::{RichText, ScrollArea};
 
@@ -33,7 +33,20 @@ pub fn show(ui: &mut egui::Ui, state: &mut CompositionTabState) {
     // Top 2-column paste cards
     ui.columns(2, |cols| {
         theme::card_frame().show(&mut cols[0], |ui| {
-            ui.label(RichText::new("Friendly fleet (Fleet window / chat)").color(theme::BONE_IVORY).small().strong());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Friendly fleet (Fleet window / overview)").color(theme::BONE_IVORY).small().strong());
+                if !state.assessment.friendly.detected_doctrine.is_empty() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        theme::status_pill(
+                            ui,
+                            &state.assessment.friendly.detected_doctrine,
+                            theme::STATUS_ONLINE,
+                            theme::STATUS_ONLINE_BG,
+                            theme::STATUS_ONLINE,
+                        );
+                    });
+                }
+            });
             let r = ui.add(
                 egui::TextEdit::multiline(&mut state.friendly_input)
                     .desired_width(f32::INFINITY)
@@ -52,7 +65,20 @@ pub fn show(ui: &mut egui::Ui, state: &mut CompositionTabState) {
         });
 
         theme::card_frame().show(&mut cols[1], |ui| {
-            ui.label(RichText::new("Hostile D-scan / grid").color(theme::BONE_IVORY).small().strong());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Hostile D-scan / overview").color(theme::BONE_IVORY).small().strong());
+                if !state.assessment.hostile.detected_doctrine.is_empty() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        theme::status_pill(
+                            ui,
+                            &state.assessment.hostile.detected_doctrine,
+                            theme::CARTEL_ALERT,
+                            theme::CARTEL_CRIMSON_DIM,
+                            theme::CARTEL_ALERT,
+                        );
+                    });
+                }
+            });
             let r = ui.add(
                 egui::TextEdit::multiline(&mut state.hostile_input)
                     .desired_width(f32::INFINITY)
@@ -74,7 +100,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut CompositionTabState) {
     // Full-width Auto-Analyze Matchup button
     if ui
         .add_sized(
-            egui::vec2(ui.available_width(), 30.0),
+            egui::vec2(ui.available_width(), 28.0),
             theme::crimson_button("Auto-Analyze Matchup"),
         )
         .clicked()
@@ -82,7 +108,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut CompositionTabState) {
         state.assessment = evaluate_matchup(&state.friendly_input, &state.hostile_input);
     }
 
-    // Middle: Tactical breakdown table (Role / Category | Friendly | Enemy | Delta)
+    // Middle: Tactical breakdown table with per-role hull breakdowns
     ui.label(RichText::new("Tactical breakdown").color(theme::BONE_IVORY).small().strong());
     let f = &state.assessment.friendly;
     let h = &state.assessment.hostile;
@@ -99,14 +125,14 @@ pub fn show(ui: &mut egui::Ui, state: &mut CompositionTabState) {
 
     theme::well_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ScrollArea::vertical().id_salt("comp_table").max_height(185.0).show(ui, |ui| {
+        ScrollArea::vertical().id_salt("comp_table").max_height(180.0).show(ui, |ui| {
             egui::Grid::new("comp_delta_grid")
                 .striped(true)
-                .min_col_width(140.0)
+                .min_col_width(130.0)
                 .show(ui, |ui| {
                     ui.label(RichText::new("Role / Category").strong());
-                    ui.label(RichText::new("Friendly (Count)").strong());
-                    ui.label(RichText::new("Enemy (Count)").strong());
+                    ui.label(RichText::new("Friendly (Hulls)").strong());
+                    ui.label(RichText::new("Enemy (Hulls)").strong());
                     ui.label(RichText::new("Delta").strong());
                     ui.end_row();
                     for (role, fc, hc) in rows {
@@ -119,8 +145,8 @@ pub fn show(ui: &mut egui::Ui, state: &mut CompositionTabState) {
                             theme::BONE_MUTED
                         };
                         ui.label(role);
-                        ui.label(fc.to_string());
-                        ui.label(hc.to_string());
+                        ui.label(format_role_cell(fc, f.role_hulls.get(role)));
+                        ui.label(format_role_cell(hc, h.role_hulls.get(role)));
                         ui.label(RichText::new(format!("{:+}", delta)).color(d_col).strong());
                         ui.end_row();
                     }
@@ -128,13 +154,20 @@ pub fn show(ui: &mut egui::Ui, state: &mut CompositionTabState) {
         });
     });
 
-    // Bottom: Engagement assessment well
-    ui.label(RichText::new("Engagement assessment").color(theme::BONE_IVORY).small().strong());
+    // Bottom: Engagement assessment & Primary calling order
+    ui.label(RichText::new("Engagement assessment & Primary priority").color(theme::BONE_IVORY).small().strong());
     theme::well_frame().show(ui, |ui| {
-        ui.set_min_size(egui::vec2(ui.available_width(), ui.available_height().max(70.0)));
+        ui.set_min_size(egui::vec2(ui.available_width(), ui.available_height().max(80.0)));
         ui.label(RichText::new(&state.assessment.verdict).color(theme::HUD_AMBER).strong());
         for note in &state.assessment.tactical_notes {
             ui.label(RichText::new(format!("• {}", note)).color(theme::BONE_WHITE).small());
+        }
+        if !state.assessment.primary_order.is_empty() {
+            ui.add_space(4.0);
+            ui.label(RichText::new("Recommended Primary Order:").color(theme::HUD_CYAN).strong().small());
+            for step in &state.assessment.primary_order {
+                ui.label(RichText::new(format!("   {}", step)).color(theme::BONE_IVORY).small());
+            }
         }
     });
 }

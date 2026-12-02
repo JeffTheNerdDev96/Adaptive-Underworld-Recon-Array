@@ -257,15 +257,21 @@ pub fn show(
 
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("Character Tracker:").strong().small());
-                        ui.add(
-                            egui::TextEdit::singleline(&mut config.monitored_character)
-                                .desired_width(130.0)
-                                .hint_text("Auto"),
-                        );
+                        egui::ComboBox::from_id_salt("radar_char_tracker")
+                            .selected_text(&config.monitored_character)
+                            .width(135.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut config.monitored_character, "Auto".to_string(), "Auto (All)");
+                                for ch in &intel.discovered_characters {
+                                    ui.selectable_value(&mut config.monitored_character, ch.clone(), ch);
+                                }
+                            });
+                        ui.label(RichText::new("Multibox:").strong().small());
+                        ui.add(egui::DragValue::new(&mut config.max_multibox_clients).range(1..=16));
                         ui.label(RichText::new("Pilot System:").strong().small());
                         let r_sys = ui.add(
                             egui::TextEdit::singleline(&mut intel.pilot_system)
-                                .desired_width(120.0)
+                                .desired_width(115.0)
                                 .hint_text("e.g. Jita"),
                         );
                         if r_sys.changed() {
@@ -301,8 +307,9 @@ pub fn show(
 
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
-                        ui.checkbox(&mut config.feed_in_range_only, "Show in-range only");
+                        ui.checkbox(&mut config.alert_sound_enabled, "Audio alert chimes");
                         ui.checkbox(&mut config.desktop_alerts_enabled, "Desktop threat alerts");
+                        ui.checkbox(&mut config.feed_in_range_only, "Show in-range only");
                         ui.checkbox(&mut config.feed_hide_system_clears, "Hide System Clear (CLR)");
                     });
                 });

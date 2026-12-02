@@ -9,6 +9,7 @@
 
 use crate::core::eve_data::eve_data;
 use crate::core::events::{AppEvent, EventBus};
+use crate::subsystems::combat::CombatService;
 use crate::subsystems::utilities::{
     appraise_cargo, calculate_pi, calculate_reprocessing, list_pi_commodities, parse_killmail,
     parse_survey_scan, KillmailReport, PiCalculation, ReprocessingReport, SurveyScanReport,
@@ -82,7 +83,7 @@ impl Default for UtilitiesTabState {
     }
 }
 
-pub fn show(ui: &mut egui::Ui, state: &mut UtilitiesTabState, bus: &EventBus) {
+pub fn show(ui: &mut egui::Ui, state: &mut UtilitiesTabState, combat: &mut CombatService, bus: &EventBus) {
     // Sub-tab selector bar
     let subtabs = [
         (UtilSubTab::Valuation, "Cargo & Loot Valuation"),
@@ -119,7 +120,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut UtilitiesTabState, bus: &EventBus) {
         match state.active_sub {
             UtilSubTab::Valuation => show_valuation(ui, state),
             UtilSubTab::Reprocessing => show_reprocessing(ui, state),
-            UtilSubTab::SurveyMining => show_survey(ui, state),
+            UtilSubTab::SurveyMining => show_survey(ui, state, combat),
             UtilSubTab::Killmail => show_killmail(ui, state, bus),
             UtilSubTab::PlanetaryIndustry => show_pi(ui, state),
             UtilSubTab::MarketIndex => show_market_index(ui, state),
@@ -241,57 +242,124 @@ fn show_reprocessing(ui: &mut egui::Ui, state: &mut UtilitiesTabState) {
     }
 }
 
-fn show_survey(ui: &mut egui::Ui, state: &mut UtilitiesTabState) {
-    ui.horizontal_wrapped(|ui| {
-        ui.label("m³/Cycle:");
-        ui.add(egui::DragValue::new(&mut state.laser_m3).range(10.0..=20000.0));
-        ui.label("Cycle (s):");
-        ui.add(egui::DragValue::new(&mut state.cycle_sec).range(5.0..=600.0));
-        ui.label("Lasers:");
-        ui.add(egui::DragValue::new(&mut state.laser_count).range(1..=10));
-        if ui.add(theme::crimson_button("Analyze Survey")).clicked() {
-            state.survey_report = parse_survey_scan(
-                &state.survey_input,
-                state.laser_m3,
-                state.cycle_sec,
-                state.laser_count,
-            );
-        }
-    });
-    ui.add(
-        egui::TextEdit::multiline(&mut state.survey_input)
-            .desired_width(f32::INFINITY)
-            .desired_rows(5)
-            .code_editor()
-            .hint_text("Paste EVE Survey Scanner results (Ore\\tQty\\tVolume m3\\tDistance)..."),
-    );
-    ui.label(
-        RichText::new(format!(
-            "Total Volume: {:.1} m³  |  Throughput: {:.0} m³/hr  |  Est. Clear Time: {:.1} min",
-            state.survey_report.total_m3,
-            state.survey_report.m3_per_hour,
-            state.survey_report.estimated_minutes
-        ))
-        .color(theme::HUD_AMBER)
-        .strong(),
-    );
-    theme::well_frame().show(ui, |ui| {
-        ui.set_min_size(egui::vec2(ui.available_width(), (ui.available_height() - 10.0).max(120.0)));
-        ScrollArea::vertical().id_salt("survey_rocks").show(ui, |ui| {
-            egui::Grid::new("survey_grid").striped(true).min_col_width(110.0).show(ui, |ui| {
-                ui.label(RichText::new("Ore").strong());
-                ui.label(RichText::new("Units").strong());
-                ui.label(RichText::new("m³").strong());
-                ui.label(RichText::new("Cycles").strong());
-                ui.label(RichText::new("Distance").strong());
-                ui.end_row();
-                for r in &state.survey_report.rocks {
-                    ui.label(&r.ore_name);
-                    ui.label(r.units.to_string());
-                    ui.label(format!("{:.1}", r.volume_m3));
-                    ui.label(format!("{:.1}", r.cycles_needed));
-                    ui.label(&r.distance);
+fn show_survey(ui: &mut egui::Ui, state: &mut UtilitiesTabState, combat: &mut CombatService) {
+    ui.columns(2, |cols| {
+        // Left: Survey Scanner Depletion Planner
+        cols[0].label(RichText::new("SURVEY SCANNER DEPLETION PLANNER").color(theme::BONE_WHITE).strong().small());
+        cols[0].horizontal_wrapped(|ui| {
+            ui.label("m³/Cycle:");
+            ui.add(egui::DragValue::new(&mut state.laser_m3).range(10.0..=20000.0));
+            ui.label("Cycle (s):");
+            ui.add(egui::DragValue::new(&mut state.cycle_sec).range(5.0..=600.0));
+            ui.label("Lasers:");
+            ui.add(egui::DragValue::new(&mut state.laser_count).range(1..=10));
+            if ui.add(theme::crimson_button("Analyze Survey")).clicked() {
+                state.survey_report = parse_survey_scan(
+                    &state.survey_input,
+                    state.laser_m3,
+                    state.cycle_sec,
+                    state.laser_count,
+                );
+            }
+        });
+        cols[0].add(
+            egui::TextEdit::multiline(&mut state.survey_input)
+                .desired_width(f32::INFINITY)
+                .desired_rows(5)
+                .code_editor()
+                .hint_text("Paste EVE Survey Scanner results (Ore\\tQty\\tVolume m3\\tDistance)..."),
+        );
+        cols[0].label(
+            RichText::new(format!(
+                "Total: {:.1} m³  |  {:.0} m³/hr  |  Clear: {:.1} min",
+                state.survey_report.total_m3,
+                state.survey_report.m3_per_hour,
+                state.survey_report.estimated_minutes
+            ))
+            .color(theme::HUD_AMBER)
+            .strong()
+            .small(),
+        );
+        theme::well_frame().show(&mut cols[0], |ui| {
+            ui.set_min_size(egui::vec2(ui.available_width(), (ui.available_height() - 10.0).max(120.0)));
+            ScrollArea::vertical().id_salt("survey_rocks").show(ui, |ui| {
+                egui::Grid::new("survey_grid").striped(true).min_col_width(72.0).show(ui, |ui| {
+                    ui.label(RichText::new("Ore").strong().small());
+                    ui.label(RichText::new("Units").strong().small());
+                    ui.label(RichText::new("m³").strong().small());
+                    ui.label(RichText::new("Cycles").strong().small());
+                    ui.label(RichText::new("Dist").strong().small());
                     ui.end_row();
+                    for r in &state.survey_report.rocks {
+                        ui.label(RichText::new(&r.ore_name).small());
+                        ui.label(RichText::new(r.units.to_string()).small());
+                        ui.label(RichText::new(format!("{:.1}", r.volume_m3)).small());
+                        ui.label(RichText::new(format!("{:.1}", r.cycles_needed)).small());
+                        ui.label(RichText::new(&r.distance).small());
+                        ui.end_row();
+                    }
+                });
+            });
+        });
+
+        // Right: Live Gamelog Mining Ledger
+        let ledger = combat.mining_ledger_summary();
+        cols[1].horizontal(|ui| {
+            ui.label(RichText::new("LIVE GAMELOG MINING LEDGER").color(theme::HUD_CYAN).strong().small());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add(theme::slate_button("Reset Ledger")).clicked() {
+                    combat.clear_mining_ledger();
+                }
+            });
+        });
+        cols[1].horizontal_wrapped(|ui| {
+            theme::status_pill(
+                ui,
+                &format!("Mined: {:.1} m³", ledger.total_m3),
+                theme::HUD_CYAN,
+                theme::VOID_PANEL,
+                theme::GRAPHITE_LIGHT,
+            );
+            theme::status_pill(
+                ui,
+                &format!("Est: {}", theme::format_isk(ledger.total_isk)),
+                theme::STATUS_ONLINE,
+                theme::VOID_PANEL,
+                theme::GRAPHITE_LIGHT,
+            );
+            theme::status_pill(
+                ui,
+                &format!("{:.0} m³/hr  |  {}/hr", ledger.m3_per_hour, theme::format_isk(ledger.isk_per_hour)),
+                theme::HUD_AMBER,
+                theme::VOID_PANEL,
+                theme::GRAPHITE_LIGHT,
+            );
+        });
+        theme::well_frame().show(&mut cols[1], |ui| {
+            ui.set_min_size(egui::vec2(ui.available_width(), (ui.available_height() - 10.0).max(160.0)));
+            ScrollArea::vertical().id_salt("mining_ledger_scroll").show(ui, |ui| {
+                if ledger.by_ore.is_empty() {
+                    ui.label(
+                        RichText::new("No live mining cycles recorded yet. Enable Combat/Gamelog watching to track real-time ore yields.")
+                            .color(theme::BONE_MUTED)
+                            .italics()
+                            .small(),
+                    );
+                } else {
+                    egui::Grid::new("mining_ledger_grid").striped(true).min_col_width(82.0).show(ui, |ui| {
+                        ui.label(RichText::new("Ore Type").strong().small());
+                        ui.label(RichText::new("Units").strong().small());
+                        ui.label(RichText::new("Volume (m³)").strong().small());
+                        ui.label(RichText::new("Est. ISK").strong().small());
+                        ui.end_row();
+                        for (ore, units, m3, isk) in &ledger.by_ore {
+                            ui.label(RichText::new(ore).small());
+                            ui.label(RichText::new(units.to_string()).small());
+                            ui.label(RichText::new(format!("{:.1}", m3)).small());
+                            ui.label(RichText::new(theme::format_isk(*isk)).color(theme::STATUS_ONLINE).small());
+                            ui.end_row();
+                        }
+                    });
                 }
             });
         });

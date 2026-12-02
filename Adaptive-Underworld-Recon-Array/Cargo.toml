@@ -26,6 +26,7 @@ native-tls = "0.2"
 base64 = "0.22"
 rfd = "0.15"
 cpal = "0.15"
+rusty-opus = "1.2"
 
 [profile.release]
 opt-level = 3

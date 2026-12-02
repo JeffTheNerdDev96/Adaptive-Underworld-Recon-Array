@@ -64,6 +64,7 @@ pub struct AppConfig {
     pub max_multibox_clients: usize,
     pub alert_max_hops: usize,
     pub alert_sound_enabled: bool,
+    pub alert_volume_pct: u32,
     pub desktop_alerts_enabled: bool,
     pub alert_min_level: String,
     pub alert_debounce_sec: u64,
@@ -72,6 +73,8 @@ pub struct AppConfig {
     pub intel_ttl_minutes: u64,
     pub map_max_hops: usize,
     pub avoided_systems: Vec<String>,
+    pub ansiblex_bridges: Vec<(String, String)>,
+    pub voip_ptt_key: String,
     pub ui_scale: f32,
 }
 
@@ -89,6 +92,7 @@ impl Default for AppConfig {
             max_multibox_clients: 4,
             alert_max_hops: 5,
             alert_sound_enabled: true,
+            alert_volume_pct: 75,
             desktop_alerts_enabled: true,
             alert_min_level: "ELEVATED".to_string(),
             alert_debounce_sec: 20,
@@ -97,6 +101,8 @@ impl Default for AppConfig {
             intel_ttl_minutes: 15,
             map_max_hops: 3,
             avoided_systems: Vec::new(),
+            ansiblex_bridges: Vec::new(),
+            voip_ptt_key: "RightCtrl".to_string(),
             ui_scale: 1.0,
         }
     }

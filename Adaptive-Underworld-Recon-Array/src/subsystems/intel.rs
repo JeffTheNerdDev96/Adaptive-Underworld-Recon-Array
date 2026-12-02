@@ -351,9 +351,38 @@ pub fn parse_intel_line(
     })
 }
 
+/// Read the `Listener: <PilotName>` header from the top of an EVE Chatlog/Gamelog file.
+pub fn read_listener_from_log_header(path: &Path) -> Option<String> {
+    if !is_safe_log_file(path) {
+        return None;
+    }
+    let mut file = File::open(path).ok()?;
+    let mut buf = [0u8; 1024];
+    let n = file.read(&mut buf).ok()?;
+    if n == 0 {
+        return None;
+    }
+    let mut dec = IncrementalLogDecoder::new();
+    let lines = dec.feed(&buf[..n]);
+    for line in lines {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Listener:").or_else(|| {
+            let low = trimmed.to_ascii_lowercase();
+            low.strip_prefix("listener:").map(|_| &trimmed[9..])
+        }) {
+            let pilot = rest.trim();
+            if !pilot.is_empty() && !pilot.eq_ignore_ascii_case("unknown") {
+                return Some(pilot.to_string());
+            }
+        }
+    }
+    None
+}
+
 struct TailedFile {
     path: PathBuf,
     channel: String,
+    listener: Option<String>,
     offset: u64,
     decoder: IncrementalLogDecoder,
 }
@@ -366,6 +395,7 @@ pub struct IntelService {
     pub alert_max_hops: usize,
     pub monitoring_active: bool,
     pub last_alert_banner: Option<String>,
+    pub discovered_characters: Vec<String>,
     tailed_files: HashMap<PathBuf, TailedFile>,
     last_scan: Instant,
 }
@@ -386,6 +416,7 @@ impl IntelService {
             alert_max_hops,
             monitoring_active: false,
             last_alert_banner: None,
+            discovered_characters: Vec::new(),
             tailed_files: HashMap::new(),
             last_scan: Instant::now() - Duration::from_secs(60),
         }
@@ -454,14 +485,25 @@ impl IntelService {
     }
 
     /// Poll EVE Chatlogs directory for new lines (call periodically from UI/timer).
-    /// Prioritizes Local channels so they are never starved by high-volume intel logs.
-    pub fn poll_chatlogs(&mut self, chatlogs_dir: &Path, allowed_channels: &[String]) -> Option<String> {
+    /// Prioritizes Local channels so they are never starved by high-volume intel logs,
+    /// discovers logged-in characters via `Listener:` headers, and returns any newly
+    /// detected pilot location plus newly ingested intel reports.
+    pub fn poll_chatlogs(
+        &mut self,
+        chatlogs_dir: &Path,
+        allowed_channels: &[String],
+        monitored_character: &str,
+        max_multibox_clients: usize,
+    ) -> (Option<String>, Vec<IntelReport>) {
         self.expire_old_threats();
         if !self.monitoring_active || !chatlogs_dir.is_dir() {
-            return None;
+            return (None, Vec::new());
         }
 
         let mut new_location: Option<String> = None;
+        let max_locals = max_multibox_clients.clamp(1, 16);
+        let filter_char = monitored_character.trim();
+        let restrict_char = !filter_char.is_empty() && !filter_char.eq_ignore_ascii_case("Auto");
 
         // Rescan directory every 4 seconds using fast read_dir
         if self.last_scan.elapsed() >= Duration::from_secs(4) {
@@ -483,16 +525,28 @@ impl IntelService {
                 // Sort newest first
                 candidates.sort_by(|a, b| b.0.cmp(&a.0));
 
-                // Separate Local (always tracked) + top 8 matching intel channels
-                let mut selected: Vec<(PathBuf, String)> = Vec::new();
+                // Separate Local (always tracked, up to max_multibox_clients) + top 8 matching intel channels
+                let mut selected: Vec<(PathBuf, String, Option<String>)> = Vec::new();
                 let mut local_added = 0;
                 let mut other_added = 0;
                 for (_, path, ch) in candidates {
                     let is_local = ch.eq_ignore_ascii_case("Local");
                     if is_local {
-                        if local_added < 3 {
-                            selected.push((path, ch));
-                            local_added += 1;
+                        if local_added < max_locals * 2 {
+                            let listener = read_listener_from_log_header(&path);
+                            if let Some(ref pilot) = listener {
+                                if !self
+                                    .discovered_characters
+                                    .iter()
+                                    .any(|c| c.eq_ignore_ascii_case(pilot))
+                                {
+                                    self.discovered_characters.push(pilot.clone());
+                                }
+                            }
+                            if local_added < max_locals {
+                                selected.push((path, ch, listener));
+                                local_added += 1;
+                            }
                         }
                     } else if other_added < 8 {
                         let matches_filter = allowed_channels.is_empty()
@@ -500,18 +554,19 @@ impl IntelService {
                                 .iter()
                                 .any(|f| ch.to_lowercase().contains(&f.to_lowercase()));
                         if matches_filter {
-                            selected.push((path, ch));
+                            selected.push((path, ch, None));
                             other_added += 1;
                         }
                     }
                 }
 
-                for (path, ch) in selected {
+                for (path, ch, listener) in selected {
                     self.tailed_files.entry(path.clone()).or_insert_with(|| {
                         let initial_len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                         TailedFile {
                             path,
                             channel: ch,
+                            listener,
                             offset: initial_len,
                             decoder: IncrementalLogDecoder::new(),
                         }
@@ -544,8 +599,14 @@ impl IntelService {
                 buf.truncate(n);
                 tf.offset += n as u64;
                 let lines = tf.decoder.feed(&buf);
+                let char_matches = !restrict_char
+                    || tf
+                        .listener
+                        .as_deref()
+                        .map(|p| p.eq_ignore_ascii_case(filter_char))
+                        .unwrap_or(true);
                 for line in lines {
-                    if tf.channel.eq_ignore_ascii_case("Local") {
+                    if tf.channel.eq_ignore_ascii_case("Local") && char_matches {
                         if let Some((loc, _)) = parse_location_line(&line) {
                             new_location = Some(loc);
                         }
@@ -563,10 +624,15 @@ impl IntelService {
                 self.recompute_hops();
             }
         }
-        for rep in new_reports {
+        let mut ingested = Vec::with_capacity(new_reports.len());
+        for mut rep in new_reports {
+            if rep.hops_from_pilot.is_none() && !self.pilot_system.is_empty() {
+                rep.hops_from_pilot = eve_map().hop_distance(&self.pilot_system, &rep.system_name, 15);
+            }
+            ingested.push(rep.clone());
             self.ingest_report(rep);
         }
 
-        new_location
+        (new_location, ingested)
     }
 }

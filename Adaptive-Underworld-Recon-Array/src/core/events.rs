@@ -27,6 +27,12 @@ pub enum AppEvent {
     ImportEftToFitting {
         eft_text: String,
     },
+    JoinMumbleChannel {
+        channel_path: String,
+    },
+    SendDScanToHostileComp {
+        raw_text: String,
+    },
     XmppPingReceived {
         urgency: String,
         sender: String,
