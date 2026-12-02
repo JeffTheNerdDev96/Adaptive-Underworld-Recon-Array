@@ -5,8 +5,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // ==============================================================================
 //
-// Tab 5: Interactive Stargate Map (v1.0-beta layout: top search bar, left canvas,
-// right sidebar with System Intel, Tactical Route Planner (BFS), and Map Legend)
+// Tab 5: Interactive Stargate Map (search bar, 2D force-directed canvas,
+// system intel sidebar, route planner, and map legend)
 
 use crate::core::config::AppConfig;
 use crate::subsystems::intel::IntelService;
@@ -94,7 +94,7 @@ pub fn show(
         );
     });
 
-    // Right sidebar (matching v1.0-beta screenshot)
+    // Right sidebar: system intel, route planner, map legend
     egui::SidePanel::right("map_right_sidebar")
         .resizable(true)
         .default_width(270.0)
@@ -134,7 +134,7 @@ pub fn show(
                 }
             });
 
-            // 2. TACTICAL ROUTE PLANNER (BFS) card
+            // 2. Tactical route planner card
             theme::card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(RichText::new("TACTICAL ROUTE PLANNER (BFS)").color(theme::BONE_WHITE).small().strong());
@@ -195,7 +195,7 @@ pub fn show(
                 }
             });
 
-            // 3. Map Legend card (matching v1.0-beta)
+            // 3. Map legend card
             theme::card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(RichText::new("Map Legend").color(theme::BONE_WHITE).small().strong());

@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // ==============================================================================
 //
-// Tab 10: Built-In Mumble VOIP Client (v1.0-beta layout, zero AI buttons)
+// Tab 10: Built-In Mumble VOIP Client
 
 use crate::subsystems::voip_mumble::{MumbleTextMsg, VoipConnectionState, VoipService};
 use crate::ui::theme;
@@ -36,7 +36,7 @@ impl Default for VoipTabState {
 }
 
 pub fn show(ui: &mut egui::Ui, state: &mut VoipTabState, voip: &mut VoipService) {
-    // Top Ephemeral Session Card matching v1.0-beta
+    // Top ephemeral session card (credentials held in memory only)
     theme::card_frame().show(ui, |ui| {
         ui.horizontal(|ui| {
             theme::tab_kicker(ui, "VOIP");
@@ -135,7 +135,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut VoipTabState, voip: &mut VoipService)
                 voip.join_channel(ch_id);
             }
 
-            // Voice Controls strip matching v1.0-beta
+            // Voice controls strip (PTT, mute/deafen, mic meter, device pickers)
             ui.label(RichText::new("Voice Controls").color(theme::BONE_IVORY).small().strong());
             ui.horizontal(|ui| {
                 let ptt_w = (ui.available_width() - 140.0).max(120.0);
@@ -199,7 +199,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut VoipTabState, voip: &mut VoipService)
             });
         });
 
-        // Right: Channel Text Chat (zero AI button)
+        // Right: Channel text chat
         theme::card_frame().show(&mut cols[1], |ui| {
             ui.set_min_height(ui.available_height());
             ui.horizontal(|ui| {

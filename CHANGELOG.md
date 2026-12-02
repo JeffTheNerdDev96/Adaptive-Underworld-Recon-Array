@@ -17,6 +17,9 @@ All notable changes to **Adaptive Underworld Recon Array (A.U.R.A.) — Standard
   - Added **Skill Profile** dropdown (`Skills: All V` / `All IV` / `All 0`), **Subsystem** rack (`SUB`) and filter, **Booster** dropdown, **Offense & Tank** readout (Turret/Missile/Drone DPS, Volley, Tank EHP/s, Drone Bandwidth & Bay), **Lowest-Resist EHP**, **Warp Speed**, **Cold vs. Prop Speed**, and **Targeting** telemetry.
   - Added **right-click slot context menu** to load/unload exact SDE-compatible charges/ammo, toggle Overheat/Offline states, and unfit modules.
   - Expanded `src/tests.rs` with official CCP SDE Dogma verification tests (`test_real_sde_dogma_engine_accuracy`).
+- **Codebase Notes & Comments Cleanup:**
+  - Audited and refined inline comments and doc notes across 24 Rust source files (`src/core/`, `src/subsystems/`, `src/ui/`, `src/tests.rs`) for clarity, conciseness, and accuracy.
+  - Corrected stale implementation notes (e.g., `native-tls` in `xmpp_chat.rs`, Dijkstra routing in `map.rs`, lookup/parsing notes in `eve_data.rs`, `utilities.rs`, `intel.rs`, and `wormhole.rs`), removed obsolete internal bug/tracker IDs and porting references, and added concise clarifying notes in `dogma_engine.rs` (stacking exemptions, drone control attribute, and closed-form capacitor recharge).
 
 ### 2026-11-30
 - **UI & Visual Parity with `v1.0-beta` (Zero AI):**

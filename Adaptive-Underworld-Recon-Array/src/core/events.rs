@@ -5,8 +5,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // ==============================================================================
 //
-// Decoupled typed event bus connecting all 10 tactical subsystems and UI.
-// Zero AI / LLM events.
+// Typed event bus connecting tactical subsystems and the UI.
 
 use crossbeam_channel::{unbounded, Receiver, Sender};
 

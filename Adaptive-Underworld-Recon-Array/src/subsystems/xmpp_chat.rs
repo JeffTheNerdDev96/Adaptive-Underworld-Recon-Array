@@ -6,7 +6,7 @@
 // ==============================================================================
 //
 // Alliance XMPP / Jabber Tactical Messaging & Broadcast Ping Receiver.
-// - RFC 6120 TCP + STARTTLS (rustls), SASL PLAIN auth, Resource Binding
+// - RFC 6120 TCP + STARTTLS / Direct TLS (native-tls), SASL PLAIN, Resource Binding
 // - Real-time MUC broadcast channel monitoring & direct messages
 // - Ping urgency classification (CTA, STRATOP, FORMUP, INTEL, NORMAL)
 // - OPSEC: Credentials exist strictly in volatile memory and are wiped on

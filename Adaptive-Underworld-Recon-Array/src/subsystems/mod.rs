@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // ==============================================================================
 //
-// All 10 non-AI tactical subsystems. AI/LLM subsystem intentionally omitted.
+// Tactical and industrial subsystems (plus the shared Dogma calculation engine).
 
 pub mod combat;
 pub mod dogma_engine;

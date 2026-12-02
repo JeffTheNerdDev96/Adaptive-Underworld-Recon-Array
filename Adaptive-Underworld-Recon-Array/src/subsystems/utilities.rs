@@ -5,13 +5,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // ==============================================================================
 //
-// Industrial & Tactical Utilities Multi-Suite:
+// Industrial & Tactical Utilities Engine:
 //   1. Cargo & Loot Valuation (offline ISK appraisal, m3 volume, hauler sizing)
 //   2. Reprocessing & Refining (exact-first ore lookup, yield %, tax, net P/L)
 //   3. Survey Scanner & Mining Ledger (rock depletion, m3/hr throughput)
 //   4. Killmail Importer & EFT Exporter
 //   5. Planetary Industry (PI) P0-P4 tree & POCO customs export tax
-//   6. Item & Market Index (searchable offline SDE baseline table)
 
 use crate::core::eve_data::eve_data;
 use crate::core::input_safety::{parse_float_safe, parse_u64_safe};
@@ -63,7 +62,7 @@ pub fn appraise_cargo(raw_text: &str) -> ValuationReport {
             });
             (n, q, m3)
         } else {
-            // Try "Item Name x10" or "10x Item Name"
+            // Try trailing quantity ("Item Name x10" or "Item Name 10")
             let parts: Vec<&str> = trimmed.split_whitespace().collect();
             if parts.len() >= 2 {
                 if let Some(q) = parse_u64_safe(parts.last().unwrap().trim_start_matches(['x', 'X'])) {
@@ -321,7 +320,7 @@ pub fn parse_killmail(raw_text: &str) -> KillmailReport {
             continue;
         }
 
-        // O(1) lookup via indexed canonical_modules (BUG-SEARCH-03)
+        // Resolve module slot from canonical module index
         if let Some((canon, mod_info)) = data.lookup_module(&clean) {
             match mod_info.slot.to_lowercase().as_str() {
                 "high" => km.high_slots.push(canon.to_string()),

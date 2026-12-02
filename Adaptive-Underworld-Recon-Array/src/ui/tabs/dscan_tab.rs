@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // ==============================================================================
 //
-// Tab 3: D-Scan Analyzer (v1.0-beta stacked layout, zero AI buttons)
+// Tab 3: Directional Scanner (D-Scan) Analyzer
 
 use crate::subsystems::dscan::{diff_snapshots, parse_dscan, DScanAnalysis, DScanSnapshotDiff};
 use crate::ui::theme;

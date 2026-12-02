@@ -6,10 +6,10 @@
 // ==============================================================================
 //
 // Combat & Threat HUD Subsystem:
-// - UTF-16/UTF-8 safe Gamelog tailer (BUG-COMBAT-01)
-// - Hyphen-safe pilot & weapon parsing (BUG-COMBAT-02)
-// - Incoming vs outgoing EWAR differentiation (BUG-COMBAT-03)
-// - Multi-word ore & ship destruction parsing (BUG-COMBAT-04)
+// - UTF-16/UTF-8 safe Gamelog tailer
+// - Hyphen-safe pilot & weapon parsing
+// - Incoming vs outgoing EWAR differentiation
+// - Multi-word ore & ship destruction parsing
 // - Rolling 10s / 30s / 60s incoming & outgoing DPS windows
 // - 4-tier damage profile (EM, Thermal, Kinetic, Explosive)
 
@@ -244,7 +244,7 @@ pub fn parse_combat_line(raw_line: &str) -> Option<CombatEvent> {
         }
     }
 
-    // 3. EWAR events (BUG-COMBAT-03: distinguish incoming "to you" vs outgoing "from you")
+    // 3. EWAR events (distinguish incoming "to you" vs outgoing "from you")
     let ewar_kind = if body_low.contains("warp scramble") {
         Some("SCRAMBLE")
     } else if body_low.contains("warp disrupt") {

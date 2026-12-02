@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // ==============================================================================
 //
-// Tab 7: Industrial & Tactical Utilities Multi-Suite (v1.0-beta layout)
+// Tab 7: Industrial & Tactical Utilities Multi-Suite
 
 use crate::core::eve_data::eve_data;
 use crate::core::events::{AppEvent, EventBus};
@@ -83,7 +83,7 @@ impl Default for UtilitiesTabState {
 }
 
 pub fn show(ui: &mut egui::Ui, state: &mut UtilitiesTabState, bus: &EventBus) {
-    // Sub-tab folder bar matching v1.0-beta screenshot
+    // Sub-tab selector bar
     let subtabs = [
         (UtilSubTab::Valuation, "Cargo & Loot Valuation"),
         (UtilSubTab::Reprocessing, "Reprocessing & Refining"),

@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // ==============================================================================
 //
-// Tab 2: Combat Threat HUD (v1.0-beta layout, zero AI buttons)
+// Tab 2: Combat Threat HUD
 
 use crate::subsystems::combat::CombatService;
 use crate::ui::theme;
@@ -44,7 +44,7 @@ fn damage_bar_row(ui: &mut egui::Ui, label: &str, pct: f32, col: Color32) {
 pub fn show(ui: &mut egui::Ui, state: &mut CombatTabState, combat: &mut CombatService) {
     let m = combat.metrics();
 
-    // Top compact telemetry strip matching v1.0-beta (no AI Counter-Tactics button)
+    // Top telemetry bar: monitoring toggle, rolling DPS, totals, demo/reset
     theme::card_frame().show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             let (st_txt, st_fg, st_bg) = if combat.monitoring_active {

@@ -5,8 +5,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // ==============================================================================
 //
-// Tab 8: Fitting Lab & Full CCP SDE Dogma Engine (3-column layout,
-// zero AI buttons)
+// Tab 8: Fitting Lab & CCP SDE Dogma Engine (3-column layout)
 
 use crate::core::eve_data::eve_data;
 use crate::subsystems::dogma_engine::dogma_sde;

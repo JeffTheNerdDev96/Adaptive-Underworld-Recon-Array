@@ -141,7 +141,7 @@ impl WormholeChain {
     }
 
     pub fn remove_system(&mut self, id: usize) {
-        // Also detach or remove descendants
+        // Remove node and all its descendants
         let mut to_remove = vec![id];
         let mut idx = 0;
         while idx < to_remove.len() {

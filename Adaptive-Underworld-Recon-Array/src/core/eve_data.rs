@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // ==============================================================================
 //
-// Offline Static Data Export (SDE) loader for all 6 bundled JSON datasets:
+// Offline Static Data Export (SDE) loader for the 6 core bundled JSON datasets:
 //   - data/eve_map.json
 //   - data/ships.json
 //   - data/modules.json
@@ -426,7 +426,7 @@ impl EveData {
         None
     }
 
-    /// Exact-first module lookup with empty/whitespace guard (BUG-SEARCH-01 fix).
+    /// Exact-first module lookup, falling back to substring match for queries >= 3 chars.
     pub fn lookup_module(&self, query: &str) -> Option<(&str, &CanonicalModule)> {
         let q = query.trim();
         if q.is_empty() {
@@ -455,8 +455,8 @@ impl EveData {
         None
     }
 
-    /// Exact-before-prefix ore lookup (BUG-SEARCH-02 fix: ensures Compressed Concentrated
-    /// Veldspar is never shadowed by base Veldspar).
+    /// Exact-before-substring ore lookup so variants (e.g. Compressed Concentrated
+    /// Veldspar) are never shadowed by base ore names.
     pub fn lookup_ore(&self, query: &str) -> Option<(&str, &HashMap<String, f64>, bool)> {
         let q = query.trim();
         if q.is_empty() {
@@ -507,7 +507,7 @@ impl EveData {
         if let Some((canon, price, vol)) = self.item_price_lower_index.get(&lower) {
             return Some((canon.as_str(), *price, *vol));
         }
-        // Strip common blueprint/meta suffixes or check substring
+        // Substring fallback requiring >= 4 chars and at least half the canonical name length
         if lower.len() >= 4 {
             for (k_low, (canon, price, vol)) in &self.item_price_lower_index {
                 if k_low == &lower || (k_low.contains(&lower) && lower.len() * 2 >= k_low.len()) {

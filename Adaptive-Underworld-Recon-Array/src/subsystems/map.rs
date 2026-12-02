@@ -5,8 +5,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // ==============================================================================
 //
-// Offline New Eden Stargate Graph, BFS Route Planner (with avoidance & security
-// preferences), Hop-Range Subgraph Extraction, and Symmetric Force Layout.
+// Offline New Eden Stargate Graph, Dijkstra Route Planner (with avoidance &
+// security preferences), BFS Hop Distance, and Symmetric Force Layout.
 
 use crate::core::eve_data::{eve_data, SolarSystem};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -188,7 +188,7 @@ impl EveMap {
             });
         }
 
-        // Dijkstra for weighted security modes, BFS for shortest
+        // Dijkstra search with mode-dependent edge weights
         use std::cmp::Reverse;
         use std::collections::BinaryHeap;
 
@@ -283,8 +283,8 @@ impl EveMap {
         })
     }
 
-    /// Build a hop-limited subgraph around `center_name` and compute a fast
-    /// symmetric force-directed 2D layout (OPT-PERF-01).
+    /// Build a hop-limited subgraph around `center_name` with a symmetric
+    /// force-directed 2D layout.
     pub fn build_local_subgraph(&self, center_name: &str, max_hops: usize) -> Option<LocalSubgraph> {
         let center_id = self.lookup_id(center_name)?;
         let clamped_hops = max_hops.clamp(1, 5);

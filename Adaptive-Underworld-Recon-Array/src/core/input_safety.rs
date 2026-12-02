@@ -6,7 +6,7 @@
 // ==============================================================================
 //
 // Input sanitization, safe numeric parsing, and stateful incremental UTF-8 /
-// UTF-16LE / UTF-16BE log stream decoding (fixes BUG-PARSER-01/02/03).
+// UTF-16LE / UTF-16BE log stream decoding.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogEncoding {

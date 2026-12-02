@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // ==============================================================================
 //
-// Tab 4: Composition Analyzer (v1.0-beta layout, zero AI buttons)
+// Tab 4: Fleet Composition & Matchup Analyzer
 
 use crate::subsystems::fleet_comp::{evaluate_matchup, MatchupAssessment};
 use crate::ui::theme;
@@ -71,7 +71,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut CompositionTabState) {
         });
     });
 
-    // Full-width crimson Auto-Analyze Matchup button (no AI button)
+    // Full-width Auto-Analyze Matchup button
     if ui
         .add_sized(
             egui::vec2(ui.available_width(), 30.0),

@@ -7,11 +7,11 @@
 //
 // Live Intel Radar Subsystem:
 // - Real-time EVE Chatlog directory tailer (UTF-16/UTF-8 safe, Local prioritized)
-// - Channel name extraction preserving underscores (BUG-PARSER-05)
-// - LocationTracker supporting positive & negative system IDs (BUG-PARSER-06)
-// - Multi-word solar system parser & EVE System noise filter (BUG-PARSER-07/08)
+// - Channel name extraction preserving underscores
+// - Location tracking supporting positive & negative system IDs
+// - Multi-word solar system parser & EVE System noise filter
 // - Threat tier classification (CLEAR, LOW, ELEVATED, HIGH, CRITICAL)
-// - 15-minute TTL intel expiration & hop-range proximity alerts
+// - Configurable TTL intel expiration & hop-range proximity alerts
 
 use crate::core::eve_data::eve_data;
 use crate::core::input_safety::{clamp_text, is_safe_log_file, strip_control_chars, IncrementalLogDecoder};
@@ -147,7 +147,7 @@ const SYSTEM_NOISE: &[&str] = &[
     "channel id:",
 ];
 
-/// Extract channel name from EVE log filename without truncating underscores (BUG-PARSER-05).
+/// Extract channel name from EVE log filename without truncating underscores.
 pub fn extract_channel_name(path: &Path) -> String {
     let stem = path
         .file_stem()
@@ -160,9 +160,8 @@ pub fn extract_channel_name(path: &Path) -> String {
     }
 }
 
-/// Extract pilot solar system location from Local chatlog lines (BUG-PARSER-06).
-/// Anti-spoofing: only accepts `EVE System >`, `(none)`, `(notify)`, or header
-/// lines without a player chat `speaker >` prefix.
+/// Extract pilot solar system location from Local chatlog lines.
+/// Anti-spoofing: rejects player chat lines (any `speaker >` other than `EVE System`).
 pub fn parse_location_line(line: &str) -> Option<(String, Option<i64>)> {
     let clean = strip_control_chars(line);
     let trimmed = clean.trim();
@@ -250,7 +249,7 @@ pub fn parse_intel_line(
         )
     };
 
-    // BUG-PARSER-07: Never classify EVE System session messages as hostile intel
+    // Never classify EVE System session messages as hostile intel
     if speaker.eq_ignore_ascii_case("EVE System") {
         return None;
     }
@@ -259,7 +258,7 @@ pub fn parse_intel_line(
         return None;
     }
 
-    // Find solar system (multi-word names checked first — BUG-PARSER-08)
+    // Find solar system (multi-word names checked first)
     let map = eve_map();
     let mut matched_system: Option<String> = None;
     for (mw_low, mw_canon) in &map.multi_word_names_lower {
@@ -455,7 +454,7 @@ impl IntelService {
     }
 
     /// Poll EVE Chatlogs directory for new lines (call periodically from UI/timer).
-    /// Prioritizes Local channels so they are never starved (BUG-PARSER-04).
+    /// Prioritizes Local channels so they are never starved by high-volume intel logs.
     pub fn poll_chatlogs(&mut self, chatlogs_dir: &Path, allowed_channels: &[String]) -> Option<String> {
         self.expire_old_threats();
         if !self.monitoring_active || !chatlogs_dir.is_dir() {

@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // ==============================================================================
 //
-// Angel Cartel tactical sci-fi theme matching A.U.R.A. v1.0-beta desktop styling.
+// Angel Cartel tactical color tokens, Orbitron font setup, and reusable UI widgets.
 
 use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, RichText, Stroke, Visuals};
 use std::sync::Arc;
@@ -92,7 +92,7 @@ pub fn apply_angel_cartel_theme(ctx: &egui::Context) {
     ctx.set_visuals(visuals);
 }
 
-/// Spaced crimson uppercase section header matching v1.0-beta (`D-SCAN`, `COMPOSITION`, `ANOKIS`, `FITTING`).
+/// Uppercase Orbitron section header (e.g. `D-SCAN`, `COMPOSITION`, `ANOKIS`, `FITTING`).
 pub fn tab_kicker(ui: &mut egui::Ui, text: &str) {
     ui.label(
         RichText::new(text)
@@ -111,7 +111,7 @@ pub fn crimson_button(label: impl Into<String>) -> egui::Button<'static> {
         .corner_radius(CornerRadius::same(4))
 }
 
-/// Secondary dark slate button matching v1.0-beta chrome.
+/// Secondary dark slate button.
 pub fn slate_button(label: impl Into<String>) -> egui::Button<'static> {
     egui::Button::new(RichText::new(label.into()).color(BONE_WHITE))
         .fill(VOID_PANEL)

@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // ==============================================================================
 //
-// Tab 9: Alliance XMPP / Broadcast Pings (v1.0-beta layout, zero AI buttons)
+// Tab 9: Alliance XMPP & Broadcast Pings
 
 use crate::subsystems::xmpp_chat::{PingUrgency, XmppConnectionState, XmppMessage, XmppService};
 use crate::ui::theme;
@@ -52,7 +52,7 @@ fn urgency_color(u: PingUrgency) -> Color32 {
 }
 
 pub fn show(ui: &mut egui::Ui, state: &mut XmppTabState, xmpp: &mut XmppService) {
-    // Top Ephemeral Session Card matching v1.0-beta
+    // Top ephemeral session card (credentials held in memory only)
     theme::card_frame().show(ui, |ui| {
         ui.horizontal(|ui| {
             theme::tab_kicker(ui, "XMPP");

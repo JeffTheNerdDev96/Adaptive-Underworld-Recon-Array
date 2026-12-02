@@ -754,6 +754,7 @@ impl<'a> EngineRuntime<'a> {
                 .map(|a| !a.stackable)
                 .unwrap_or(false);
             let src = &self.entities[source_uid];
+            // Damage Control (60) and Assault Damage Control (1150) are exempt from stacking penalties
             let src_pen = matches!(src.category_id, CAT_MODULE | CAT_CHARGE | CAT_SUBSYSTEM)
                 && src.group_id != 60
                 && src.group_id != 1150
@@ -799,7 +800,7 @@ pub fn evaluate_dogma_fit(
     char_attrs.insert(ATTR_MAX_LOCKED_TARGETS, 2.0);
     char_attrs.insert(ATTR_MISSILE_DMG_MULT, 1.0);
     char_attrs.insert(353, 0.0); // maxActiveDrones
-    char_attrs.insert(352, 20000.0);
+    char_attrs.insert(352, 20000.0); // droneControlDistance (m)
     let char_uid = entities.len();
     entities.push(Entity {
         uid: char_uid,
@@ -839,7 +840,7 @@ pub fn evaluate_dogma_fit(
         other_uid: None,
     });
 
-    // Skills (all 513 published EVE skills)
+    // Skills (all published EVE skills from SDE)
     let clamped_lvl = skill_level.min(5) as f64;
     let skill_start = entities.len();
     for &sid in &sde.skill_ids {
@@ -1414,6 +1415,7 @@ pub fn evaluate_dogma_fit(
             }
             let dt = ev.time - t_cur;
             if dt > 0.0 {
+                // Closed-form EVE capacitor recharge over dt
                 let u = (cap / cap_capacity).max(0.0).sqrt();
                 let u_new = 1.0 + (u - 1.0) * (-5.0 * dt / cap_recharge_s).exp();
                 cap = cap_capacity * u_new * u_new;

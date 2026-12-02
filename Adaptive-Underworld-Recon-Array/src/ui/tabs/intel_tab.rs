@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // ==============================================================================
 //
-// Tab 1: Live Intel Radar (v1.0-beta layout + full Radar Options modal, zero AI)
+// Tab 1: Live Intel Radar & Radar Options Modal
 
 use crate::core::config::{AppConfig, ChannelFilterMode};
 use crate::core::events::{AppEvent, EventBus};
@@ -144,7 +144,7 @@ pub fn show(
         });
     });
 
-    // Subheader telemetry lines matching v1.0-beta screenshot
+    // Subheader telemetry: active filter mode, tracked character, alert range
     let active_mode = config.channel_filter_mode.label();
     ui.label(
         RichText::new(format!(
@@ -183,7 +183,7 @@ pub fn show(
         .small(),
     );
 
-    // Popout Modal: Live Intel Radar Options (port of Python RadarOptionsDialog, zero AI)
+    // Popout modal: Live Intel Radar options
     if state.show_radar_options {
         let mut open = true;
         let mut close_done = false;

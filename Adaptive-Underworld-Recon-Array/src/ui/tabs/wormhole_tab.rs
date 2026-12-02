@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // ==============================================================================
 //
-// Tab 6: Anokis Wormhole Chain Mapper (v1.0-beta layout, zero AI buttons)
+// Tab 6: Anokis Wormhole Chain Mapper
 
 use crate::subsystems::wormhole::{CosmicSignature, LifetimeState, MassState, WormholeChain};
 use crate::ui::theme;
@@ -57,7 +57,7 @@ fn wh_class_color(cls: &str) -> Color32 {
 }
 
 pub fn show(ui: &mut egui::Ui, state: &mut WormholeTabState) {
-    // Top bar matching v1.0-beta screenshot
+    // Top bar: home system, remove link, save/load/reset chain
     ui.horizontal_wrapped(|ui| {
         theme::tab_kicker(ui, "ANOKIS");
         ui.add_space(6.0);
@@ -175,7 +175,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut WormholeTabState) {
             );
         });
 
-        // Right: Selected System & Signatures (zero AI brief button)
+        // Right: Selected system details & cosmic signatures
         theme::card_frame().show(&mut cols[1], |ui| {
             let sel_info = state
                 .chain

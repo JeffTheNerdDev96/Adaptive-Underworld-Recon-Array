@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // ==============================================================================
 //
-// Regression & subsystem unit test suite covering all 10 non-AI domains.
+// Unit and regression tests for core parsers and tactical subsystems.
 
 use crate::core::eve_data::eve_data;
 use crate::core::input_safety::{parse_float_safe, parse_int_eu_safe, IncrementalLogDecoder};

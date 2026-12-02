@@ -5,12 +5,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // ==============================================================================
 //
-// Main Desktop Application Shell matching A.U.R.A. v1.0-beta chrome:
+// Main Desktop Application Shell:
 // - Top status pill bar (System · Region · Hull · Edition) + Settings / Credits
-// - Folder-style connected 10-tab strip with crimson top accent bar
-// - Warm Burnt-Iron framed central content pane
-// - Bottom Orbitron brand footer with GitHub / Report a bug links
-// Zero AI tabs, zero AI buttons, zero LLM status indicators.
+// - Connected 10-tab strip with crimson top accent bar
+// - Burnt-iron framed central content pane
+// - Bottom Orbitron brand footer with GitHub / issue links
 
 use crate::core::config::AppConfig;
 use crate::core::events::{AppEvent, EventBus};
@@ -176,7 +175,7 @@ impl eframe::App for AuraApp {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
 
-        // 1. Top Status Pill Bar (matching v1.0-beta header with crimson bottom rule)
+        // 1. Top Status Pill Bar
         egui::TopBottomPanel::top("aura_header_bar")
             .frame(
                 egui::Frame::NONE
@@ -242,7 +241,7 @@ impl eframe::App for AuraApp {
                 );
             });
 
-        // 2. Bottom Brand Footer Bar (matching v1.0-beta footer with crimson top rule)
+        // 2. Bottom Brand Footer Bar
         egui::TopBottomPanel::bottom("aura_footer_bar")
             .frame(
                 egui::Frame::NONE
@@ -306,7 +305,7 @@ impl eframe::App for AuraApp {
                     .inner_margin(egui::Margin::symmetric(10, 8)),
             )
             .show(ctx, |ui| {
-                // Folder-style connected tab bar (zero AI tab)
+                // Connected 10-tab bar
                 let tabs = [
                     (ActiveTab::Intel, "Live Intel Radar"),
                     (ActiveTab::Combat, "Combat Threat HUD"),
