@@ -6,6 +6,18 @@ All notable changes to **Adaptive Underworld Recon Array (A.U.R.A.) — Standard
 
 ## [v1.0-beta] — In Development (`v1.0.0`)
 
+### 2026-12-02
+- **Official CCP SDE Dogma Engine (`src/subsystems/dogma_engine.rs`, `src/subsystems/fitting.rs`):**
+  - Replaced all class-baseline approximations, keyword guesses, and estimated stat tables with a full Dogma calculation engine backed directly by official CCP EVE Online Tranquility SDE data (`data/eve_dogma.json`, 2.60 MB embedded): **7,585 published types** including **428 fittable ships**, **4,065 modules/rigs/subsystems** (with official CCP descriptions), **1,017 charges/ammo/scripts**, **513 skills**, **154 drones**, **1,308 implants/boosters**, and **2,899 Dogma effect modifier graphs**.
+  - Evaluates the complete EVE Dogma `modifierInfo` graph (`ItemModifier`, `LocationModifier`, `LocationGroupModifier`, `LocationRequiredSkillModifier`, `OwnerRequiredSkillModifier`, bidirectional module↔charge `otherID` links) in canonical EVE operator precedence (`PreAssign` → `PreMul` → `PreDiv` → `ModAdd` → `ModSub` → `PostMul` → `PostDiv` → `PostPercent` → `PostAssign`) with exact separate positive/negative stacking penalty chains $S(n) = e^{-(n-1)^2 / 7.1289}$ and Damage Control / Reactive Armor Hardener exemptions.
+  - Added full **Skill Profile** evaluation across all 513 EVE skills (**All V** default, **All IV**, and **All 0**), **T3C Strategic Cruiser** dynamic subsystem slot/hardpoint modifiers (`slotModifier` & `hardPointModifierEffect`), exact Turret/Missile (with `missileDamageMultiplier` attr 212)/Drone DPS & Volley, Active/Passive Tank EHP/s, Omni + Lowest-Resist EHP, exact MWD/AB propulsion & signature bloom, targeting telemetry (Lock Range, Scan Resolution, Max Locked Targets, Sensor Strength), and an **event-driven closed-form capacitor simulator** (supporting Cap Booster injections).
+  - Enforced exact CCP SDE fitting validation: CPU/PG/Calibration, Turret/Launcher hardpoints, dynamic rack slot limits, Rig size compatibility, and `maxGroupFitted`.
+  - Refreshed `data/ships.json` (428 real ship profiles) and `data/modules.json` (4,065 real modules with official CCP descriptions).
+- **Fitting Lab UI Parity (`src/ui/tabs/fitting_tab.rs`):**
+  - Added **Skill Profile** dropdown (`Skills: All V` / `All IV` / `All 0`), **Subsystem** rack (`SUB`) and filter, **Booster** dropdown, **Offense & Tank** readout (Turret/Missile/Drone DPS, Volley, Tank EHP/s, Drone Bandwidth & Bay), **Lowest-Resist EHP**, **Warp Speed**, **Cold vs. Prop Speed**, and **Targeting** telemetry.
+  - Added **right-click slot context menu** to load/unload exact SDE-compatible charges/ammo, toggle Overheat/Offline states, and unfit modules.
+  - Expanded `src/tests.rs` with official CCP SDE Dogma verification tests (`test_real_sde_dogma_engine_accuracy`).
+
 ### 2026-11-30
 - **UI & Visual Parity with `v1.0-beta` (Zero AI):**
   - Redesigned the desktop shell to match the Angel Cartel HUD layout: top status pill bar (`System · Region · Hull · Standard Edition`), folder-style connected 10-tab strip with crimson top accent bar, warm Burnt-Iron framed content pane, and Orbitron brand footer with GitHub / Report a bug links.

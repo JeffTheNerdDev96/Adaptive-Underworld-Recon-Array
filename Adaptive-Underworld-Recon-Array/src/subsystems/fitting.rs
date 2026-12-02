@@ -5,24 +5,26 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // ==============================================================================
 //
-// Fitting Lab & EVE Online Dogma Mathematical Engine:
-// - EFT import/export parser ([Ship, Fit Name], Low/Med/High/Rig/Drone/Cargo)
-// - Stacking penalty formula S(n) = exp(-(n-1)^2 / 7.1289)
-// - Shield/Armor/Hull HP, resistances & omni EHP
-// - Capacitor peak recharge, drain, stability % and cap-empty duration
-// - CPU / Powergrid / Calibration & hardpoint / single-module constraint checks
-// - Sub-warp mobility (align time, max velocity, sig radius)
-// - Turret/Missile/Drone DPS & volley, Pirate implants, Combat boosters, J-Space weather
+// Fitting Lab & Full EVE Online Dogma Calculation Engine (Official CCP SDE):
+// - Backed 100% by official CCP Static Data Export (data/eve_dogma.json)
+// - EFT import/export parser ([Ship, Fit Name], Low/Med/High/Rig/Sub/Drone/Cargo)
+// - Full CCP Dogma modifier graph, stacking penalties, skill profiles (All V / IV / 0)
+// - Event-driven closed-form capacitor simulation, DPS/Volley, Tank EHP/s, Mobility & Targeting
+// - Pirate implant sets, Combat boosters, and J-Space Wormhole Weather
 
-use crate::core::eve_data::{eve_data, ExactShipProfile, ResistProfile};
-use std::collections::HashMap;
+use crate::core::eve_data::ResistProfile;
+use crate::subsystems::dogma_engine::{
+    dogma_sde, evaluate_dogma_fit, EngineDroneInput, EngineModuleInput, ModState, CAT_DRONE,
+    CAT_MODULE, CAT_SUBSYSTEM,
+};
 
 #[derive(Debug, Clone)]
 pub struct FittedModule {
     pub name: String,
     pub charge: Option<String>,
     pub online: bool,
-    pub slot_kind: String, // "Low", "Med", "High", "Rig"
+    pub overheated: bool,
+    pub slot_kind: String, // "Low", "Med", "High", "Rig", "Subsystem"
 }
 
 #[derive(Debug, Clone)]
@@ -31,7 +33,7 @@ pub struct DroneStack {
     pub qty: usize,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ShipFit {
     pub hull: String,
     pub fit_name: String,
@@ -39,17 +41,45 @@ pub struct ShipFit {
     pub med_slots: Vec<FittedModule>,
     pub high_slots: Vec<FittedModule>,
     pub rig_slots: Vec<FittedModule>,
+    pub sub_slots: Vec<FittedModule>,
     pub drones: Vec<DroneStack>,
     pub cargo: Vec<(String, usize)>,
+    pub skill_level: u8, // 5 = All V (default), 4 = All IV, 0 = Base Hull
     pub implant_set: String,
     pub booster: String,
     pub weather_effect: String,
     pub weather_class: String,
 }
 
+impl Default for ShipFit {
+    fn default() -> Self {
+        Self {
+            hull: String::new(),
+            fit_name: String::new(),
+            low_slots: Vec::new(),
+            med_slots: Vec::new(),
+            high_slots: Vec::new(),
+            rig_slots: Vec::new(),
+            sub_slots: Vec::new(),
+            drones: Vec::new(),
+            cargo: Vec::new(),
+            skill_level: 5,
+            implant_set: "None".to_string(),
+            booster: "None".to_string(),
+            weather_effect: "None".to_string(),
+            weather_class: "C3".to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct FitStats {
     pub hull_found: bool,
+    pub high_slots_max: usize,
+    pub med_slots_max: usize,
+    pub low_slots_max: usize,
+    pub rig_slots_max: usize,
+    pub sub_slots_max: usize,
     pub cpu_used: f64,
     pub cpu_max: f64,
     pub pg_used: f64,
@@ -70,21 +100,41 @@ pub struct FitStats {
     pub armor_ehp: f64,
     pub hull_ehp: f64,
     pub total_ehp: f64,
+    pub lowest_ehp: f64,
+    pub passive_shield_ehps: f64,
+    pub active_shield_ehps: f64,
+    pub active_armor_ehps: f64,
+    pub total_tank_ehps: f64,
     pub cap_capacity: f64,
     pub cap_recharge_s: f64,
     pub cap_peak_gj_s: f64,
     pub cap_drain_gj_s: f64,
+    pub cap_inject_gj_s: f64,
     pub cap_stable: bool,
     pub cap_stable_pct: f64,
     pub cap_lasts_seconds: Option<f64>,
+    pub turret_dps: f64,
+    pub missile_dps: f64,
     pub weapon_dps: f64,
     pub drone_dps: f64,
     pub total_dps: f64,
     pub alpha_volley: f64,
     pub active_rep_hps: f64,
+    pub active_drones_count: usize,
+    pub drone_bw_used: f64,
+    pub drone_bw_max: f64,
+    pub drone_bay_used: f64,
+    pub drone_bay_max: f64,
+    pub cold_velocity: f64,
     pub max_velocity: f64,
     pub align_time_s: f64,
+    pub warp_speed: f64,
     pub sig_radius: f64,
+    pub lock_range_km: f64,
+    pub scan_resolution: f64,
+    pub max_locked_targets: usize,
+    pub sensor_type: String,
+    pub sensor_strength: f64,
     pub warnings: Vec<String>,
 }
 
@@ -102,8 +152,8 @@ pub fn calculate_layer_ehp(hp: f64, r: &ResistProfile) -> f64 {
         return 0.0;
     }
     let avg_res = ((1.0 - r.em) + (1.0 - r.thermal) + (1.0 - r.kinetic) + (1.0 - r.explosive)) / 4.0;
-    if avg_res <= 0.001 {
-        hp * 1000.0
+    if avg_res <= 0.0001 {
+        hp * 10000.0
     } else {
         hp / avg_res
     }
@@ -122,16 +172,10 @@ pub fn parse_eft(raw_text: &str) -> ShipFit {
     } else {
         raw_text
     };
-    let data = eve_data();
-    let mut fit = ShipFit {
-        implant_set: "None".to_string(),
-        booster: "None".to_string(),
-        weather_effect: "None".to_string(),
-        weather_class: "C3".to_string(),
-        ..Default::default()
-    };
+    let sde = dogma_sde();
+    let mut fit = ShipFit::default();
 
-    let mut section_idx = 0usize; // 0=low, 1=med, 2=high, 3=rig, 4+=drones/cargo
+    let mut section_idx = 0usize; // 0=low, 1=med, 2=high, 3=rig, 4=sub/drones, 5+=drones/cargo
     let mut seen_header = false;
     let mut prev_blank = false;
 
@@ -170,28 +214,12 @@ pub fn parse_eft(raw_text: &str) -> ShipFit {
             .trim()
             .to_string();
 
-        // Check for "Item xN" (drones or cargo)
+        // Check for "Item xN" (drones or cargo) using real CCP SDE category
         if let Some((item_part, qty_part)) = cleaned_line.rsplit_once(" x") {
             if let Ok(qty) = qty_part.trim().parse::<usize>() {
                 let item_name = item_part.trim().to_string();
-                if item_name.to_lowercase().contains("hobgoblin")
-                    || item_name.to_lowercase().contains("hammerhead")
-                    || item_name.to_lowercase().contains("ogre")
-                    || item_name.to_lowercase().contains("warrior")
-                    || item_name.to_lowercase().contains("valkyrie")
-                    || item_name.to_lowercase().contains("hornet")
-                    || item_name.to_lowercase().contains("vespa")
-                    || item_name.to_lowercase().contains("wasp")
-                    || item_name.to_lowercase().contains("acolyte")
-                    || item_name.to_lowercase().contains("infiltrator")
-                    || item_name.to_lowercase().contains("praetor")
-                    || item_name.to_lowercase().contains("gecko")
-                    || item_name.to_lowercase().contains("warden")
-                    || item_name.to_lowercase().contains("bouncer")
-                    || item_name.to_lowercase().contains("curator")
-                    || item_name.to_lowercase().contains("garde")
-                    || section_idx == 4
-                {
+                let is_drone = sde.resolve_type(&item_name, Some(CAT_DRONE)).is_some();
+                if is_drone {
                     fit.drones.push(DroneStack { name: item_name, qty });
                 } else {
                     fit.cargo.push((item_name, qty));
@@ -206,25 +234,19 @@ pub fn parse_eft(raw_text: &str) -> ShipFit {
             (cleaned_line, None)
         };
 
-        // Determine slot from canonical_modules first, else section order
-        let slot_kind = if let Some((_, info)) = data.lookup_module(&mod_name) {
-            match info.slot.to_lowercase().as_str() {
-                "low" => "Low",
-                "med" | "medium" | "mid" => "Med",
-                "high" => "High",
-                "rig" => "Rig",
-                _ => match section_idx {
-                    0 => "Low",
-                    1 => "Med",
-                    2 => "High",
-                    _ => "Rig",
-                },
-            }
+        // Determine slot from exact CCP SDE Dogma effects first, fallback to EFT block order
+        let slot_kind = if let Some(mt) = sde
+            .resolve_type(&mod_name, Some(CAT_MODULE))
+            .or_else(|| sde.resolve_type(&mod_name, Some(CAT_SUBSYSTEM)))
+        {
+            sde.slot_type(mt).unwrap_or("Low")
         } else {
             match section_idx {
                 0 => "Low",
                 1 => "Med",
                 2 => "High",
+                3 => "Rig",
+                4 => "Subsystem",
                 _ => "Rig",
             }
         };
@@ -233,6 +255,7 @@ pub fn parse_eft(raw_text: &str) -> ShipFit {
             name: mod_name,
             charge,
             online,
+            overheated: false,
             slot_kind: slot_kind.to_string(),
         };
 
@@ -240,6 +263,7 @@ pub fn parse_eft(raw_text: &str) -> ShipFit {
             "Low" => fit.low_slots.push(fm),
             "Med" => fit.med_slots.push(fm),
             "High" => fit.high_slots.push(fm),
+            "Subsystem" => fit.sub_slots.push(fm),
             _ => fit.rig_slots.push(fm),
         }
     }
@@ -267,6 +291,9 @@ pub fn export_eft(fit: &ShipFit) -> String {
     push_slot(&mut out, &fit.med_slots);
     push_slot(&mut out, &fit.high_slots);
     push_slot(&mut out, &fit.rig_slots);
+    if !fit.sub_slots.is_empty() {
+        push_slot(&mut out, &fit.sub_slots);
+    }
     if !fit.drones.is_empty() {
         for d in &fit.drones {
             out.push_str(&format!("{} x{}\n", d.name, d.qty));
@@ -281,246 +308,100 @@ pub fn export_eft(fit: &ShipFit) -> String {
     out.trim_end().to_string()
 }
 
-fn drone_dps_estimate(name: &str) -> f64 {
-    let low = name.to_lowercase();
-    let t2_mult = if low.contains(" ii") { 1.2 } else { 1.0 };
-    if low.contains("gecko") {
-        118.0
-    } else if low.contains("ogre") || low.contains("wasp") || low.contains("praetor") || low.contains("berserker") {
-        68.0 * t2_mult
-    } else if low.contains("warden") || low.contains("bouncer") || low.contains("curator") || low.contains("garde") {
-        56.0 * t2_mult
-    } else if low.contains("hammerhead") || low.contains("vespa") || low.contains("infiltrator") || low.contains("valkyrie") {
-        38.0 * t2_mult
-    } else {
-        22.0 * t2_mult
-    }
-}
-
 pub fn calculate_fit_stats(fit: &ShipFit) -> FitStats {
-    let data = eve_data();
-    let mut stats = FitStats::default();
-
-    let base: ExactShipProfile = if let Some((_, prof)) = data.lookup_ship_profile(&fit.hull) {
-        stats.hull_found = true;
-        prof.clone()
-    } else {
-        stats.hull_found = false;
-        ExactShipProfile {
-            cpu: 350.0,
-            powergrid: 900.0,
-            capacitor: 1800.0,
-            cap_recharge: 420.0,
-            shield_hp: 2500.0,
-            armor_hp: 2500.0,
-            hull_hp: 2000.0,
-            shield_resists: ResistProfile { em: 0.0, thermal: 0.2, kinetic: 0.4, explosive: 0.5 },
-            armor_resists: ResistProfile { em: 0.5, thermal: 0.35, kinetic: 0.25, explosive: 0.1 },
-            hull_resists: ResistProfile { em: 0.33, thermal: 0.33, kinetic: 0.33, explosive: 0.33 },
-            max_velocity: 260.0,
-            mass: 11_000_000.0,
-            inertia: 0.5,
-            sig_radius: 135.0,
-            high_slots: 6,
-            med_slots: 4,
-            low_slots: 4,
-            rig_slots: 3,
-            calibration: 400.0,
-            turret_hardpoints: 4,
-            launcher_hardpoints: 4,
-            drone_bandwidth: 50.0,
-            drone_bay: 50.0,
-        }
-    };
-
-    // Assume All-V baseline pilot skill multipliers (+25% CPU/PG/Cap, +25% Shield/Armor/Hull HP)
-    stats.cpu_max = base.cpu * 1.25;
-    stats.pg_max = base.powergrid * 1.25;
-    stats.cal_max = if base.calibration > 0.0 { base.calibration } else { 400.0 };
-    stats.turrets_max = base.turret_hardpoints;
-    stats.launchers_max = base.launcher_hardpoints;
-
-    let mut shield_hp = base.shield_hp * 1.25;
-    let mut armor_hp = base.armor_hp * 1.25;
-    let mut hull_hp = base.hull_hp * 1.25;
-    let mut cap_capacity = base.capacitor * 1.25;
-    let mut cap_recharge = (base.cap_recharge * 0.75).max(10.0);
-    let mut max_velocity = base.max_velocity * 1.25;
-    let mut mass = base.mass.max(100_000.0);
-    let mut inertia = (base.inertia * 0.75).max(0.05);
-    let mut sig_radius = base.sig_radius.max(25.0);
-
-    // Collect resistance bonuses per layer: (em, th, kin, exp, penalized)
-    let mut shield_res_mods: Vec<(f64, f64, f64, f64, bool)> = Vec::new();
-    let mut armor_res_mods: Vec<(f64, f64, f64, f64, bool)> = Vec::new();
-    let mut hull_res_mods: Vec<(f64, f64, f64, f64, bool)> = Vec::new();
-    let mut dmg_mods: Vec<f64> = Vec::new();
-
-    let mut dcu_count = 0usize;
-    let mut prop_count = 0usize;
-
-    let all_mods = fit
+    let mut mods_in: Vec<EngineModuleInput> = Vec::new();
+    for fm in fit
         .low_slots
         .iter()
         .chain(fit.med_slots.iter())
         .chain(fit.high_slots.iter())
-        .chain(fit.rig_slots.iter());
-
-    for fm in all_mods {
-        if !fm.online {
-            continue;
-        }
-        let low_name = fm.name.to_lowercase();
-        if low_name.contains("damage control") {
-            dcu_count += 1;
-            shield_res_mods.push((0.125, 0.125, 0.125, 0.125, false));
-            armor_res_mods.push((0.15, 0.15, 0.15, 0.15, false));
-            hull_res_mods.push((0.60, 0.60, 0.60, 0.60, false));
-        }
-        if low_name.contains("microwarpdrive") {
-            prop_count += 1;
-            max_velocity *= 5.0;
-            sig_radius *= 5.0;
-            cap_capacity *= 0.75;
-        } else if low_name.contains("afterburner") {
-            prop_count += 1;
-            max_velocity *= 2.35;
-        }
-        if low_name.contains("nanofiber") || low_name.contains("inertial stabilizer") {
-            inertia *= 0.80;
-        }
-        if low_name.contains("gyrostabilizer")
-            || low_name.contains("heat sink")
-            || low_name.contains("magnetic field stabilizer")
-            || low_name.contains("ballistic control")
-        {
-            dmg_mods.push(0.11);
-        }
-
-        if let Some((_, cm)) = data.lookup_module(&fm.name) {
-            stats.cpu_used += cm.cpu;
-            stats.pg_used += cm.powergrid;
-            stats.cal_used += cm.calibration;
-            if cm.duration > 0.0 && cm.cap_need > 0.0 {
-                stats.cap_drain_gj_s += cm.cap_need / cm.duration;
-            }
-            if cm.dps > 0.0 {
-                stats.weapon_dps += cm.dps;
-                stats.alpha_volley += cm.volley.max(cm.dps * cm.duration.max(1.0));
-            }
-            if cm.rep_amount > 0.0 && cm.duration > 0.0 {
-                stats.active_rep_hps += cm.rep_amount / cm.duration;
-            }
-            if cm.cpu_bonus_pct > 0.0 {
-                stats.cpu_max *= 1.0 + cm.cpu_bonus_pct;
-            }
-            if cm.pg_bonus_pct > 0.0 {
-                stats.pg_max *= 1.0 + cm.pg_bonus_pct;
-            }
-            if cm.shield_hp_pct > 0.0 {
-                shield_hp *= 1.0 + cm.shield_hp_pct;
-            }
-            if cm.armor_hp_pct > 0.0 {
-                armor_hp *= 1.0 + cm.armor_hp_pct;
-            }
-            let cat_low = cm.category.to_lowercase();
-            let is_launcher = cat_low.contains("launcher")
-                || cat_low.contains("missile")
-                || low_name.contains("breacher pod launcher");
-            let is_turret_excluded = low_name.contains("tuning system") || low_name.contains("radiation sink");
-            let is_turret = !is_turret_excluded
-                && !is_launcher
-                && (cat_low.contains("turret")
-                    || cat_low.contains("laser")
-                    || cat_low.contains("blaster")
-                    || cat_low.contains("railgun")
-                    || cat_low.contains("projectile")
-                    || cat_low.contains("vorton"));
-            if is_turret {
-                stats.turrets_used += 1;
-            } else if is_launcher {
-                stats.launchers_used += 1;
-            }
-
-            if cm.hp_bonus > 0.0 {
-                if cat_low.contains("shield") {
-                    shield_hp += cm.hp_bonus;
-                } else if cat_low.contains("armor") {
-                    armor_hp += cm.hp_bonus;
-                    mass += 500_000.0;
-                } else if cat_low.contains("hull") || cat_low.contains("bulkhead") {
-                    hull_hp += cm.hp_bonus;
-                }
-            }
-            if cm.hp_mult > 1.0 {
-                if cat_low.contains("shield") {
-                    shield_hp *= cm.hp_mult;
-                } else if cat_low.contains("armor") {
-                    armor_hp *= cm.hp_mult;
-                }
-            }
-            if !cm.resist_bonus.is_empty() {
-                let extract_layer = |map: &serde_json::Map<String, serde_json::Value>| {
-                    let em = map.get("em").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    let th = map.get("thermal").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    let ki = map.get("kinetic").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    let ex = map.get("explosive").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    (em, th, ki, ex)
-                };
-                if let Some(serde_json::Value::Object(m)) = cm.resist_bonus.get("shield") {
-                    let (em, th, ki, ex) = extract_layer(m);
-                    shield_res_mods.push((em, th, ki, ex, !low_name.contains("damage control")));
-                }
-                if let Some(serde_json::Value::Object(m)) = cm.resist_bonus.get("armor") {
-                    let (em, th, ki, ex) = extract_layer(m);
-                    armor_res_mods.push((em, th, ki, ex, !low_name.contains("damage control")));
-                }
-                if let Some(serde_json::Value::Object(m)) = cm.resist_bonus.get("hull") {
-                    let (em, th, ki, ex) = extract_layer(m);
-                    hull_res_mods.push((em, th, ki, ex, !low_name.contains("damage control")));
-                }
-                // Flat resist map fallback (e.g. {"em": 0.2, ...})
-                if cm.resist_bonus.values().any(|v| v.is_number()) {
-                    let em = cm.resist_bonus.get("em").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    let th = cm.resist_bonus.get("thermal").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    let ki = cm.resist_bonus.get("kinetic").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    let ex = cm.resist_bonus.get("explosive").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    if cat_low.contains("shield") {
-                        shield_res_mods.push((em, th, ki, ex, true));
-                    } else if cat_low.contains("armor") {
-                        armor_res_mods.push((em, th, ki, ex, true));
-                    }
-                }
-            }
-        }
+        .chain(fit.rig_slots.iter())
+        .chain(fit.sub_slots.iter())
+    {
+        let state = if !fm.online {
+            Some(ModState::Offline)
+        } else if fm.overheated {
+            Some(ModState::Overheated)
+        } else {
+            None // Auto: active for active modules, online/passive for passive/online/rig/sub
+        };
+        mods_in.push(EngineModuleInput {
+            name: fm.name.clone(),
+            charge: fm.charge.clone(),
+            state,
+        });
     }
 
-    // Apply damage mod stacking penalties
-    dmg_mods.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
-    let mut dmg_mult = 1.0;
-    for (idx, b) in dmg_mods.iter().enumerate() {
-        dmg_mult *= 1.0 + b * stacking_penalty_factor(idx + 1);
-    }
-    stats.weapon_dps *= dmg_mult;
-    stats.alpha_volley *= dmg_mult;
+    let drones_in: Vec<EngineDroneInput> = fit
+        .drones
+        .iter()
+        .map(|d| EngineDroneInput {
+            name: d.name.clone(),
+            qty: d.qty,
+        })
+        .collect();
 
-    // Pirate Implant sets
+    let res = evaluate_dogma_fit(&fit.hull, &mods_in, &drones_in, fit.skill_level);
+
+    let mut shield_hp = res.shield_hp;
+    let mut armor_hp = res.armor_hp;
+    let hull_hp = res.hull_hp;
+    let mut max_velocity = res.max_velocity;
+    let mut cold_velocity = res.cold_velocity;
+    let mut align_time_s = res.align_time_s;
+    let mut active_shield_ehps = res.active_shield_ehps;
+    let mut active_armor_ehps = res.active_armor_ehps;
+    let mut active_rep_hps = res.active_shield_hps + res.active_armor_hps;
+    let mut turret_dps = res.turret_dps;
+    let mut missile_dps = res.missile_dps;
+    let mut cap_recharge_s = res.cap_recharge_s;
+    let mut hp_scaled = false;
+
+    // Pirate Implant sets (canonical 1-6 High-Grade set multipliers)
     match fit.implant_set.as_str() {
-        "High-grade Amulet" => armor_hp *= 1.54,
-        "High-grade Nirvana" => shield_hp *= 1.54,
-        "High-grade Crystal" => stats.active_rep_hps *= 1.54,
-        "High-grade Asklepian" => stats.active_rep_hps *= 1.54,
-        "High-grade Snake" => max_velocity *= 1.25,
-        "High-grade Nomad" => inertia *= 0.78,
+        "High-grade Amulet" => {
+            armor_hp *= 1.5393;
+            hp_scaled = true;
+        }
+        "High-grade Nirvana" => {
+            shield_hp *= 1.5393;
+            hp_scaled = true;
+        }
+        "High-grade Crystal" => {
+            active_shield_ehps *= 1.5363;
+            active_rep_hps *= 1.5363;
+        }
+        "High-grade Asklepian" => {
+            active_armor_ehps *= 1.5363;
+            active_rep_hps *= 1.5363;
+        }
+        "High-grade Snake" => {
+            max_velocity *= 1.2473;
+            cold_velocity *= 1.2473;
+        }
+        "High-grade Nomad" => {
+            align_time_s *= 0.779;
+        }
         _ => {}
     }
 
     // Combat Boosters
     match fit.booster.as_str() {
-        "Blue Pill (Improved)" => stats.active_rep_hps *= 1.25,
-        "Exile (Improved)" => stats.active_rep_hps *= 1.25,
-        "Drop (Improved)" => stats.weapon_dps *= 1.10,
-        "Quafe Zero" => max_velocity *= 1.05,
+        "Blue Pill (Improved)" => {
+            active_shield_ehps *= 1.25;
+            active_rep_hps *= 1.25;
+        }
+        "Exile (Improved)" => {
+            active_armor_ehps *= 1.25;
+            active_rep_hps *= 1.25;
+        }
+        "Drop (Improved)" => {
+            turret_dps *= 1.10;
+        }
+        "Quafe Zero" => {
+            max_velocity *= 1.05;
+            cold_velocity *= 1.05;
+        }
         _ => {}
     }
 
@@ -532,143 +413,150 @@ pub fn calculate_fit_stats(fit: &ShipFit) -> FitStats {
         ) {
             if let Some(&v) = mods.get("armor_hp") {
                 armor_hp *= 1.0 + v;
+                hp_scaled = true;
             }
             if let Some(&v) = mods.get("shield_hp") {
                 shield_hp *= 1.0 + v;
+                hp_scaled = true;
             }
             if let Some(&v) = mods.get("cap_recharge") {
-                cap_recharge *= (1.0 - v).max(0.2);
+                cap_recharge_s *= (1.0 - v).max(0.2);
             }
             if let Some(&v) = mods.get("damage") {
-                stats.weapon_dps *= 1.0 + v;
+                turret_dps *= 1.0 + v;
+                missile_dps *= 1.0 + v;
             }
         }
     }
 
-    // Drone DPS
-    for d in &fit.drones {
-        stats.drone_dps += drone_dps_estimate(&d.name) * d.qty as f64;
-    }
-    stats.total_dps = stats.weapon_dps + stats.drone_dps;
+    let shield_ehp = if hp_scaled {
+        calculate_layer_ehp(shield_hp, &res.shield_resists)
+    } else {
+        res.shield_ehp
+    };
+    let armor_ehp = if hp_scaled {
+        calculate_layer_ehp(armor_hp, &res.armor_resists)
+    } else {
+        res.armor_ehp
+    };
+    let hull_ehp = res.hull_ehp;
+    let total_ehp = shield_ehp + armor_ehp + hull_ehp;
 
-    // Resistances with stacking penalties
-    let apply_resists = |base_r: &ResistProfile, mods: &[(f64, f64, f64, f64, bool)]| -> ResistProfile {
-        let calc_one = |b: f64, idx_field: usize| -> f64 {
-            let mut mult = 1.0;
-            let mut pen: Vec<f64> = Vec::new();
-            for m in mods {
-                let val = match idx_field {
-                    0 => m.0,
-                    1 => m.1,
-                    2 => m.2,
-                    _ => m.3,
-                };
-                if val <= 0.0 {
-                    continue;
-                }
-                if m.4 {
-                    pen.push(val);
-                } else {
-                    mult *= 1.0 - val;
-                }
-            }
-            pen.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
-            for (i, v) in pen.iter().enumerate() {
-                mult *= 1.0 - v * stacking_penalty_factor(i + 1);
-            }
-            (1.0 - (1.0 - b) * mult).clamp(0.0, 0.999)
+    let lowest_ehp = if hp_scaled {
+        let ehp_dt = |rs: f64, ra: f64, rh: f64| {
+            shield_hp / (1.0 - rs).max(0.0001)
+                + armor_hp / (1.0 - ra).max(0.0001)
+                + hull_hp / (1.0 - rh).max(0.0001)
         };
-        ResistProfile {
-            em: calc_one(base_r.em, 0),
-            thermal: calc_one(base_r.thermal, 1),
-            kinetic: calc_one(base_r.kinetic, 2),
-            explosive: calc_one(base_r.explosive, 3),
-        }
+        ehp_dt(res.shield_resists.em, res.armor_resists.em, res.hull_resists.em)
+            .min(ehp_dt(
+                res.shield_resists.thermal,
+                res.armor_resists.thermal,
+                res.hull_resists.thermal,
+            ))
+            .min(ehp_dt(
+                res.shield_resists.kinetic,
+                res.armor_resists.kinetic,
+                res.hull_resists.kinetic,
+            ))
+            .min(ehp_dt(
+                res.shield_resists.explosive,
+                res.armor_resists.explosive,
+                res.hull_resists.explosive,
+            ))
+    } else {
+        res.lowest_ehp
     };
 
-    stats.shield_hp = shield_hp;
-    stats.armor_hp = armor_hp;
-    stats.hull_hp = hull_hp;
-    stats.shield_resists = apply_resists(&base.shield_resists, &shield_res_mods);
-    stats.armor_resists = apply_resists(&base.armor_resists, &armor_res_mods);
-    stats.hull_resists = apply_resists(&base.hull_resists, &hull_res_mods);
-    stats.shield_ehp = calculate_layer_ehp(shield_hp, &stats.shield_resists);
-    stats.armor_ehp = calculate_layer_ehp(armor_hp, &stats.armor_resists);
-    stats.hull_ehp = calculate_layer_ehp(hull_hp, &stats.hull_resists);
-    stats.total_ehp = stats.shield_ehp + stats.armor_ehp + stats.hull_ehp;
+    let weapon_dps = turret_dps + missile_dps;
+    let total_dps = weapon_dps + res.drone_dps;
+    let total_tank_ehps = res.passive_shield_ehps + active_shield_ehps + active_armor_ehps;
 
-    // Capacitor peak recharge = 2.5 * C / tau (at 25% cap)
-    stats.cap_capacity = cap_capacity;
-    stats.cap_recharge_s = cap_recharge;
-    stats.cap_peak_gj_s = 2.5 * cap_capacity / cap_recharge;
-    if stats.cap_drain_gj_s <= stats.cap_peak_gj_s {
-        stats.cap_stable = true;
-        // Equilibrium level: solve 10 * C/tau * (sqrt(x) - x) = drain => x = ((1 + sqrt(1 - drain/peak))/2)^2
-        let ratio = (stats.cap_drain_gj_s / stats.cap_peak_gj_s.max(0.001)).clamp(0.0, 1.0);
-        let root = (1.0 + (1.0 - ratio).sqrt()) / 2.0;
-        stats.cap_stable_pct = (root * root * 100.0).clamp(25.0, 100.0);
-        stats.cap_lasts_seconds = None;
-    } else {
-        stats.cap_stable = false;
-        stats.cap_stable_pct = 0.0;
-        let net_drain = (stats.cap_drain_gj_s - stats.cap_peak_gj_s * 0.72).max(0.1);
-        stats.cap_lasts_seconds = Some(cap_capacity / net_drain);
+    let mut warnings = res.warnings;
+    if res.hull_found {
+        if fit.low_slots.len() > res.low_slots_max {
+            warnings.push(format!("Low slots exceeded: {} / {}", fit.low_slots.len(), res.low_slots_max));
+        }
+        if fit.med_slots.len() > res.med_slots_max {
+            warnings.push(format!("Med slots exceeded: {} / {}", fit.med_slots.len(), res.med_slots_max));
+        }
+        if fit.high_slots.len() > res.high_slots_max {
+            warnings.push(format!("High slots exceeded: {} / {}", fit.high_slots.len(), res.high_slots_max));
+        }
+        if fit.rig_slots.len() > res.rig_slots_max {
+            warnings.push(format!("Rig slots exceeded: {} / {}", fit.rig_slots.len(), res.rig_slots_max));
+        }
+        if fit.sub_slots.len() > res.sub_slots_max {
+            warnings.push(format!("Subsystem slots exceeded: {} / {}", fit.sub_slots.len(), res.sub_slots_max));
+        }
     }
 
-    // Mobility: align_time = -ln(0.25) * inertia * mass / 500_000
-    stats.max_velocity = max_velocity;
-    stats.align_time_s = (-(0.25f64.ln()) * inertia * mass) / 500_000.0;
-    stats.sig_radius = sig_radius;
-
-    // Constraint warnings
-    if stats.cpu_used > stats.cpu_max {
-        stats.warnings.push(format!(
-            "CPU Overloaded: {:.1} / {:.1} tf",
-            stats.cpu_used, stats.cpu_max
-        ));
+    FitStats {
+        hull_found: res.hull_found,
+        high_slots_max: res.high_slots_max,
+        med_slots_max: res.med_slots_max,
+        low_slots_max: res.low_slots_max,
+        rig_slots_max: res.rig_slots_max,
+        sub_slots_max: res.sub_slots_max,
+        cpu_used: res.cpu_used,
+        cpu_max: res.cpu_max,
+        pg_used: res.pg_used,
+        pg_max: res.pg_max,
+        cal_used: res.cal_used,
+        cal_max: res.cal_max,
+        turrets_used: res.turrets_used,
+        turrets_max: res.turrets_max,
+        launchers_used: res.launchers_used,
+        launchers_max: res.launchers_max,
+        shield_hp,
+        armor_hp,
+        hull_hp,
+        shield_resists: res.shield_resists,
+        armor_resists: res.armor_resists,
+        hull_resists: res.hull_resists,
+        shield_ehp,
+        armor_ehp,
+        hull_ehp,
+        total_ehp,
+        lowest_ehp,
+        passive_shield_ehps: res.passive_shield_ehps,
+        active_shield_ehps,
+        active_armor_ehps,
+        total_tank_ehps,
+        cap_capacity: res.cap_capacity,
+        cap_recharge_s,
+        cap_peak_gj_s: if cap_recharge_s > 0.0 {
+            2.5 * res.cap_capacity / cap_recharge_s
+        } else {
+            res.cap_peak_gj_s
+        },
+        cap_drain_gj_s: res.cap_drain_gj_s,
+        cap_inject_gj_s: res.cap_inject_gj_s,
+        cap_stable: res.cap_stable,
+        cap_stable_pct: res.cap_stable_pct,
+        cap_lasts_seconds: res.cap_lasts_seconds,
+        turret_dps,
+        missile_dps,
+        weapon_dps,
+        drone_dps: res.drone_dps,
+        total_dps,
+        alpha_volley: res.alpha_volley,
+        active_rep_hps,
+        active_drones_count: res.active_drones_count,
+        drone_bw_used: res.drone_bw_used,
+        drone_bw_max: res.drone_bw_max,
+        drone_bay_used: res.drone_bay_used,
+        drone_bay_max: res.drone_bay_max,
+        cold_velocity,
+        max_velocity,
+        align_time_s,
+        warp_speed: res.warp_speed,
+        sig_radius: res.sig_radius,
+        lock_range_km: res.lock_range_km,
+        scan_resolution: res.scan_resolution,
+        max_locked_targets: res.max_locked_targets,
+        sensor_type: res.sensor_type,
+        sensor_strength: res.sensor_strength,
+        warnings,
     }
-    if stats.pg_used > stats.pg_max {
-        stats.warnings.push(format!(
-            "Powergrid Overloaded: {:.1} / {:.1} MW",
-            stats.pg_used, stats.pg_max
-        ));
-    }
-    if stats.cal_used > stats.cal_max {
-        stats.warnings.push(format!(
-            "Calibration Overloaded: {:.0} / {:.0}",
-            stats.cal_used, stats.cal_max
-        ));
-    }
-    if stats.turrets_max > 0 && stats.turrets_used > stats.turrets_max {
-        stats.warnings.push(format!(
-            "Turret Hardpoints Exceeded: {} / {}",
-            stats.turrets_used, stats.turrets_max
-        ));
-    }
-    if stats.launchers_max > 0 && stats.launchers_used > stats.launchers_max {
-        stats.warnings.push(format!(
-            "Launcher Hardpoints Exceeded: {} / {}",
-            stats.launchers_used, stats.launchers_max
-        ));
-    }
-    if dcu_count > 1 {
-        stats.warnings.push("Single-module constraint: Only 1 Damage Control allowed.".to_string());
-    }
-    if prop_count > 1 {
-        stats.warnings.push("Single-module constraint: Only 1 Propulsion Module (MWD/AB) allowed.".to_string());
-    }
-    if fit.low_slots.len() > base.low_slots && base.low_slots > 0 {
-        stats.warnings.push(format!("Low slots exceeded: {} / {}", fit.low_slots.len(), base.low_slots));
-    }
-    if fit.med_slots.len() > base.med_slots && base.med_slots > 0 {
-        stats.warnings.push(format!("Med slots exceeded: {} / {}", fit.med_slots.len(), base.med_slots));
-    }
-    if fit.high_slots.len() > base.high_slots && base.high_slots > 0 {
-        stats.warnings.push(format!("High slots exceeded: {} / {}", fit.high_slots.len(), base.high_slots));
-    }
-
-    // Keep HashMap import cleanly used via weather/resist helper
-    let _ = HashMap::<String, f64>::new();
-
-    stats
 }

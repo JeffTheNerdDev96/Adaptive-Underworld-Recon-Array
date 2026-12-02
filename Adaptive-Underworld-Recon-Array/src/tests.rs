@@ -216,3 +216,76 @@ fn test_v1_beta_hardening_utf8_numeric_intel_fitting_xmpp() {
     assert!(is_authorized_roster_push("<iq type='set' id='1'><query xmlns='jabber:iq:roster'/></iq>", "me@alliance.org"));
     assert!(!is_authorized_roster_push("<iq type='set' from='evil@attacker.org' id='2'><query xmlns='jabber:iq:roster'/></iq>", "me@alliance.org"));
 }
+
+#[test]
+fn test_real_sde_dogma_engine_accuracy() {
+    // 1. Rifter All 0 vs All V exact CCP SDE attributes
+    let mut r0_fit = parse_eft("[Rifter, Base]");
+    r0_fit.skill_level = 0;
+    let r0 = calculate_fit_stats(&r0_fit);
+    assert!((r0.cpu_max - 130.0).abs() < 0.05);
+    assert!((r0.pg_max - 41.0).abs() < 0.05);
+    assert!((r0.shield_hp - 450.0).abs() < 0.05);
+    assert!((r0.armor_hp - 450.0).abs() < 0.05);
+    assert!((r0.hull_hp - 350.0).abs() < 0.05);
+    assert!((r0.max_velocity - 365.0).abs() < 0.05);
+    assert!((r0.warp_speed - 5.0).abs() < 0.05);
+
+    let mut r5_fit = parse_eft("[Rifter, All V]");
+    r5_fit.skill_level = 5;
+    let r5 = calculate_fit_stats(&r5_fit);
+    assert!((r5.cpu_max - 162.5).abs() < 0.05);
+    assert!((r5.pg_max - 51.25).abs() < 0.05);
+    assert!((r5.shield_hp - 562.5).abs() < 0.05);
+    assert!((r5.max_velocity - 456.25).abs() < 0.05);
+    assert!((r5.cap_capacity - 312.5).abs() < 0.05);
+    assert!((r5.cap_recharge_s - 93.75).abs() < 0.05);
+    assert!(r5.align_time_s < r0.align_time_s);
+
+    // 2. Drake missiles + BCS II stacking penalty + Caldari Battlecruiser V shield resists
+    let base_drake = calculate_fit_stats(&parse_eft(
+        "[Drake, Base]\n\n[Empty Low slot]\n\n[Empty Med slot]\n\nHeavy Missile Launcher II, Scourge Fury Heavy Missile",
+    ));
+    let one_bcs = calculate_fit_stats(&parse_eft(
+        "[Drake, 1 BCS]\n\nBallistic Control System II\n\n[Empty Med slot]\n\nHeavy Missile Launcher II, Scourge Fury Heavy Missile",
+    ));
+    let two_bcs = calculate_fit_stats(&parse_eft(
+        "[Drake, 2 BCS]\n\nBallistic Control System II\nBallistic Control System II\n\n[Empty Med slot]\n\nHeavy Missile Launcher II, Scourge Fury Heavy Missile",
+    ));
+    let gain1 = one_bcs.missile_dps / base_drake.missile_dps;
+    assert!((gain1 - (1.10 / 0.895)).abs() < 0.005, "1st BCS II DPS gain mismatch: {}", gain1);
+    let gain2 = two_bcs.missile_dps / one_bcs.missile_dps;
+    let exp2 = (1.0 + 0.10 * stacking_penalty_factor(2)) / (1.0 - 0.105 * stacking_penalty_factor(2));
+    assert!((gain2 - exp2).abs() < 0.005, "2nd BCS II stacking penalty mismatch: {}", gain2);
+    assert!((base_drake.shield_resists.em - 0.20).abs() < 0.002);
+    assert!((base_drake.shield_resists.kinetic - 0.52).abs() < 0.002);
+
+    // 3. Cynabal MWD + Turrets + Drones + 6.0 AU/s warp speed + DC II unpenalized resist
+    let cyn = calculate_fit_stats(&parse_eft(
+        "[Cynabal, CCP SDE]\n\nDamage Control II\nGyrostabilizer II\nGyrostabilizer II\n\n50MN Quad LiF Restrained Microwarpdrive\nLarge Shield Extender II\nMultispectrum Shield Hardener II\n\n425mm AutoCannon II, Hail M\n425mm AutoCannon II, Hail M\n425mm AutoCannon II, Hail M\n425mm AutoCannon II, Hail M\n\nValkyrie II x5",
+    ));
+    assert!(cyn.turret_dps > 500.0);
+    assert!(cyn.drone_dps > 80.0);
+    assert!(cyn.max_velocity > 2400.0);
+    assert!(cyn.sig_radius > 600.0);
+    assert!((cyn.warp_speed - 6.0).abs() < 0.05);
+    let expected_em = 1.0 - (1.0 * 0.875 * 0.675);
+    assert!((cyn.shield_resists.em - expected_em).abs() < 0.002);
+
+    // 4. Tengu T3C dynamic subsystem slots & hardpoints
+    let tengu = calculate_fit_stats(&parse_eft(
+        "[Tengu, SubTest]\n\n[Empty Low slot]\n\n[Empty Med slot]\n\n[Empty High slot]\n\n[Empty Rig slot]\n\nTengu Core - Augmented Graviton Reactor\nTengu Defensive - Amplification Node\nTengu Offensive - Accelerated Ejection Bay\nTengu Propulsion - Fuel Catalyst",
+    ));
+    assert!(tengu.high_slots_max > 0);
+    assert!(tengu.med_slots_max > 0);
+    assert!(tengu.low_slots_max > 0);
+    assert!(tengu.launchers_max > 0);
+    assert!(tengu.cpu_max > 400.0);
+
+    // 5. Rig size mismatch and maxGroupFitted validation
+    let bad_rig = calculate_fit_stats(&parse_eft(
+        "[Rifter, BadRig]\n\nDamage Control II\nDamage Control II\n\n[Empty Med slot]\n\n[Empty High slot]\n\nLarge Core Defense Field Extender II",
+    ));
+    assert!(bad_rig.warnings.iter().any(|w| w.contains("Rig size mismatch")));
+    assert!(bad_rig.warnings.iter().any(|w| w.contains("Damage Control")));
+}

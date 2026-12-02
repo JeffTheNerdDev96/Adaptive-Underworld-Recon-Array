@@ -8,6 +8,7 @@
 // All 10 non-AI tactical subsystems. AI/LLM subsystem intentionally omitted.
 
 pub mod combat;
+pub mod dogma_engine;
 pub mod dscan;
 pub mod fitting;
 pub mod fleet_comp;

@@ -5,10 +5,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // ==============================================================================
 //
-// Tab 8: Fitting Lab & Dogma Engine (v1.0-beta 3-column visual slot rack layout,
+// Tab 8: Fitting Lab & Full CCP SDE Dogma Engine (3-column layout,
 // zero AI buttons)
 
 use crate::core::eve_data::eve_data;
+use crate::subsystems::dogma_engine::dogma_sde;
 use crate::subsystems::fitting::{
     calculate_fit_stats, export_eft, parse_eft, FitStats, FittedModule, ShipFit,
 };
@@ -28,7 +29,7 @@ pub struct FittingTabState {
 
 impl Default for FittingTabState {
     fn default() -> Self {
-        let sample = "[Cynabal, Angel Recon]\n\nDamage Control II\nGyrostabilizer II\nNanofiber Internal Structure II\n\n50MN Y-T8 Compact Microwarpdrive\nWarp Disruptor II\nLarge Shield Extender II\n\n425mm AutoCannon II\n425mm AutoCannon II\n425mm AutoCannon II\n425mm AutoCannon II\n\nWarrior II x5";
+        let sample = "[Cynabal, Angel Recon]\n\nDamage Control II\nGyrostabilizer II\nGyrostabilizer II\nNanofiber Internal Structure II\n\n50MN Quad LiF Restrained Microwarpdrive\nWarp Disruptor II\nLarge Shield Extender II\nMultispectrum Shield Hardener II\n\n425mm AutoCannon II, Hail M\n425mm AutoCannon II, Hail M\n425mm AutoCannon II, Hail M\n425mm AutoCannon II, Hail M\n\nValkyrie II x5";
         let fit = parse_eft(sample);
         let stats = calculate_fit_stats(&fit);
         Self {
@@ -39,7 +40,7 @@ impl Default for FittingTabState {
             module_search: String::new(),
             slot_filter: "All slots".to_string(),
             selected_module: None,
-            drone_input: "Warrior II x5".to_string(),
+            drone_input: "Valkyrie II x5".to_string(),
         }
     }
 }
@@ -47,11 +48,13 @@ impl Default for FittingTabState {
 impl FittingTabState {
     pub fn load_eft(&mut self, eft: &str) {
         self.eft_input = eft.to_string();
+        let skill_level = self.fit.skill_level;
         let impl_set = self.fit.implant_set.clone();
         let booster = self.fit.booster.clone();
         let weather = self.fit.weather_effect.clone();
         let wclass = self.fit.weather_class.clone();
         self.fit = parse_eft(eft);
+        self.fit.skill_level = skill_level;
         self.fit.implant_set = impl_set;
         self.fit.booster = booster;
         self.fit.weather_effect = weather;
@@ -73,6 +76,7 @@ impl FittingTabState {
                 "med" | "medium" | "mid" => "Med",
                 "low" => "Low",
                 "rig" => "Rig",
+                "subsystem" | "sub" => "Subsystem",
                 _ => "Low",
             })
             .unwrap_or("Low");
@@ -80,12 +84,14 @@ impl FittingTabState {
             name: mod_name.to_string(),
             charge: None,
             online: true,
+            overheated: false,
             slot_kind: slot_kind.to_string(),
         };
         match slot_kind {
             "High" => self.fit.high_slots.push(fm),
             "Med" => self.fit.med_slots.push(fm),
             "Low" => self.fit.low_slots.push(fm),
+            "Subsystem" => self.fit.sub_slots.push(fm),
             _ => self.fit.rig_slots.push(fm),
         }
         self.sync_from_fit();
@@ -100,11 +106,14 @@ fn slot_rack_row(
     max_slots: usize,
 ) -> bool {
     let mut changed = false;
-    let count = max_slots.max(slots.len()).clamp(3, 8);
+    let count = max_slots.max(slots.len()).clamp(1, 8);
     let mut remove_idx: Option<usize> = None;
+    let mut set_charge: Option<(usize, Option<String>)> = None;
+    let mut toggle_online: Option<usize> = None;
+    let mut toggle_overheat: Option<usize> = None;
 
     ui.horizontal(|ui| {
-        // Left rack badge (HIGH / MED / LOW / RIG)
+        // Left rack badge (HIGH / MED / LOW / RIG / SUB)
         egui::Frame::NONE
             .fill(theme::BURNT_IRON_DARK)
             .stroke(Stroke::new(1.0_f32, accent))
@@ -119,29 +128,115 @@ fn slot_rack_row(
             let mod_opt = slots.get(i);
             let display = mod_opt
                 .map(|m| {
-                    let short: String = m.name.chars().take(12).collect();
-                    short
+                    let short: String = m.name.chars().take(10).collect();
+                    if let Some(ref c) = m.charge {
+                        let c_short: String = c.chars().take(8).collect();
+                        format!("{}\n[{}]", short, c_short)
+                    } else {
+                        short
+                    }
                 })
                 .unwrap_or_default();
-            let fill = if mod_opt.is_some() {
-                theme::VOID_ELEVATED
-            } else {
-                theme::VOID_PANEL
+
+            let (fill, stroke_col) = match mod_opt {
+                Some(m) if !m.online => (theme::VOID_PANEL, theme::GRAPHITE_LIGHT),
+                Some(m) if m.overheated => (theme::CARTEL_CRIMSON_DIM, theme::CARTEL_ALERT),
+                Some(_) => (theme::VOID_ELEVATED, accent),
+                None => (theme::VOID_PANEL, theme::GRAPHITE_LIGHT),
             };
+
             let btn = egui::Button::new(RichText::new(display).color(theme::BONE_WHITE).small())
                 .fill(fill)
-                .stroke(Stroke::new(1.0_f32, if mod_opt.is_some() { accent } else { theme::GRAPHITE_LIGHT }))
-                .min_size(egui::vec2(62.0, 40.0));
+                .stroke(Stroke::new(1.0_f32, stroke_col))
+                .min_size(egui::vec2(64.0, 44.0));
             let resp = ui.add(btn);
+
             if let Some(m) = mod_opt {
-                let r = resp.on_hover_text(format!("{} (click to unfit)", m.name));
-                if r.clicked() {
+                let mut tip = m.name.clone();
+                if let Some(ref c) = m.charge {
+                    tip.push_str(&format!("\nCharge: {}", c));
+                }
+                if !m.online {
+                    tip.push_str("\nState: OFFLINE");
+                } else if m.overheated {
+                    tip.push_str("\nState: OVERHEATED");
+                }
+                tip.push_str("\n(Click to unfit · Right-click for charges & state)");
+                let resp = resp.on_hover_text(tip);
+                if resp.clicked() {
                     remove_idx = Some(i);
                 }
+                let mod_name_clone = m.name.clone();
+                let is_online = m.online;
+                let is_oh = m.overheated;
+                let has_chg = m.charge.is_some();
+                resp.context_menu(|ui| {
+                    let charges = dogma_sde().compatible_charges(&mod_name_clone);
+                    if !charges.is_empty() {
+                        ui.menu_button("Load Charge / Ammo", |ui| {
+                            ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                                for c in charges.iter().take(60) {
+                                    if ui.button(c).clicked() {
+                                        set_charge = Some((i, Some(c.clone())));
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
+                        });
+                        if has_chg && ui.button("Unload Charge").clicked() {
+                            set_charge = Some((i, None));
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                    }
+                    if ui
+                        .button(if is_oh { "Stop Overheat" } else { "Overheat Module" })
+                        .clicked()
+                    {
+                        toggle_overheat = Some(i);
+                        ui.close_menu();
+                    }
+                    if ui
+                        .button(if is_online { "Offline Module" } else { "Online Module" })
+                        .clicked()
+                    {
+                        toggle_online = Some(i);
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button("Remove Module").clicked() {
+                        remove_idx = Some(i);
+                        ui.close_menu();
+                    }
+                });
             }
         }
     });
 
+    if let Some((idx, chg)) = set_charge {
+        if let Some(m) = slots.get_mut(idx) {
+            m.charge = chg;
+            changed = true;
+        }
+    }
+    if let Some(idx) = toggle_overheat {
+        if let Some(m) = slots.get_mut(idx) {
+            m.overheated = !m.overheated;
+            if m.overheated {
+                m.online = true;
+            }
+            changed = true;
+        }
+    }
+    if let Some(idx) = toggle_online {
+        if let Some(m) = slots.get_mut(idx) {
+            m.online = !m.online;
+            if !m.online {
+                m.overheated = false;
+            }
+            changed = true;
+        }
+    }
     if let Some(idx) = remove_idx {
         slots.remove(idx);
         changed = true;
@@ -150,18 +245,38 @@ fn slot_rack_row(
 }
 
 pub fn show(ui: &mut egui::Ui, state: &mut FittingTabState) {
-    // Top Header: FITTING <Hull> | Fit Name
+    // Top Header: FITTING <Hull> | Skill Profile | Fit Name
     ui.horizontal(|ui| {
         theme::tab_kicker(ui, "FITTING");
         ui.label(RichText::new(&state.fit.hull).color(theme::BONE_WHITE).size(14.0).strong());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add(egui::TextEdit::singleline(&mut state.fit.fit_name).desired_width(180.0).hint_text("Custom Fit"));
+            let skill_lbl = match state.fit.skill_level {
+                5 => "Skills: All V",
+                4 => "Skills: All IV",
+                _ => "Skills: All 0",
+            };
+            egui::ComboBox::from_id_salt("fit_skill_level_cb")
+                .selected_text(skill_lbl)
+                .width(110.0)
+                .show_ui(ui, |ui| {
+                    for (lvl, txt) in [(5u8, "Skills: All V"), (4u8, "Skills: All IV"), (0u8, "Skills: All 0")] {
+                        if ui.selectable_label(state.fit.skill_level == lvl, txt).clicked() {
+                            state.fit.skill_level = lvl;
+                            state.stats = calculate_fit_stats(&state.fit);
+                        }
+                    }
+                });
+            ui.add(
+                egui::TextEdit::singleline(&mut state.fit.fit_name)
+                    .desired_width(180.0)
+                    .hint_text("Custom Fit"),
+            );
         });
     });
 
     let avail_w = ui.available_width();
     let left_w = (avail_w * 0.24).clamp(210.0, 280.0);
-    let right_w = (avail_w * 0.28).clamp(240.0, 320.0);
+    let right_w = (avail_w * 0.29).clamp(250.0, 340.0);
 
     // Left Sidebar: SHIP + MARKET / MODULES browser
     egui::SidePanel::left("fit_left_browser")
@@ -206,13 +321,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut FittingTabState) {
                 ui.add(
                     egui::TextEdit::singleline(&mut state.module_search)
                         .desired_width(f32::INFINITY)
-                        .hint_text("Search modules..."),
+                        .hint_text("Search 4,065 modules..."),
                 );
                 egui::ComboBox::from_id_salt("fit_slot_filter")
                     .selected_text(&state.slot_filter)
                     .width(ui.available_width())
                     .show_ui(ui, |ui| {
-                        for f in ["All slots", "High", "Med", "Low", "Rig"] {
+                        for f in ["All slots", "High", "Med", "Low", "Rig", "Subsystem"] {
                             ui.selectable_value(&mut state.slot_filter, f.to_string(), f);
                         }
                     });
@@ -226,13 +341,15 @@ pub fn show(ui: &mut egui::Ui, state: &mut FittingTabState) {
                     .filter(|(name, m)| {
                         let slot_ok = state.slot_filter == "All slots"
                             || m.slot.eq_ignore_ascii_case(&state.slot_filter);
-                        let q_ok = q.is_empty() || name.to_lowercase().contains(&q);
+                        let q_ok = q.is_empty()
+                            || name.to_lowercase().contains(&q)
+                            || m.category.to_lowercase().contains(&q);
                         slot_ok && q_ok
                     })
                     .map(|(n, _)| n)
                     .collect();
                 mods.sort();
-                mods.truncate(80);
+                mods.truncate(150);
 
                 let mut double_clicked_mod: Option<String> = None;
                 theme::well_frame().show(ui, |ui| {
@@ -241,6 +358,14 @@ pub fn show(ui: &mut egui::Ui, state: &mut FittingTabState) {
                         for m_name in mods {
                             let sel = state.selected_module.as_deref() == Some(m_name.as_str());
                             let resp = ui.selectable_label(sel, RichText::new(m_name).small());
+                            if let Some((_, cm)) = eve_data().lookup_module(m_name) {
+                                if !cm.description.is_empty() {
+                                    resp.clone().on_hover_text(format!(
+                                        "{} ({})\nCPU {:.1} tf · PG {:.1} MW\n{}",
+                                        m_name, cm.category, cm.cpu, cm.powergrid, cm.description
+                                    ));
+                                }
+                            }
                             if resp.clicked() {
                                 state.selected_module = Some(m_name.clone());
                             }
@@ -269,7 +394,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut FittingTabState) {
             });
         });
 
-    // Right Sidebar: FITTING Resources, CAPACITOR, NAVIGATION, EFT Import/Export (no AI button)
+    // Right Sidebar: FITTING Resources, OFFENSE & TANK, CAPACITOR, NAVIGATION & TARGETING, EFT
     egui::SidePanel::right("fit_right_telemetry")
         .resizable(false)
         .exact_width(right_w)
@@ -286,7 +411,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut FittingTabState) {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("CPU").small());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(RichText::new(format!("{:.0} / {:.0} tf", s.cpu_used, s.cpu_max)).small());
+                            ui.label(RichText::new(format!("{:.1} / {:.1} tf", s.cpu_used, s.cpu_max)).small());
                         });
                     });
                     ui.add(ProgressBar::new(cpu_p.min(1.0)).desired_height(5.0));
@@ -294,7 +419,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut FittingTabState) {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Powergrid").small());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(RichText::new(format!("{:.0} / {:.0} MW", s.pg_used, s.pg_max)).small());
+                            ui.label(RichText::new(format!("{:.1} / {:.1} MW", s.pg_used, s.pg_max)).small());
                         });
                     });
                     ui.add(ProgressBar::new(pg_p.min(1.0)).desired_height(5.0));
@@ -308,11 +433,49 @@ pub fn show(ui: &mut egui::Ui, state: &mut FittingTabState) {
                     ui.add(ProgressBar::new(cal_p.min(1.0)).desired_height(5.0));
 
                     ui.add_space(8.0);
+                    ui.label(RichText::new("OFFENSE & TANK").color(theme::BONE_MUTED).small().strong());
+                    ui.label(
+                        RichText::new(format!("DPS: {:.1}  (Volley: {:.0})", s.total_dps, s.alpha_volley))
+                            .color(theme::HUD_AMBER)
+                            .strong()
+                            .small(),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "Turret {:.1} · Missile {:.1} · Drone {:.1}",
+                            s.turret_dps, s.missile_dps, s.drone_dps
+                        ))
+                        .color(theme::BONE_MUTED)
+                        .small(),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "Tank: {:.1} EHP/s (Shld {:.1} · Arm {:.1} · Pass {:.1})",
+                            s.total_tank_ehps, s.active_shield_ehps, s.active_armor_ehps, s.passive_shield_ehps
+                        ))
+                        .color(theme::HUD_CYAN)
+                        .small(),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "Drones: {}/5 · {:.0}/{:.0} Mbit/s · {:.0}/{:.0} m³",
+                            s.active_drones_count,
+                            s.drone_bw_used,
+                            s.drone_bw_max,
+                            s.drone_bay_used,
+                            s.drone_bay_max
+                        ))
+                        .color(theme::BONE_MUTED)
+                        .small(),
+                    );
+
+                    ui.add_space(8.0);
                     ui.label(RichText::new("CAPACITOR SIMULATION").color(theme::BONE_MUTED).small().strong());
                     let cap_txt = if s.cap_stable {
                         format!("CAP STABLE ({:.1}%)", s.cap_stable_pct)
                     } else {
-                        format!("DEPLETES IN {:.0}s", s.cap_lasts_seconds.unwrap_or(0.0))
+                        let secs = s.cap_lasts_seconds.unwrap_or(0.0) as u64;
+                        format!("DEPLETES IN {}m {:02}s", secs / 60, secs % 60)
                     };
                     let cap_col = if s.cap_stable { theme::STATUS_ONLINE } else { theme::CARTEL_ALERT };
                     theme::status_pill(
@@ -324,32 +487,38 @@ pub fn show(ui: &mut egui::Ui, state: &mut FittingTabState) {
                     );
                     ui.label(
                         RichText::new(format!(
-                            "Peak +{:.1} GJ/s · Drain -{:.1} GJ/s",
-                            s.cap_peak_gj_s, s.cap_drain_gj_s
+                            "{:.0} GJ ({:.1}s) · Peak +{:.1} · Drain -{:.1} GJ/s",
+                            s.cap_capacity, s.cap_recharge_s, s.cap_peak_gj_s, s.cap_drain_gj_s
                         ))
                         .color(theme::BONE_MUTED)
                         .small(),
                     );
 
                     ui.add_space(8.0);
-                    ui.label(RichText::new("OFFENSE & MOBILITY").color(theme::BONE_MUTED).small().strong());
+                    ui.label(RichText::new("NAVIGATION & TARGETING").color(theme::BONE_MUTED).small().strong());
+                    let spd_line = if (s.max_velocity - s.cold_velocity).abs() > 1.0 {
+                        format!(
+                            "Speed: {:.0} m/s ({:.0}) · Align: {:.2} s · Warp: {:.2} AU/s",
+                            s.max_velocity, s.cold_velocity, s.align_time_s, s.warp_speed
+                        )
+                    } else {
+                        format!(
+                            "Speed: {:.0} m/s · Align: {:.2} s · Warp: {:.2} AU/s",
+                            s.max_velocity, s.align_time_s, s.warp_speed
+                        )
+                    };
+                    ui.label(RichText::new(spd_line).small());
                     ui.label(
                         RichText::new(format!(
-                            "DPS: {:.0} (Wpn {:.0} + Drn {:.0}) · Alpha: {:.0}",
-                            s.total_dps, s.weapon_dps, s.drone_dps, s.alpha_volley
+                            "Sig: {:.0} m · Lock: {:.1} km ({}x) · Scan: {:.0} mm",
+                            s.sig_radius, s.lock_range_km, s.max_locked_targets, s.scan_resolution
                         ))
-                        .small(),
-                    );
-                    ui.label(
-                        RichText::new(format!(
-                            "Speed: {:.0} m/s · Align: {:.2} s · Sig: {:.0} m",
-                            s.max_velocity, s.align_time_s, s.sig_radius
-                        ))
+                        .color(theme::BONE_MUTED)
                         .small(),
                     );
 
                     if s.warnings.is_empty() {
-                        ui.label(RichText::new("Fit is legal (Dogma verified)").color(theme::STATUS_ONLINE).small());
+                        ui.label(RichText::new("Fit is legal (CCP SDE Dogma verified)").color(theme::STATUS_ONLINE).small());
                     } else {
                         for w in &s.warnings {
                             ui.label(RichText::new(format!("⚠ {}", w)).color(theme::CARTEL_ALERT).small());
@@ -357,8 +526,8 @@ pub fn show(ui: &mut egui::Ui, state: &mut FittingTabState) {
                     }
 
                     ui.add_space(8.0);
-                    ui.label(RichText::new("IMPLANTS / WEATHER").color(theme::BONE_MUTED).small().strong());
-                    let implants = ["None", "High-grade Amulet", "High-grade Nirvana", "High-grade Crystal", "High-grade Snake", "High-grade Nomad"];
+                    ui.label(RichText::new("IMPLANTS / BOOSTERS / WEATHER").color(theme::BONE_MUTED).small().strong());
+                    let implants = ["None", "High-grade Amulet", "High-grade Nirvana", "High-grade Crystal", "High-grade Asklepian", "High-grade Snake", "High-grade Nomad"];
                     egui::ComboBox::from_id_salt("fit_implants_cb")
                         .selected_text(&state.fit.implant_set)
                         .width(ui.available_width())
@@ -366,6 +535,18 @@ pub fn show(ui: &mut egui::Ui, state: &mut FittingTabState) {
                             for imp in implants {
                                 if ui.selectable_label(state.fit.implant_set == imp, imp).clicked() {
                                     state.fit.implant_set = imp.to_string();
+                                    state.stats = calculate_fit_stats(&state.fit);
+                                }
+                            }
+                        });
+                    let boosters = ["None", "Blue Pill (Improved)", "Exile (Improved)", "Drop (Improved)", "Quafe Zero"];
+                    egui::ComboBox::from_id_salt("fit_booster_cb")
+                        .selected_text(format!("Booster: {}", state.fit.booster))
+                        .width(ui.available_width())
+                        .show_ui(ui, |ui| {
+                            for b in boosters {
+                                if ui.selectable_label(state.fit.booster == b, b).clicked() {
+                                    state.fit.booster = b.to_string();
                                     state.stats = calculate_fit_stats(&state.fit);
                                 }
                             }
@@ -407,29 +588,43 @@ pub fn show(ui: &mut egui::Ui, state: &mut FittingTabState) {
             });
         });
 
-    // Center Panel: Visual Slot Rack (HIGH/MED/LOW/RIG) + STRUCTURE bars + 4x3 Resist Matrix
+    // Center Panel: Visual Slot Rack (HIGH/MED/LOW/RIG/SUB) + STRUCTURE bars + 4x3 Resist Matrix
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE)
         .show_inside(ui, |ui| {
-            let prof = eve_data().lookup_ship_profile(&state.fit.hull).map(|(_, p)| p);
-            let (mh, mm, ml, mr) = prof
-                .map(|p| (p.high_slots, p.med_slots, p.low_slots, p.rig_slots))
-                .unwrap_or((5, 5, 5, 3));
+            let (mh, mm, ml, mr, ms) = (
+                state.stats.high_slots_max,
+                state.stats.med_slots_max,
+                state.stats.low_slots_max,
+                state.stats.rig_slots_max,
+                state.stats.sub_slots_max,
+            );
 
             // Visual Slot Rack well
             theme::well_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let mut changed = false;
-                changed |= slot_rack_row(ui, "HIGH", theme::CARTEL_VERMILION, &mut state.fit.high_slots, mh);
-                changed |= slot_rack_row(ui, "MED", theme::HUD_CYAN, &mut state.fit.med_slots, mm);
-                changed |= slot_rack_row(ui, "LOW", theme::HUD_AMBER, &mut state.fit.low_slots, ml);
-                changed |= slot_rack_row(ui, "RIG", theme::STATUS_ONLINE, &mut state.fit.rig_slots, mr);
+                if mh > 0 || !state.fit.high_slots.is_empty() {
+                    changed |= slot_rack_row(ui, "HIGH", theme::CARTEL_VERMILION, &mut state.fit.high_slots, mh);
+                }
+                if mm > 0 || !state.fit.med_slots.is_empty() {
+                    changed |= slot_rack_row(ui, "MED", theme::HUD_CYAN, &mut state.fit.med_slots, mm);
+                }
+                if ml > 0 || !state.fit.low_slots.is_empty() {
+                    changed |= slot_rack_row(ui, "LOW", theme::HUD_AMBER, &mut state.fit.low_slots, ml);
+                }
+                if mr > 0 || !state.fit.rig_slots.is_empty() {
+                    changed |= slot_rack_row(ui, "RIG", theme::STATUS_ONLINE, &mut state.fit.rig_slots, mr);
+                }
+                if ms > 0 || !state.fit.sub_slots.is_empty() {
+                    changed |= slot_rack_row(ui, "SUB", Color32::from_rgb(176, 140, 212), &mut state.fit.sub_slots, ms);
+                }
                 if changed {
                     state.sync_from_fit();
                 }
             });
 
-            // STRUCTURE & Resist Matrix card (matching v1.0-beta screenshot!)
+            // STRUCTURE & Resist Matrix card
             let s = &state.stats;
             theme::card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -454,7 +649,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut FittingTabState) {
 
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new(format!("Omni EHP: {:.0}", s.total_ehp))
+                    RichText::new(format!("Omni EHP: {:.0}   (Lowest: {:.0})", s.total_ehp, s.lowest_ehp))
                         .color(theme::BONE_WHITE)
                         .strong(),
                 );
@@ -491,7 +686,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut FittingTabState) {
                 ui.add(
                     egui::TextEdit::singleline(&mut state.drone_input)
                         .desired_width((ui.available_width() - 90.0).max(140.0))
-                        .hint_text("Drone bay (e.g. Warrior II x5)"),
+                        .hint_text("Drone bay (e.g. Valkyrie II x5)"),
                 );
                 if ui.add(theme::slate_button("Set Drones")).clicked() {
                     let line = state.drone_input.trim();
