@@ -289,3 +289,78 @@ fn test_real_sde_dogma_engine_accuracy() {
     assert!(bad_rig.warnings.iter().any(|w| w.contains("Rig size mismatch")));
     assert!(bad_rig.warnings.iter().any(|w| w.contains("Damage Control")));
 }
+
+#[test]
+fn test_fitting_slot_and_hardpoint_limits() {
+    use crate::subsystems::fitting::{calculate_fit_stats, parse_eft, validate_module_addition, FittedModule};
+
+    // Cynabal: 5 High, 5 Med, 5 Low, 3 Rig, 0 Sub, 4 Turrets, 0 Launchers
+    let mut fit = parse_eft(
+        "[Cynabal, Limit Test]\n\nDamage Control II\nGyrostabilizer II\nGyrostabilizer II\nNanofiber Internal Structure II\nNanofiber Internal Structure II\n\n50MN Quad LiF Restrained Microwarpdrive\nWarp Disruptor II\nLarge Shield Extender II\nMultispectrum Shield Hardener II\nStasis Webifier II\n\n425mm AutoCannon II\n425mm AutoCannon II\n425mm AutoCannon II\n425mm AutoCannon II\n\nMedium Core Defense Field Extender I\nMedium Core Defense Field Extender I\nMedium Core Defense Field Extender I",
+    );
+    let stats = calculate_fit_stats(&fit);
+    assert_eq!(stats.high_slots_max, 5);
+    assert_eq!(stats.med_slots_max, 5);
+    assert_eq!(stats.low_slots_max, 5);
+    assert_eq!(stats.rig_slots_max, 3);
+    assert_eq!(stats.turrets_max, 4);
+    assert_eq!(stats.launchers_max, 0);
+
+    // 4/4 Turrets fitted, 4/5 High slots -> 5th turret must be blocked by Turret hardpoint limit
+    let err_turret = validate_module_addition(&fit, &stats, "425mm AutoCannon II").unwrap_err();
+    assert!(err_turret.contains("Turret hardpoints"), "Unexpected error: {}", err_turret);
+
+    // 0/0 Launchers on Cynabal -> fitting a launcher must be blocked by Launcher hardpoints
+    let err_no_launcher = validate_module_addition(&fit, &stats, "Heavy Assault Missile Launcher II").unwrap_err();
+    assert!(err_no_launcher.contains("no Launcher hardpoints"), "Unexpected error: {}", err_no_launcher);
+
+    // Utility high fits in the 5th high slot
+    assert_eq!(
+        validate_module_addition(&fit, &stats, "Medium Energy Neutralizer II").unwrap(),
+        "High"
+    );
+
+    // Fit utility high to reach 5/5 High slots
+    fit.high_slots.push(FittedModule {
+        name: "Medium Energy Neutralizer II".to_string(),
+        charge: None,
+        online: true,
+        overheated: false,
+        slot_kind: "High".to_string(),
+    });
+    let stats_full = calculate_fit_stats(&fit);
+    assert_eq!(fit.high_slots.len(), 5);
+
+    // 5/5 High slots -> any additional High module must alert no more High slots
+    let err_high = validate_module_addition(&fit, &stats_full, "Medium Energy Neutralizer II").unwrap_err();
+    assert!(err_high.contains("No more High slots available"), "Unexpected error: {}", err_high);
+
+    // 5/5 Med slots -> additional Med module blocked
+    let err_med = validate_module_addition(&fit, &stats_full, "Warp Scrambler II").unwrap_err();
+    assert!(err_med.contains("No more Med slots available"), "Unexpected error: {}", err_med);
+
+    // 5/5 Low slots -> additional Low module blocked
+    let err_low = validate_module_addition(&fit, &stats_full, "Tracking Enhancer II").unwrap_err();
+    assert!(err_low.contains("No more Low slots available"), "Unexpected error: {}", err_low);
+
+    // 3/3 Rig slots -> additional Rig blocked
+    let err_rig = validate_module_addition(&fit, &stats_full, "Medium Core Defense Field Extender I").unwrap_err();
+    assert!(err_rig.contains("No more Rig slots available"), "Unexpected error: {}", err_rig);
+
+    // 0/0 Subsystem slots on non-T3C hull -> Subsystem blocked
+    let err_sub = validate_module_addition(&fit, &stats_full, "Tengu Core - Augmented Graviton Reactor").unwrap_err();
+    assert!(err_sub.contains("No Subsystem slots available"), "Unexpected error: {}", err_sub);
+
+    // Drake: 7 High, 6 Launchers, 0 Turrets -> 7th launcher blocked by Launcher hardpoints, turret blocked by 0/0 Turrets
+    let drake = parse_eft(
+        "[Drake, Launcher Limit]\n\n[Empty Low slot]\n\n[Empty Med slot]\n\nHeavy Missile Launcher II\nHeavy Missile Launcher II\nHeavy Missile Launcher II\nHeavy Missile Launcher II\nHeavy Missile Launcher II\nHeavy Missile Launcher II",
+    );
+    let drake_stats = calculate_fit_stats(&drake);
+    assert_eq!(drake_stats.high_slots_max, 7);
+    assert_eq!(drake_stats.launchers_max, 6);
+    assert_eq!(drake_stats.turrets_max, 0);
+    let err_launcher = validate_module_addition(&drake, &drake_stats, "Heavy Missile Launcher II").unwrap_err();
+    assert!(err_launcher.contains("Launcher hardpoints"), "Unexpected error: {}", err_launcher);
+    let err_no_turret = validate_module_addition(&drake, &drake_stats, "425mm AutoCannon II").unwrap_err();
+    assert!(err_no_turret.contains("no Turret hardpoints"), "Unexpected error: {}", err_no_turret);
+}

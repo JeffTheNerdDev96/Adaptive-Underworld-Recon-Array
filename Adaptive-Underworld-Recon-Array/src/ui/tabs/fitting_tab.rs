@@ -10,7 +10,8 @@
 use crate::core::eve_data::eve_data;
 use crate::subsystems::dogma_engine::dogma_sde;
 use crate::subsystems::fitting::{
-    calculate_fit_stats, export_eft, parse_eft, FitStats, FittedModule, ShipFit,
+    calculate_fit_stats, export_eft, parse_eft, validate_module_addition, FitStats, FittedModule,
+    ShipFit,
 };
 use crate::ui::theme;
 use egui::{Color32, ProgressBar, RichText, ScrollArea, Stroke};
@@ -24,6 +25,7 @@ pub struct FittingTabState {
     pub slot_filter: String,
     pub selected_module: Option<String>,
     pub drone_input: String,
+    pub fitting_alert: Option<String>,
 }
 
 impl Default for FittingTabState {
@@ -40,6 +42,7 @@ impl Default for FittingTabState {
             slot_filter: "All slots".to_string(),
             selected_module: None,
             drone_input: "Valkyrie II x5".to_string(),
+            fitting_alert: None,
         }
     }
 }
@@ -59,6 +62,7 @@ impl FittingTabState {
         self.fit.weather_effect = weather;
         self.fit.weather_class = wclass;
         self.ship_search = self.fit.hull.clone();
+        self.fitting_alert = None;
         self.stats = calculate_fit_stats(&self.fit);
     }
 
@@ -68,17 +72,16 @@ impl FittingTabState {
     }
 
     pub fn fit_module_by_name(&mut self, mod_name: &str) {
-        let slot_kind = eve_data()
-            .lookup_module(mod_name)
-            .map(|(_, m)| match m.slot.to_lowercase().as_str() {
-                "high" => "High",
-                "med" | "medium" | "mid" => "Med",
-                "low" => "Low",
-                "rig" => "Rig",
-                "subsystem" | "sub" => "Subsystem",
-                _ => "Low",
-            })
-            .unwrap_or("Low");
+        let slot_kind = match validate_module_addition(&self.fit, &self.stats, mod_name) {
+            Ok(sk) => {
+                self.fitting_alert = None;
+                sk
+            }
+            Err(alert_msg) => {
+                self.fitting_alert = Some(alert_msg);
+                return;
+            }
+        };
         let fm = FittedModule {
             name: mod_name.to_string(),
             charge: None,
@@ -702,4 +705,45 @@ pub fn show(ui: &mut egui::Ui, state: &mut FittingTabState) {
                 }
             });
         });
+
+    // Modal alert popup when a hull slot or hardpoint limit is reached
+    if let Some(alert_msg) = state.fitting_alert.clone() {
+        let mut open = true;
+        let mut dismiss = false;
+        egui::Window::new("⚠ Fitting Limit Reached")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .default_width(360.0)
+            .show(ui.ctx(), |ui| {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(&alert_msg)
+                        .color(theme::CARTEL_ALERT)
+                        .strong(),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Unfit an existing module or choose a different hull to free slots/hardpoints.")
+                        .color(theme::BONE_MUTED)
+                        .small(),
+                );
+                ui.add_space(10.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_sized(egui::vec2(84.0, 26.0), theme::crimson_button("OK"))
+                        .clicked()
+                    {
+                        dismiss = true;
+                    }
+                });
+            });
+        if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Enter)) {
+            dismiss = true;
+        }
+        if !open || dismiss {
+            state.fitting_alert = None;
+        }
+    }
 }

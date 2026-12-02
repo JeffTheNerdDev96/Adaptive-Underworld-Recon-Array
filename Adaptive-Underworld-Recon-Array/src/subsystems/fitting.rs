@@ -560,3 +560,102 @@ pub fn calculate_fit_stats(fit: &ShipFit) -> FitStats {
         warnings,
     }
 }
+
+/// Validates whether `mod_name` can be fitted onto `fit` given its current Dogma-evaluated
+/// `stats` (slot counts and Turret/Launcher hardpoints).
+///
+/// Returns `Ok(slot_kind)` ("High", "Med", "Low", "Rig", or "Subsystem") if allowed,
+/// or `Err(alert_message)` explaining which hull slot or hardpoint limit has been reached.
+pub fn validate_module_addition(
+    fit: &ShipFit,
+    stats: &FitStats,
+    mod_name: &str,
+) -> Result<&'static str, String> {
+    let sde = dogma_sde();
+    let sde_type = sde
+        .resolve_type(mod_name, Some(CAT_MODULE))
+        .or_else(|| sde.resolve_type(mod_name, Some(CAT_SUBSYSTEM)));
+
+    let slot_kind: &'static str = if let Some(mt) = sde_type {
+        sde.slot_type(mt).unwrap_or("Low")
+    } else {
+        crate::core::eve_data::eve_data()
+            .lookup_module(mod_name)
+            .map(|(_, m)| match m.slot.to_lowercase().as_str() {
+                "high" => "High",
+                "med" | "medium" | "mid" => "Med",
+                "low" => "Low",
+                "rig" => "Rig",
+                "subsystem" | "sub" => "Subsystem",
+                _ => "Low",
+            })
+            .unwrap_or("Low")
+    };
+
+    if !stats.hull_found {
+        return Ok(slot_kind);
+    }
+
+    let hull = if fit.hull.trim().is_empty() {
+        "this hull"
+    } else {
+        fit.hull.trim()
+    };
+
+    // 1. Check rack slot limit for the target slot kind
+    let (used, max, rack_label) = match slot_kind {
+        "High" => (fit.high_slots.len(), stats.high_slots_max, "High"),
+        "Med" => (fit.med_slots.len(), stats.med_slots_max, "Med"),
+        "Low" => (fit.low_slots.len(), stats.low_slots_max, "Low"),
+        "Rig" => (fit.rig_slots.len(), stats.rig_slots_max, "Rig"),
+        "Subsystem" => (fit.sub_slots.len(), stats.sub_slots_max, "Subsystem"),
+        _ => (fit.low_slots.len(), stats.low_slots_max, "Low"),
+    };
+
+    if max == 0 {
+        return Err(format!(
+            "No {} slots available on {} (0/0).",
+            rack_label, hull
+        ));
+    }
+    if used >= max {
+        return Err(format!(
+            "No more {} slots available on {} ({}/{} fitted).",
+            rack_label, hull, used, max
+        ));
+    }
+
+    // 2. Check Turret / Launcher hardpoint limits
+    if let Some(mt) = sde_type {
+        if sde.is_turret(mt) {
+            if stats.turrets_max == 0 {
+                return Err(format!(
+                    "{} has no Turret hardpoints available (0/0) for {}.",
+                    hull, mod_name
+                ));
+            }
+            if stats.turrets_used >= stats.turrets_max {
+                return Err(format!(
+                    "No more Turret hardpoints available on {} ({}/{} fitted).",
+                    hull, stats.turrets_used, stats.turrets_max
+                ));
+            }
+        }
+        if sde.is_launcher(mt) {
+            if stats.launchers_max == 0 {
+                return Err(format!(
+                    "{} has no Launcher hardpoints available (0/0) for {}.",
+                    hull, mod_name
+                ));
+            }
+            if stats.launchers_used >= stats.launchers_max {
+                return Err(format!(
+                    "No more Launcher hardpoints available on {} ({}/{} fitted).",
+                    hull, stats.launchers_used, stats.launchers_max
+                ));
+            }
+        }
+    }
+
+    Ok(slot_kind)
+}
