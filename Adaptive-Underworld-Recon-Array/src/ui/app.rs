@@ -73,6 +73,9 @@ pub struct AuraApp {
     show_settings_modal: bool,
     show_credits_modal: bool,
     last_poll: Instant,
+    cached_header_sys: String,
+    cached_header_hull: String,
+    cached_header_text: String,
 }
 
 impl AuraApp {
@@ -87,7 +90,8 @@ impl AuraApp {
         let mut map_ui = MapTabState::default();
         if !config.current_system.is_empty() {
             map_ui.max_hops = config.map_max_hops;
-            map_ui.focus_system(&config.current_system);
+            map_ui.center_system = config.current_system.clone();
+            map_ui.selected_system = config.current_system.clone();
         }
 
         let mut voip = VoipService::new();
@@ -116,6 +120,9 @@ impl AuraApp {
             show_settings_modal: false,
             show_credits_modal: false,
             last_poll: Instant::now(),
+            cached_header_sys: String::new(),
+            cached_header_hull: String::new(),
+            cached_header_text: String::new(),
         }
     }
 
@@ -252,20 +259,28 @@ impl AuraApp {
         }
     }
 
-    fn header_telemetry_text(&self) -> String {
-        let sys_info = eve_map()
-            .lookup_system(&self.intel.pilot_system)
-            .map(|(_, s)| format!("{} {:.1} · {}", s.name, s.security, s.region))
-            .unwrap_or_else(|| self.intel.pilot_system.clone());
+    fn header_telemetry_text(&mut self) -> &str {
         let hull = if self.fit_ui.fit.hull.is_empty() {
             "Unspecified"
         } else {
             &self.fit_ui.fit.hull
         };
-        format!(
-            "System: {}  ·  Hull: {}  ·  Standard Edition v{} (Offline-First · No ESI · No AI)",
-            sys_info, hull, version::APP_VERSION
-        )
+        if self.cached_header_text.is_empty()
+            || self.cached_header_sys != self.intel.pilot_system
+            || self.cached_header_hull != hull
+        {
+            self.cached_header_sys = self.intel.pilot_system.clone();
+            self.cached_header_hull = hull.to_string();
+            let sys_info = eve_map()
+                .lookup_system(&self.intel.pilot_system)
+                .map(|(_, s)| format!("{} {:.1} · {}", s.name, s.security, s.region))
+                .unwrap_or_else(|| self.intel.pilot_system.clone());
+            self.cached_header_text = format!(
+                "System: {}  ·  Hull: {}  ·  Standard Edition v{} (Offline-First · No ESI · No AI)",
+                sys_info, hull, version::APP_VERSION
+            );
+        }
+        &self.cached_header_text
     }
 }
 

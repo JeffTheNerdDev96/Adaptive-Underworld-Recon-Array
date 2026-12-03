@@ -103,6 +103,7 @@ fn render_channel_subtree(
 }
 
 pub fn show(ui: &mut egui::Ui, state: &mut VoipTabState, voip: &mut VoipService, config: &mut AppConfig) {
+    voip.ensure_audio_devices_loaded();
     // Top ephemeral session card (credentials held in memory only)
     theme::card_frame().show(ui, |ui| {
         ui.horizontal(|ui| {

@@ -22,9 +22,9 @@ fn load_app_icon() -> Option<egui::IconData> {
 }
 
 fn main() -> eframe::Result<()> {
-    // Install pure-Rust crash logger & clean rotated logs older than 3 days.
+    // Install pure-Rust crash logger; run stale log cleanup asynchronously so cold boot never blocks on disk I/O.
     error_handler::install_panic_hook();
-    paths::cleanup_old_logs(3);
+    std::thread::spawn(|| paths::cleanup_old_logs(3));
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(format!("{} — {}", version::APP_NAME, version::APP_FULL_NAME))

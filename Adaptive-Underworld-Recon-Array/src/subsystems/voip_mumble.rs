@@ -935,6 +935,7 @@ pub struct VoipService {
     _mic_stream: Option<cpal::Stream>,
     _spk_stream: Option<cpal::Stream>,
     own_username: String,
+    devices_loaded: bool,
 }
 
 impl Default for VoipService {
@@ -944,16 +945,9 @@ impl Default for VoipService {
 }
 
 impl VoipService {
+    /// Creates a lightweight `VoipService` without probing OS audio drivers on cold boot.
+    /// Audio devices are enumerated lazily on first VOIP tab open or `connect()`.
     pub fn new() -> Self {
-        let (inputs, outputs) = list_audio_devices();
-        let selected_input = inputs
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "System Default".to_string());
-        let selected_output = outputs
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "System Default".to_string());
         Self {
             state: VoipConnectionState::Disconnected,
             channels: BTreeMap::new(),
@@ -967,10 +961,10 @@ impl VoipService {
             vad_threshold: 0.03,
             is_transmitting: false,
             last_audio_error: None,
-            input_devices: inputs,
-            output_devices: outputs,
-            selected_input,
-            selected_output,
+            input_devices: Vec::new(),
+            output_devices: Vec::new(),
+            selected_input: "System Default".to_string(),
+            selected_output: "System Default".to_string(),
             input_volume_pct: 80,
             output_volume_pct: 80,
             mic_level: 0.0,
@@ -986,13 +980,32 @@ impl VoipService {
             _mic_stream: None,
             _spk_stream: None,
             own_username: String::new(),
+            devices_loaded: false,
+        }
+    }
+
+    /// Lazily enumerate OS audio devices once (avoids blocking cold boot on WASAPI/COM).
+    pub fn ensure_audio_devices_loaded(&mut self) {
+        if !self.devices_loaded {
+            self.refresh_audio_devices();
         }
     }
 
     pub fn refresh_audio_devices(&mut self) {
         let (inputs, outputs) = list_audio_devices();
+        if self.selected_input == "System Default" {
+            if let Some(first) = inputs.first() {
+                self.selected_input = first.clone();
+            }
+        }
+        if self.selected_output == "System Default" {
+            if let Some(first) = outputs.first() {
+                self.selected_output = first.clone();
+            }
+        }
         self.input_devices = inputs;
         self.output_devices = outputs;
+        self.devices_loaded = true;
     }
 
     pub fn set_ptt_active(&mut self, active: bool) {
@@ -1122,6 +1135,7 @@ impl VoipService {
             .vad_threshold_bits
             .store(self.vad_threshold.to_bits(), Ordering::Relaxed);
 
+        self.ensure_audio_devices_loaded();
         self.restart_audio_streams();
 
         let controls = self.controls.clone();

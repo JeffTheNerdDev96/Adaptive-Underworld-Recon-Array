@@ -85,35 +85,56 @@ pub struct FittingTabState {
     pub saved_fits: Vec<SavedFitEntry>,
     pub compare_baseline: Option<(String, FitStats, f64)>,
     cached_charges: std::collections::HashMap<String, Vec<String>>,
+    initialized: bool,
 }
+
+const DEFAULT_SAMPLE_FIT: &str = "[Cynabal, Angel Recon]\n\nDamage Control II\nGyrostabilizer II\nGyrostabilizer II\nNanofiber Internal Structure II\n\n50MN Quad LiF Restrained Microwarpdrive\nWarp Disruptor II\nLarge Shield Extender II\nMultispectrum Shield Hardener II\n\n425mm AutoCannon II, Hail M\n425mm AutoCannon II, Hail M\n425mm AutoCannon II, Hail M\n425mm AutoCannon II, Hail M\n\nValkyrie II x5";
 
 impl Default for FittingTabState {
     fn default() -> Self {
-        let sample = "[Cynabal, Angel Recon]\n\nDamage Control II\nGyrostabilizer II\nGyrostabilizer II\nNanofiber Internal Structure II\n\n50MN Quad LiF Restrained Microwarpdrive\nWarp Disruptor II\nLarge Shield Extender II\nMultispectrum Shield Hardener II\n\n425mm AutoCannon II, Hail M\n425mm AutoCannon II, Hail M\n425mm AutoCannon II, Hail M\n425mm AutoCannon II, Hail M\n\nValkyrie II x5";
-        let fit = parse_eft(sample);
-        let stats = calculate_fit_stats(&fit);
-        let est_isk = estimate_fit_isk(&fit);
+        // Defer parsing the multi-MB Dogma SDE JSON until the Fitting tab is actually opened
+        // or a fit is imported, keeping cold boot instant and lightweight.
+        let mut fit = ShipFit::default();
+        fit.hull = "Cynabal".to_string();
+        fit.fit_name = "Angel Recon".to_string();
         Self {
-            eft_input: sample.to_string(),
-            ship_search: fit.hull.clone(),
+            eft_input: DEFAULT_SAMPLE_FIT.to_string(),
+            ship_search: "Cynabal".to_string(),
             fit,
-            stats,
-            est_isk,
+            stats: FitStats::default(),
+            est_isk: 0.0,
             module_search: String::new(),
             slot_filter: "All slots".to_string(),
             selected_module: None,
             drone_input: String::new(),
             cargo_input: String::new(),
             fitting_alert: None,
-            saved_fits: load_saved_fits(),
+            saved_fits: Vec::new(),
             compare_baseline: None,
             cached_charges: std::collections::HashMap::new(),
+            initialized: false,
         }
     }
 }
 
 impl FittingTabState {
+    pub fn ensure_initialized(&mut self) {
+        if self.initialized {
+            return;
+        }
+        self.initialized = true;
+        self.saved_fits = load_saved_fits();
+        self.fit = parse_eft(DEFAULT_SAMPLE_FIT);
+        self.ship_search = self.fit.hull.clone();
+        self.stats = calculate_fit_stats(&self.fit);
+        self.est_isk = estimate_fit_isk(&self.fit);
+    }
+
     pub fn load_eft(&mut self, eft: &str) {
+        if !self.initialized {
+            self.initialized = true;
+            self.saved_fits = load_saved_fits();
+        }
         self.eft_input = eft.to_string();
         let skill_level = self.fit.skill_level;
         let impl_set = self.fit.implant_set.clone();
@@ -370,6 +391,7 @@ fn slot_rack_row(
 }
 
 pub fn show(ui: &mut egui::Ui, state: &mut FittingTabState) {
+    state.ensure_initialized();
     // Top Header: FITTING <Hull> | Skill Profile | Fit Name
     ui.horizontal(|ui| {
         theme::tab_kicker(ui, "FITTING");

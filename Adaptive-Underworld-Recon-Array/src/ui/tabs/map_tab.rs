@@ -40,13 +40,13 @@ pub struct MapTabState {
 
 impl Default for MapTabState {
     fn default() -> Self {
-        let subgraph = eve_map().build_local_subgraph("Jita", 3);
+        // Subgraph is built lazily on first Map tab open or explicit focus_system() call.
         Self {
             search_input: String::new(),
             center_system: "Jita".to_string(),
             selected_system: "Jita".to_string(),
             max_hops: 3,
-            subgraph,
+            subgraph: None,
             dest_system: String::new(),
             avoid_csv: String::new(),
             avoid_active_hostiles: true,
@@ -150,6 +150,9 @@ pub fn show(
     intel: &IntelService,
     config: &mut AppConfig,
 ) {
+    if state.subgraph.is_none() && !state.center_system.is_empty() {
+        state.rebuild_subgraph(&config.ansiblex_bridges);
+    }
     // Top bar: Wide search input + Go + Fit view + Hops + Alert range
     ui.horizontal(|ui| {
         let search_w = (ui.available_width() - 250.0).max(200.0);
