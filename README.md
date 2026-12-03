@@ -16,6 +16,16 @@ Looking for the Python edition with the optional local **Microsoft Phi-4 Mini** 
 
 ---
 
+## Why a Rust Version Exists
+
+This project has been in private development since August 2026 alongside the alpha stages of the Python version. It was purposely held back from public testing until it approached the base features of the Python version, while being teased alongside it. Rust is a new language for me, so it took extra time to get comfortable with it and build things properly.
+
+This is a combined learning and passion project. The goal was to build a tool people can use without relying on as many imported libraries or external dependencies as the Python version. While the Python version works well and is effective, I am unsure how well I can maintain and keep up with all of those Python libraries over the long term. Taking a much more in house approach with a limited set of Rust crates made the project easier to maintain and gave me a real way to learn the language.
+
+I chose not to include AI in this version of the tool. Depending on community reception during the beta stages, this Rust version may eventually be ported over to replace the Python version for a full release. Base feature parity with the Python version is now in place. From here, we will see which version the community adopts primarily, and that will guide where the main focus goes next.
+
+---
+
 ## Tabs / Features
 
 A.U.R.A. Standard Edition organizes its tactical suite into **ten** specialized desktop tabs:
