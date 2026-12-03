@@ -684,11 +684,173 @@ pub struct CombatMetrics {
 
 struct TailedGamelog {
     path: PathBuf,
-    root_dir: PathBuf,
     listener: Option<String>,
     offset: u64,
     last_activity: Instant,
     decoder: IncrementalLogDecoder,
+}
+
+/// Output of a single disk-polling pass from `CombatLogTailer`.
+pub struct CombatPollBatch {
+    pub events: Vec<CombatEvent>,
+    pub discovered_characters: Vec<String>,
+}
+
+/// Stateful filesystem scanner & file tailer for EVE Gamelogs.
+/// Designed to run either on a background worker thread (in the desktop UI)
+/// or synchronously inside `CombatService::poll_gamelogs` (in tests).
+pub struct CombatLogTailer {
+    tailed_gamelogs: HashMap<PathBuf, TailedGamelog>,
+    last_scan: Option<Instant>,
+    discovered_characters: Vec<String>,
+}
+
+impl Default for CombatLogTailer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CombatLogTailer {
+    pub fn new() -> Self {
+        Self {
+            tailed_gamelogs: HashMap::new(),
+            last_scan: None,
+            discovered_characters: Vec::new(),
+        }
+    }
+
+    pub fn poll(
+        &mut self,
+        gamelogs_dir: &Path,
+        monitored_character: &str,
+        max_multibox_clients: usize,
+    ) -> CombatPollBatch {
+        if !gamelogs_dir.is_dir() {
+            return CombatPollBatch {
+                events: Vec::new(),
+                discovered_characters: Vec::new(),
+            };
+        }
+        let max_clients = max_multibox_clients.clamp(1, 32);
+        let filter_char = monitored_character.trim();
+        let restrict_char = !filter_char.is_empty() && !filter_char.eq_ignore_ascii_case("Auto");
+
+        let needs_scan = self
+            .last_scan
+            .map(|t| t.elapsed() >= Duration::from_secs(4))
+            .unwrap_or(true);
+        if needs_scan {
+            self.last_scan = Some(Instant::now());
+            if let Ok(entries) = fs::read_dir(gamelogs_dir) {
+                let mut files: Vec<(SystemTime, PathBuf)> = Vec::new();
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.extension().and_then(|e| e.to_str()) != Some("txt") {
+                        continue;
+                    }
+                    if let Ok(meta) = entry.metadata() {
+                        if let Ok(mt) = meta.modified() {
+                            files.push((mt, path));
+                        }
+                    }
+                }
+                files.sort_by(|a, b| b.0.cmp(&a.0));
+                for (_, path) in files.into_iter().take(max_clients) {
+                    if !self.tailed_gamelogs.contains_key(&path) {
+                        if !is_safe_log_file_under(&path, gamelogs_dir) {
+                            crate::core::error_handler::log_diagnostic_error(
+                                crate::core::error_handler::AuraErrorCode::LogPathBlocked,
+                                "CombatLogTailer::poll",
+                                &format!("Blocked unsafe gamelog path: {}", path.display()),
+                            );
+                            continue;
+                        }
+                        let listener = read_listener_from_log_header(&path);
+                        if let Some(ref pilot) = listener {
+                            if !self
+                                .discovered_characters
+                                .iter()
+                                .any(|c| c.eq_ignore_ascii_case(pilot))
+                            {
+                                self.discovered_characters.push(pilot.clone());
+                            }
+                        }
+                        let mut decoder = IncrementalLogDecoder::new();
+                        let initial_offset = if let Ok(mut file) = File::open(&path) {
+                            let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+                            let (enc, aligned) = detect_file_encoding_and_align(&mut file, len);
+                            decoder.set_encoding(enc);
+                            aligned
+                        } else {
+                            0
+                        };
+                        self.tailed_gamelogs.insert(
+                            path.clone(),
+                            TailedGamelog {
+                                path,
+                                listener,
+                                offset: initial_offset,
+                                last_activity: Instant::now(),
+                                decoder,
+                            },
+                        );
+                    }
+                }
+            }
+            // Prune stale gamelogs untouched for > 2 hours
+            let now = Instant::now();
+            self.tailed_gamelogs
+                .retain(|_, tg| now.duration_since(tg.last_activity) < Duration::from_secs(7200));
+        }
+
+        let mut events = Vec::new();
+        for tg in self.tailed_gamelogs.values_mut() {
+            if restrict_char {
+                if let Some(ref pilot) = tg.listener {
+                    if !pilot.eq_ignore_ascii_case(filter_char) {
+                        continue;
+                    }
+                }
+            }
+            // Path was canonicalized & verified under gamelogs_dir at registration time;
+            // only do a lightweight symlink check here instead of calling fs::canonicalize() twice.
+            let Ok(sym_meta) = fs::symlink_metadata(&tg.path) else {
+                continue;
+            };
+            if !sym_meta.is_file() || sym_meta.file_type().is_symlink() {
+                continue;
+            }
+            if let Ok(mut file) = File::open(&tg.path) {
+                if let Ok(meta) = file.metadata() {
+                    let len = meta.len();
+                    if len < tg.offset {
+                        tg.offset = 0;
+                        tg.decoder.reset();
+                    }
+                    if len > tg.offset && file.seek(SeekFrom::Start(tg.offset)).is_ok() {
+                        let to_read = (len - tg.offset).min(131_072) as usize;
+                        let mut buf = vec![0u8; to_read];
+                        if let Ok(n) = file.read(&mut buf) {
+                            buf.truncate(n);
+                            tg.offset += n as u64;
+                            tg.last_activity = Instant::now();
+                            for line in tg.decoder.feed(&buf) {
+                                if let Some(ev) = parse_combat_line(&line) {
+                                    events.push(ev);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        CombatPollBatch {
+            events,
+            discovered_characters: self.discovered_characters.clone(),
+        }
+    }
 }
 
 type VolleyDedupKey = (String, u64, String, String, String, DamageType, String, bool);
@@ -714,8 +876,7 @@ pub struct CombatService {
     lifetime_out_dmg: u64,
     peak_in_dps: f64,
     peak_out_dps: f64,
-    tailed_gamelogs: HashMap<PathBuf, TailedGamelog>,
-    last_scan: Instant,
+    tailer: CombatLogTailer,
 }
 
 impl Default for CombatService {
@@ -744,8 +905,7 @@ impl CombatService {
             lifetime_out_dmg: 0,
             peak_in_dps: 0.0,
             peak_out_dps: 0.0,
-            tailed_gamelogs: HashMap::new(),
-            last_scan: Instant::now() - Duration::from_secs(60),
+            tailer: CombatLogTailer::new(),
         }
     }
 
@@ -1289,114 +1449,38 @@ impl CombatService {
         m
     }
 
+    /// Apply a batch produced by `CombatLogTailer` (either from a background worker
+    /// thread or synchronously via `poll_gamelogs`) onto in-memory combat state.
+    pub fn apply_poll_batch(&mut self, batch: CombatPollBatch) {
+        let now = Instant::now();
+        self.active_ewar_map
+            .retain(|_, e| now.duration_since(e.recorded_at) <= Duration::from_secs(20));
+        for pilot in batch.discovered_characters {
+            if !self
+                .discovered_characters
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(&pilot))
+            {
+                self.discovered_characters.push(pilot);
+            }
+        }
+        for ev in batch.events {
+            self.ingest_event(ev);
+        }
+    }
+
     pub fn poll_gamelogs(
         &mut self,
         gamelogs_dir: &Path,
         monitored_character: &str,
         max_multibox_clients: usize,
     ) {
-        if !self.monitoring_active || !gamelogs_dir.is_dir() {
+        if !self.monitoring_active {
             return;
         }
-        let max_clients = max_multibox_clients.clamp(1, 32);
-        let filter_char = monitored_character.trim();
-        let restrict_char = !filter_char.is_empty() && !filter_char.eq_ignore_ascii_case("Auto");
-
-        if self.last_scan.elapsed() >= Duration::from_secs(4) {
-            self.last_scan = Instant::now();
-            if let Ok(entries) = fs::read_dir(gamelogs_dir) {
-                let mut files: Vec<(SystemTime, PathBuf)> = Vec::new();
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.extension().and_then(|e| e.to_str()) != Some("txt") {
-                        continue;
-                    }
-                    if let Ok(meta) = entry.metadata() {
-                        if let Ok(mt) = meta.modified() {
-                            files.push((mt, path));
-                        }
-                    }
-                }
-                files.sort_by(|a, b| b.0.cmp(&a.0));
-                for (_, path) in files.into_iter().take(max_clients) {
-                    let listener = read_listener_from_log_header(&path);
-                    if let Some(ref pilot) = listener {
-                        if !self
-                            .discovered_characters
-                            .iter()
-                            .any(|c| c.eq_ignore_ascii_case(pilot))
-                        {
-                            self.discovered_characters.push(pilot.clone());
-                        }
-                    }
-                    self.tailed_gamelogs.entry(path.clone()).or_insert_with(|| {
-                        let mut decoder = IncrementalLogDecoder::new();
-                        let initial_offset = if let Ok(mut file) = File::open(&path) {
-                            let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-                            let (enc, aligned) = detect_file_encoding_and_align(&mut file, len);
-                            decoder.set_encoding(enc);
-                            aligned
-                        } else {
-                            0
-                        };
-                        TailedGamelog {
-                            path,
-                            root_dir: gamelogs_dir.to_path_buf(),
-                            listener,
-                            offset: initial_offset,
-                            last_activity: Instant::now(),
-                            decoder,
-                        }
-                    });
-                }
-            }
-            // Prune stale gamelogs untouched for > 2 hours
-            let now = Instant::now();
-            self.tailed_gamelogs
-                .retain(|_, tg| now.duration_since(tg.last_activity) < Duration::from_secs(7200));
-            // Prune expired active EWAR map entries
-            self.active_ewar_map
-                .retain(|_, e| now.duration_since(e.recorded_at) <= Duration::from_secs(20));
-        }
-
-        let mut new_events = Vec::new();
-        for tg in self.tailed_gamelogs.values_mut() {
-            if restrict_char {
-                if let Some(ref pilot) = tg.listener {
-                    if !pilot.eq_ignore_ascii_case(filter_char) {
-                        continue;
-                    }
-                }
-            }
-            if is_safe_log_file_under(&tg.path, &tg.root_dir) {
-                if let Ok(mut file) = File::open(&tg.path) {
-                    if let Ok(meta) = file.metadata() {
-                        let len = meta.len();
-                        if len < tg.offset {
-                            tg.offset = 0;
-                            tg.decoder.reset();
-                        }
-                        if len > tg.offset && file.seek(SeekFrom::Start(tg.offset)).is_ok() {
-                            let to_read = (len - tg.offset).min(131_072) as usize;
-                            let mut buf = vec![0u8; to_read];
-                            if let Ok(n) = file.read(&mut buf) {
-                                buf.truncate(n);
-                                tg.offset += n as u64;
-                                tg.last_activity = Instant::now();
-                                for line in tg.decoder.feed(&buf) {
-                                    if let Some(ev) = parse_combat_line(&line) {
-                                        new_events.push(ev);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        for ev in new_events {
-            self.ingest_event(ev);
-        }
+        let batch = self
+            .tailer
+            .poll(gamelogs_dir, monitored_character, max_multibox_clients);
+        self.apply_poll_batch(batch);
     }
 }

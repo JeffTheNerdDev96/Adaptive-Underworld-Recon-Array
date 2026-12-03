@@ -64,6 +64,16 @@ impl Default for MapTabState {
 }
 
 impl MapTabState {
+    /// Hydrate persistent map settings (origin, hop radius, avoided systems) from `AppConfig`.
+    pub fn hydrate_from_config(&mut self, config: &AppConfig) {
+        self.max_hops = config.map_max_hops;
+        if !config.current_system.is_empty() {
+            self.center_system = config.current_system.clone();
+            self.selected_system = config.current_system.clone();
+        }
+        self.avoid_csv = config.avoided_systems.join(", ");
+    }
+
     pub fn focus_system(&mut self, name: &str) {
         self.focus_system_with_bridges(name, &[]);
     }

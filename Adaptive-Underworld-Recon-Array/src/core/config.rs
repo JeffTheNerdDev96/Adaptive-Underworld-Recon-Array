@@ -9,6 +9,7 @@
 // SECURITY NOTICE: XMPP and Mumble credentials are NEVER stored here or written
 // to disk. They exist strictly in volatile memory for the active session only.
 
+use crate::core::error_handler::{log_diagnostic_error, AuraErrorCode};
 use crate::core::paths;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -183,9 +184,13 @@ impl AppConfig {
             ChannelFilterMode::CorpOnly => vec!["corp".to_string()],
             ChannelFilterMode::IntelChannels => {
                 let mut kws = default_intel();
-                for extra in self.custom_intel_channels.split(',') {
+                for extra in self
+                    .custom_intel_channels
+                    .split(',')
+                    .chain(self.intel_channels.iter().map(String::as_str))
+                {
                     let t = extra.trim().to_lowercase();
-                    if !t.is_empty() && !kws.contains(&t) {
+                    if !t.is_empty() && t != "local" && !kws.contains(&t) {
                         kws.push(t);
                     }
                 }
@@ -243,8 +248,15 @@ impl AppConfig {
     pub fn load() -> Self {
         let path = config_file_path();
         if let Ok(content) = fs::read_to_string(&path) {
-            if let Ok(cfg) = serde_json::from_str::<AppConfig>(&content) {
-                return cfg;
+            match serde_json::from_str::<AppConfig>(&content) {
+                Ok(cfg) => return cfg,
+                Err(e) => {
+                    log_diagnostic_error(
+                        AuraErrorCode::ConfigLoadFailed,
+                        "AppConfig::load",
+                        &format!("Failed to parse {}: {}", path.display(), e),
+                    );
+                }
             }
         }
         Self::default()
@@ -253,10 +265,31 @@ impl AppConfig {
     pub fn save(&self) -> Result<(), String> {
         let path = config_file_path();
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            if let Err(e) = fs::create_dir_all(parent) {
+                log_diagnostic_error(
+                    AuraErrorCode::ConfigSaveFailed,
+                    "AppConfig::save",
+                    &format!("create_dir_all failed: {}", e),
+                );
+                return Err(e.to_string());
+            }
         }
-        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(&path, json).map_err(|e| e.to_string())
+        let json = serde_json::to_string_pretty(self).map_err(|e| {
+            log_diagnostic_error(
+                AuraErrorCode::ConfigSaveFailed,
+                "AppConfig::save",
+                &format!("serialization failed: {}", e),
+            );
+            e.to_string()
+        })?;
+        fs::write(&path, json).map_err(|e| {
+            log_diagnostic_error(
+                AuraErrorCode::ConfigSaveFailed,
+                "AppConfig::save",
+                &format!("write failed for {}: {}", path.display(), e),
+            );
+            e.to_string()
+        })
     }
 
     pub fn chatlogs_dir(&self) -> PathBuf {

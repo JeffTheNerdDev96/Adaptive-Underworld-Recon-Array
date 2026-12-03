@@ -205,7 +205,14 @@ fn norm_key(s: &str) -> String {
 impl DogmaSde {
     fn load() -> Self {
         let raw_str = include_str!("../../data/eve_dogma.json");
-        let raw: RawDogmaJson = serde_json::from_str(raw_str).expect("valid embedded eve_dogma.json");
+        let raw: RawDogmaJson = serde_json::from_str(raw_str).unwrap_or_else(|e| {
+            crate::core::error_handler::log_diagnostic_error(
+                crate::core::error_handler::AuraErrorCode::DogmaEvalError,
+                "DogmaSde::load",
+                &format!("Failed to parse embedded eve_dogma.json: {}", e),
+            );
+            panic!("valid embedded eve_dogma.json: {}", e);
+        });
 
         let mut groups = HashMap::with_capacity(raw.groups.len());
         for (k, v) in raw.groups {

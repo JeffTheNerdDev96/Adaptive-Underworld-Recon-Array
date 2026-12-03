@@ -25,11 +25,12 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
 use native_tls::TlsConnector;
 use rusty_opus::{Application, OpusDecoder, OpusEncoder};
+use std::cell::UnsafeCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::io::{Read, Write};
-use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -38,6 +39,9 @@ pub const OPUS_FRAME_SAMPLES: usize = 960; // 20 ms at 48 kHz mono
 const OPUS_MAX_DECODE_SAMPLES: usize = 5760; // 120 ms max Opus packet
 const OPUS_BITRATE_BPS: i32 = 40_000;
 pub const MAX_SPEAKER_QUEUE_SAMPLES: usize = 9_600; // 200 ms jitter cap per speaker
+const PLAYBACK_RING_CAPACITY: usize = 16_384; // power of two (~340 ms at 48 kHz)
+const MAX_MUMBLE_FRAME_LEN: usize = 2_097_152; // 2 MiB safety cap
+const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const SPEAKING_TIMEOUT: Duration = Duration::from_secs(3);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const VAD_HANGOVER_MS: u64 = 250;
@@ -87,7 +91,7 @@ pub enum VoipCommand {
 }
 
 enum OutboundAudioMsg {
-    Frame(Vec<f32>),
+    Frame([f32; OPUS_FRAME_SAMPLES]),
     Terminator,
 }
 
@@ -242,6 +246,123 @@ fn send_mumble_packet<W: Write>(w: &mut W, msg_type: u16, payload: &[u8]) -> Res
         w.write_all(payload).map_err(|e| e.to_string())?;
     }
     w.flush().map_err(|e| e.to_string())
+}
+
+/// Connect to a TCP endpoint with an explicit per-address timeout so DNS/blackhole
+/// servers cannot hang the background thread indefinitely.
+pub fn connect_tcp_with_timeout(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<TcpStream, String> {
+    let addrs: Vec<_> = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("DNS resolution failed for {}:{}: {}", host, port, e))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("No addresses resolved for {}:{}", host, port));
+    }
+    let mut last_err = String::new();
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+    Err(format!("TCP connect timed out/failed: {}", last_err))
+}
+
+/// Stateful, incremental Mumble 6-byte-header + payload frame reader.
+///
+/// Preserves partial header and payload bytes across `WouldBlock` / `TimedOut`
+/// reads so short socket read timeouts never drop bytes, desynchronize framing,
+/// or cause spurious disconnects when a TLS record spans multiple TCP segments.
+#[derive(Debug, Default)]
+pub struct MumbleFrameReader {
+    hdr: [u8; 6],
+    hdr_filled: usize,
+    msg_type: u16,
+    payload: Vec<u8>,
+    payload_len: usize,
+    payload_filled: usize,
+    reading_payload: bool,
+}
+
+impl MumbleFrameReader {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Attempt to read the next complete `(msg_type, payload)` frame.
+    ///
+    /// Returns:
+    /// - `Ok(Some((msg_type, payload)))` when a full frame has been assembled
+    /// - `Ok(None)` when the underlying stream returned `WouldBlock` / `TimedOut`
+    ///   (partial progress is preserved for the next call)
+    /// - `Err(reason)` on EOF, oversized frame, or fatal I/O error
+    pub fn poll_frame<R: Read>(&mut self, reader: &mut R) -> Result<Option<(u16, Vec<u8>)>, String> {
+        if !self.reading_payload {
+            while self.hdr_filled < 6 {
+                match reader.read(&mut self.hdr[self.hdr_filled..]) {
+                    Ok(0) => {
+                        return Err("Mumble connection closed by server".to_string());
+                    }
+                    Ok(n) => {
+                        self.hdr_filled += n;
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e)
+                        if e.kind() == ErrorKind::WouldBlock
+                            || e.kind() == ErrorKind::TimedOut =>
+                    {
+                        return Ok(None);
+                    }
+                    Err(e) => return Err(format!("Mumble connection closed: {}", e)),
+                }
+            }
+            let msg_type = u16::from_be_bytes([self.hdr[0], self.hdr[1]]);
+            let len = u32::from_be_bytes([self.hdr[2], self.hdr[3], self.hdr[4], self.hdr[5]])
+                as usize;
+            if len > MAX_MUMBLE_FRAME_LEN {
+                return Err("Oversized Mumble frame received".to_string());
+            }
+            if len == 0 {
+                self.hdr_filled = 0;
+                return Ok(Some((msg_type, Vec::new())));
+            }
+            self.msg_type = msg_type;
+            self.payload_len = len;
+            self.payload.resize(len, 0);
+            self.payload_filled = 0;
+            self.reading_payload = true;
+        }
+
+        while self.payload_filled < self.payload_len {
+            match reader.read(&mut self.payload[self.payload_filled..self.payload_len]) {
+                Ok(0) => {
+                    return Err("Mumble connection closed mid-frame".to_string());
+                }
+                Ok(n) => {
+                    self.payload_filled += n;
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e)
+                    if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut =>
+                {
+                    return Ok(None);
+                }
+                Err(e) => return Err(format!("Mumble connection closed: {}", e)),
+            }
+        }
+
+        let payload = std::mem::take(&mut self.payload);
+        let msg_type = self.msg_type;
+        self.hdr_filled = 0;
+        self.payload_len = 0;
+        self.payload_filled = 0;
+        self.reading_payload = false;
+        Ok(Some((msg_type, payload)))
+    }
 }
 
 // ============================================================================
@@ -458,11 +579,98 @@ impl LinearResampler {
     }
 }
 
-/// Multi-speaker 48 kHz mono PCM mixer shared between the Mumble decoder and `cpal` output stream.
+/// Lock-free single-producer single-consumer (SPSC) audio ring buffer for the
+/// real-time `cpal` output callback. Zero mutexes and zero heap allocations on
+/// the audio thread.
+pub struct SpscAudioRing {
+    buf: Box<[UnsafeCell<f32>]>,
+    mask: usize,
+    head: AtomicUsize,
+    tail: AtomicUsize,
+    clear_requested: AtomicBool,
+}
+
+// SAFETY: `SpscAudioRing` enforces single-producer (`push`) and single-consumer
+// (`pop`) access to disjoint slots via `Acquire`/`Release` atomic indices.
+unsafe impl Send for SpscAudioRing {}
+unsafe impl Sync for SpscAudioRing {}
+
+impl SpscAudioRing {
+    pub fn new(capacity_pow2: usize) -> Self {
+        let cap = capacity_pow2.next_power_of_two().max(64);
+        let buf: Vec<UnsafeCell<f32>> = (0..cap).map(|_| UnsafeCell::new(0.0)).collect();
+        Self {
+            buf: buf.into_boxed_slice(),
+            mask: cap - 1,
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+            clear_requested: AtomicBool::new(false),
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.mask + 1
+    }
+
+    /// Number of samples currently buffered (approximate, safe to call from producer).
+    pub fn len(&self) -> usize {
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        head.wrapping_sub(tail)
+    }
+
+    /// Request that the consumer discard any buffered samples on its next pop.
+    pub fn request_clear(&self) {
+        self.clear_requested.store(true, Ordering::Release);
+    }
+
+    /// Producer-only: push a slice of samples; returns number of samples written.
+    pub fn push_slice(&self, samples: &[f32]) -> usize {
+        let cap = self.capacity();
+        let mut head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        let free = cap.saturating_sub(head.wrapping_sub(tail));
+        let to_write = samples.len().min(free);
+        for &s in &samples[..to_write] {
+            // SAFETY: slot `head & mask` is outside `[tail, head)`, exclusively owned by producer.
+            unsafe {
+                *self.buf[head & self.mask].get() = s;
+            }
+            head = head.wrapping_add(1);
+        }
+        if to_write > 0 {
+            self.head.store(head, Ordering::Release);
+        }
+        to_write
+    }
+
+    /// Consumer-only (real-time audio thread): pop one sample, or `None` if empty.
+    #[inline]
+    pub fn pop(&self) -> Option<f32> {
+        let mut tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.load(Ordering::Acquire);
+        if self.clear_requested.swap(false, Ordering::AcqRel) {
+            self.tail.store(head, Ordering::Release);
+            return None;
+        }
+        if tail == head {
+            return None;
+        }
+        // SAFETY: slot `tail & mask` is within `[tail, head)`, exclusively owned by consumer.
+        let val = unsafe { *self.buf[tail & self.mask].get() };
+        tail = tail.wrapping_add(1);
+        self.tail.store(tail, Ordering::Release);
+        Some(val)
+    }
+}
+
+/// Multi-speaker 48 kHz mono PCM mixer used on the Mumble network thread to feed
+/// the lock-free playback ring buffer.
 pub struct PlaybackMixer {
     speakers: HashMap<u32, VecDeque<f32>>,
     resampler: LinearResampler,
     resampled_buf: VecDeque<f32>,
+    resample_scratch: Vec<f32>,
 }
 
 impl PlaybackMixer {
@@ -471,12 +679,17 @@ impl PlaybackMixer {
             speakers: HashMap::new(),
             resampler: LinearResampler::new(OPUS_SAMPLE_RATE as u32, output_rate),
             resampled_buf: VecDeque::with_capacity(4096),
+            resample_scratch: Vec::with_capacity(1024),
         }
     }
 
     pub fn set_output_rate(&mut self, output_rate: u32) {
         self.resampler = LinearResampler::new(OPUS_SAMPLE_RATE as u32, output_rate);
         self.resampled_buf.clear();
+    }
+
+    pub fn has_pending_audio(&self) -> bool {
+        !self.resampled_buf.is_empty() || self.speakers.values().any(|q| !q.is_empty())
     }
 
     pub fn push_speaker_pcm(&mut self, session: u32, samples: &[f32]) {
@@ -537,9 +750,10 @@ impl PlaybackMixer {
             for s in mixed_48k.iter_mut().take(max_len) {
                 *s = (*s).clamp(-1.0, 1.0);
             }
-            let mut resampled = Vec::with_capacity(max_len + 16);
-            self.resampler.process(&mixed_48k[..max_len], &mut resampled);
-            self.resampled_buf.extend(resampled);
+            self.resample_scratch.clear();
+            self.resampler
+                .process(&mixed_48k[..max_len], &mut self.resample_scratch);
+            self.resampled_buf.extend(self.resample_scratch.iter().copied());
         }
 
         let mut peak = 0.0f32;
@@ -574,6 +788,7 @@ struct AudioControls {
     self_deaf: AtomicBool,
     input_gain_pct: AtomicU32,
     output_gain_pct: AtomicU32,
+    output_sample_rate: AtomicU32,
     mic_peak_bits: AtomicU32,
     spk_peak_bits: AtomicU32,
 }
@@ -589,6 +804,7 @@ impl AudioControls {
             self_deaf: AtomicBool::new(false),
             input_gain_pct: AtomicU32::new(80),
             output_gain_pct: AtomicU32::new(80),
+            output_sample_rate: AtomicU32::new(OPUS_SAMPLE_RATE as u32),
             mic_peak_bits: AtomicU32::new(0),
             spk_peak_bits: AtomicU32::new(0),
         }
@@ -634,10 +850,16 @@ fn spawn_capture_stream(
     let fmt = config.sample_format();
     let stream_cfg: cpal::StreamConfig = config.into();
 
+    const CAPTURE_CHUNK_FRAMES: usize = 2048;
     let mut resampler = LinearResampler::new(in_rate, OPUS_SAMPLE_RATE as u32);
-    let mut frame_accum: Vec<f32> = Vec::with_capacity(OPUS_FRAME_SAMPLES * 2);
-    let mut resampled_scratch: Vec<f32> = Vec::with_capacity(2048);
-    let mut mono_scratch: Vec<f32> = Vec::with_capacity(2048);
+    // Pre-allocate scratch buffers with ample headroom so the real-time capture
+    // callback never allocates on the heap during audio processing.
+    let resampled_cap = ((CAPTURE_CHUNK_FRAMES as u64 * OPUS_SAMPLE_RATE as u64)
+        / (in_rate.max(8_000) as u64)
+        + 64) as usize;
+    let mut frame_accum: Vec<f32> = Vec::with_capacity(OPUS_FRAME_SAMPLES * 4 + resampled_cap);
+    let mut resampled_scratch: Vec<f32> = Vec::with_capacity(resampled_cap);
+    let mut mono_scratch: Vec<f32> = Vec::with_capacity(CAPTURE_CHUNK_FRAMES);
     let mut was_transmitting = false;
     let mut vad_last_voice: Option<Instant> = None;
 
@@ -685,9 +907,16 @@ fn spawn_capture_stream(
         if let Some(ref tx) = audio_tx {
             if can_tx {
                 was_transmitting = true;
-                frame_accum.extend_from_slice(&resampled_scratch);
+                // Only extend within pre-allocated capacity to avoid RT heap allocation
+                let avail = frame_accum.capacity().saturating_sub(frame_accum.len());
+                let take = resampled_scratch.len().min(avail);
+                frame_accum.extend_from_slice(&resampled_scratch[..take]);
                 while frame_accum.len() >= OPUS_FRAME_SAMPLES {
-                    let frame: Vec<f32> = frame_accum.drain(..OPUS_FRAME_SAMPLES).collect();
+                    let mut frame = [0.0f32; OPUS_FRAME_SAMPLES];
+                    frame.copy_from_slice(&frame_accum[..OPUS_FRAME_SAMPLES]);
+                    let rem = frame_accum.len() - OPUS_FRAME_SAMPLES;
+                    frame_accum.copy_within(OPUS_FRAME_SAMPLES.., 0);
+                    frame_accum.truncate(rem);
                     let _ = tx.try_send(OutboundAudioMsg::Frame(frame));
                 }
             } else if was_transmitting {
@@ -703,7 +932,7 @@ fn spawn_capture_stream(
     let err_tx = ev_tx.clone();
     let err_cb = move |err: cpal::StreamError| {
         if let Some(ref tx) = err_tx {
-            let _ = tx.send(VoipEvent::AudioError(format!("Mic stream error: {}", err)));
+            let _ = tx.try_send(VoipEvent::AudioError(format!("Mic stream error: {}", err)));
         }
     };
 
@@ -711,13 +940,15 @@ fn spawn_capture_stream(
         cpal::SampleFormat::F32 => device.build_input_stream(
             &stream_cfg,
             move |data: &[f32], _| {
-                mono_scratch.clear();
                 let ch = channels.max(1);
-                for frame in data.chunks(ch) {
-                    let sum: f32 = frame.iter().copied().sum();
-                    mono_scratch.push(sum / ch as f32);
+                for sub in data.chunks(CAPTURE_CHUNK_FRAMES * ch) {
+                    mono_scratch.clear();
+                    for frame in sub.chunks(ch) {
+                        let sum: f32 = frame.iter().copied().sum();
+                        mono_scratch.push(sum / ch as f32);
+                    }
+                    handle_mono(&mono_scratch);
                 }
-                handle_mono(&mono_scratch);
             },
             err_cb,
             None,
@@ -725,13 +956,15 @@ fn spawn_capture_stream(
         cpal::SampleFormat::I16 => device.build_input_stream(
             &stream_cfg,
             move |data: &[i16], _| {
-                mono_scratch.clear();
                 let ch = channels.max(1);
-                for frame in data.chunks(ch) {
-                    let sum: f32 = frame.iter().map(|&s| s as f32 / 32768.0).sum();
-                    mono_scratch.push(sum / ch as f32);
+                for sub in data.chunks(CAPTURE_CHUNK_FRAMES * ch) {
+                    mono_scratch.clear();
+                    for frame in sub.chunks(ch) {
+                        let sum: f32 = frame.iter().map(|&s| s as f32 / 32768.0).sum();
+                        mono_scratch.push(sum / ch as f32);
+                    }
+                    handle_mono(&mono_scratch);
                 }
-                handle_mono(&mono_scratch);
             },
             err_cb,
             None,
@@ -739,13 +972,15 @@ fn spawn_capture_stream(
         cpal::SampleFormat::U16 => device.build_input_stream(
             &stream_cfg,
             move |data: &[u16], _| {
-                mono_scratch.clear();
                 let ch = channels.max(1);
-                for frame in data.chunks(ch) {
-                    let sum: f32 = frame.iter().map(|&s| (s as f32 / 32768.0) - 1.0).sum();
-                    mono_scratch.push(sum / ch as f32);
+                for sub in data.chunks(CAPTURE_CHUNK_FRAMES * ch) {
+                    mono_scratch.clear();
+                    for frame in sub.chunks(ch) {
+                        let sum: f32 = frame.iter().map(|&s| (s as f32 / 32768.0) - 1.0).sum();
+                        mono_scratch.push(sum / ch as f32);
+                    }
+                    handle_mono(&mono_scratch);
                 }
-                handle_mono(&mono_scratch);
             },
             err_cb,
             None,
@@ -762,7 +997,7 @@ fn spawn_capture_stream(
 fn spawn_playback_stream(
     selected_output: &str,
     controls: Arc<AudioControls>,
-    mixer: Arc<Mutex<PlaybackMixer>>,
+    playback_ring: Arc<SpscAudioRing>,
     ev_tx: Option<Sender<VoipEvent>>,
 ) -> Result<cpal::Stream, String> {
     let host = cpal::default_host();
@@ -781,16 +1016,15 @@ fn spawn_playback_stream(
     let fmt = config.sample_format();
     let stream_cfg: cpal::StreamConfig = config.into();
 
-    if let Ok(mut m) = mixer.lock() {
-        m.set_output_rate(out_rate);
-    }
-
-    let mut mono_out: Vec<f32> = Vec::with_capacity(2048);
+    controls
+        .output_sample_rate
+        .store(out_rate, Ordering::Release);
+    playback_ring.request_clear();
 
     let err_tx = ev_tx.clone();
     let err_cb = move |err: cpal::StreamError| {
         if let Some(ref tx) = err_tx {
-            let _ = tx.send(VoipEvent::AudioError(format!("Speaker stream error: {}", err)));
+            let _ = tx.try_send(VoipEvent::AudioError(format!("Speaker stream error: {}", err)));
         }
     };
 
@@ -802,19 +1036,18 @@ fn spawn_playback_stream(
                 let frames = data.len() / ch;
                 if controls.self_deaf.load(Ordering::Relaxed) {
                     data.fill(0.0);
+                    // Drain buffered audio so stale voice doesn't play when undeafening
+                    for _ in 0..frames {
+                        let _ = playback_ring.pop();
+                    }
                     controls.spk_peak_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
                     return;
                 }
                 let gain = (controls.output_gain_pct.load(Ordering::Relaxed).min(100) as f32) / 100.0;
-                let peak = if let Ok(mut m) = mixer.lock() {
-                    m.pull_mixed(frames, gain, &mut mono_out)
-                } else {
-                    mono_out.clear();
-                    mono_out.resize(frames, 0.0);
-                    0.0
-                };
-                controls.spk_peak_bits.store(peak.to_bits(), Ordering::Relaxed);
-                for (i, &s) in mono_out.iter().enumerate() {
+                let mut peak = 0.0f32;
+                for i in 0..frames {
+                    let s = (playback_ring.pop().unwrap_or(0.0) * gain).clamp(-1.0, 1.0);
+                    peak = peak.max(s.abs());
                     let base = i * ch;
                     for c in 0..ch {
                         if base + c < data.len() {
@@ -822,6 +1055,7 @@ fn spawn_playback_stream(
                         }
                     }
                 }
+                controls.spk_peak_bits.store(peak.to_bits(), Ordering::Relaxed);
             },
             err_cb,
             None,
@@ -833,19 +1067,17 @@ fn spawn_playback_stream(
                 let frames = data.len() / ch;
                 if controls.self_deaf.load(Ordering::Relaxed) {
                     data.fill(0);
+                    for _ in 0..frames {
+                        let _ = playback_ring.pop();
+                    }
                     controls.spk_peak_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
                     return;
                 }
                 let gain = (controls.output_gain_pct.load(Ordering::Relaxed).min(100) as f32) / 100.0;
-                let peak = if let Ok(mut m) = mixer.lock() {
-                    m.pull_mixed(frames, gain, &mut mono_out)
-                } else {
-                    mono_out.clear();
-                    mono_out.resize(frames, 0.0);
-                    0.0
-                };
-                controls.spk_peak_bits.store(peak.to_bits(), Ordering::Relaxed);
-                for (i, &s) in mono_out.iter().enumerate() {
+                let mut peak = 0.0f32;
+                for i in 0..frames {
+                    let s = (playback_ring.pop().unwrap_or(0.0) * gain).clamp(-1.0, 1.0);
+                    peak = peak.max(s.abs());
                     let sample_i16 = (s * 32767.0).clamp(-32768.0, 32767.0) as i16;
                     let base = i * ch;
                     for c in 0..ch {
@@ -854,6 +1086,7 @@ fn spawn_playback_stream(
                         }
                     }
                 }
+                controls.spk_peak_bits.store(peak.to_bits(), Ordering::Relaxed);
             },
             err_cb,
             None,
@@ -865,19 +1098,17 @@ fn spawn_playback_stream(
                 let frames = data.len() / ch;
                 if controls.self_deaf.load(Ordering::Relaxed) {
                     data.fill(32768);
+                    for _ in 0..frames {
+                        let _ = playback_ring.pop();
+                    }
                     controls.spk_peak_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
                     return;
                 }
                 let gain = (controls.output_gain_pct.load(Ordering::Relaxed).min(100) as f32) / 100.0;
-                let peak = if let Ok(mut m) = mixer.lock() {
-                    m.pull_mixed(frames, gain, &mut mono_out)
-                } else {
-                    mono_out.clear();
-                    mono_out.resize(frames, 0.0);
-                    0.0
-                };
-                controls.spk_peak_bits.store(peak.to_bits(), Ordering::Relaxed);
-                for (i, &s) in mono_out.iter().enumerate() {
+                let mut peak = 0.0f32;
+                for i in 0..frames {
+                    let s = (playback_ring.pop().unwrap_or(0.0) * gain).clamp(-1.0, 1.0);
+                    peak = peak.max(s.abs());
                     let sample_u16 = ((s + 1.0) * 32767.5).clamp(0.0, 65535.0) as u16;
                     let base = i * ch;
                     for c in 0..ch {
@@ -886,6 +1117,7 @@ fn spawn_playback_stream(
                         }
                     }
                 }
+                controls.spk_peak_bits.store(peak.to_bits(), Ordering::Relaxed);
             },
             err_cb,
             None,
@@ -931,7 +1163,7 @@ pub struct VoipService {
     ev_rx: Option<Receiver<VoipEvent>>,
     audio_tx: Option<Sender<OutboundAudioMsg>>,
     controls: Arc<AudioControls>,
-    mixer: Arc<Mutex<PlaybackMixer>>,
+    playback_ring: Arc<SpscAudioRing>,
     _mic_stream: Option<cpal::Stream>,
     _spk_stream: Option<cpal::Stream>,
     own_username: String,
@@ -976,7 +1208,7 @@ impl VoipService {
             ev_rx: None,
             audio_tx: None,
             controls: Arc::new(AudioControls::new()),
-            mixer: Arc::new(Mutex::new(PlaybackMixer::new(OPUS_SAMPLE_RATE as u32))),
+            playback_ring: Arc::new(SpscAudioRing::new(PLAYBACK_RING_CAPACITY)),
             _mic_stream: None,
             _spk_stream: None,
             own_username: String::new(),
@@ -1054,7 +1286,7 @@ impl VoipService {
         match spawn_playback_stream(
             &self.selected_output,
             self.controls.clone(),
-            self.mixer.clone(),
+            self.playback_ring.clone(),
             self.ev_tx.clone(),
         ) {
             Ok(st) => self._spk_stream = Some(st),
@@ -1065,6 +1297,11 @@ impl VoipService {
         }
         if !errs.is_empty() {
             let msg = errs.join(" | ");
+            crate::core::error_handler::log_diagnostic_error(
+                crate::core::error_handler::AuraErrorCode::VoipAudioDeviceError,
+                "VoipService::restart_audio_streams",
+                &msg,
+            );
             self.last_audio_error = Some(msg.clone());
             self.logs
                 .push_front(format!("[{}] Audio warning: {}", Utc::now().format("%H:%M:%S"), msg));
@@ -1135,11 +1372,14 @@ impl VoipService {
             .vad_threshold_bits
             .store(self.vad_threshold.to_bits(), Ordering::Relaxed);
 
+        // Fresh SPSC ring buffer per session guarantees strictly single-producer /
+        // single-consumer ownership even if a previous session thread is still winding down.
+        self.playback_ring = Arc::new(SpscAudioRing::new(PLAYBACK_RING_CAPACITY));
         self.ensure_audio_devices_loaded();
         self.restart_audio_streams();
 
         let controls = self.controls.clone();
-        let mixer = self.mixer.clone();
+        let playback_ring = self.playback_ring.clone();
 
         thread::spawn(move || {
             let res = run_mumble_session(
@@ -1154,7 +1394,7 @@ impl VoipService {
                 &audio_rx,
                 &ev_tx,
                 &controls,
-                &mixer,
+                &playback_ring,
             );
             // Zeroize ephemeral password and access tokens immediately on exit
             unsafe {
@@ -1171,9 +1411,7 @@ impl VoipService {
             password.clear();
             tokens.clear();
 
-            if let Ok(mut m) = mixer.lock() {
-                m.clear();
-            }
+            playback_ring.request_clear();
 
             match res {
                 Ok(()) => {
@@ -1201,9 +1439,7 @@ impl VoipService {
         self.is_transmitting = false;
         self.mic_level = 0.0;
         self.inbound_level = 0.0;
-        if let Ok(mut m) = self.mixer.lock() {
-            m.clear();
-        }
+        self.playback_ring.request_clear();
         self.state = VoipConnectionState::Disconnected;
         self.channels.clear();
         self.users.clear();
@@ -1404,35 +1640,56 @@ fn run_mumble_session(
     audio_rx: &Receiver<OutboundAudioMsg>,
     ev_tx: &Sender<VoipEvent>,
     controls: &Arc<AudioControls>,
-    mixer: &Arc<Mutex<PlaybackMixer>>,
+    playback_ring: &Arc<SpscAudioRing>,
 ) -> Result<(), String> {
     let _ = ev_tx.send(VoipEvent::Log(format!(
         "Connecting to Mumble {}:{}...",
         host, port
     )));
 
-    let tcp = TcpStream::connect((host, port)).map_err(|e| format!("TCP connect failed: {}", e))?;
+    let tcp = connect_tcp_with_timeout(host, port, TCP_CONNECT_TIMEOUT)?;
     tcp.set_nodelay(true).ok();
     tcp.set_read_timeout(Some(Duration::from_secs(10))).ok();
+    tcp.set_write_timeout(Some(Duration::from_secs(10))).ok();
 
     let connector = TlsConnector::builder()
         .danger_accept_invalid_certs(allow_self_signed)
         .build()
-        .map_err(|e| format!("TLS init failed: {}", e))?;
+        .map_err(|e| {
+            let msg = format!("TLS init failed: {}", e);
+            crate::core::error_handler::log_diagnostic_error(
+                crate::core::error_handler::AuraErrorCode::VoipTlsError,
+                "run_mumble_session",
+                &msg,
+            );
+            msg
+        })?;
     let mut tls = connector
         .connect(host, tcp)
-        .map_err(|e| format!("Mumble TLS handshake failed: {}", e))?;
+        .map_err(|e| {
+            let msg = format!("Mumble TLS handshake failed: {}", e);
+            crate::core::error_handler::log_diagnostic_error(
+                crate::core::error_handler::AuraErrorCode::VoipTlsError,
+                "run_mumble_session",
+                &msg,
+            );
+            msg
+        })?;
 
     // Initialize pure-Rust Opus encoder (48 kHz mono VOIP)
     let mut opus_encoder = OpusEncoder::new(OPUS_SAMPLE_RATE as i32, 1, Application::Voip)
         .map_err(|e| format!("Opus encoder init failed: {:?}", e))?;
     opus_encoder.bitrate_bps = OPUS_BITRATE_BPS;
 
-    // Per-speaker pure-Rust Opus decoders
+    // Per-speaker pure-Rust Opus decoders & network-thread mixer (never locked by RT audio)
     let mut decoders: HashMap<u32, OpusDecoder> = HashMap::new();
+    let mut current_out_rate = controls.output_sample_rate.load(Ordering::Acquire).max(8_000);
+    let mut mixer = PlaybackMixer::new(current_out_rate);
+    let mut mix_scratch: Vec<f32> = Vec::with_capacity(2048);
     let mut decode_buf = vec![0.0f32; OPUS_MAX_DECODE_SAMPLES];
     let mut encode_buf = [0u8; 1500];
     let mut tx_sequence: u64 = 0;
+    let mut frame_reader = MumbleFrameReader::new();
 
     // Local shadow maps for auto-join path resolution and sender name lookup
     let mut channels: BTreeMap<u32, MumbleChannel> = BTreeMap::new();
@@ -1522,19 +1779,17 @@ fn run_mumble_session(
         while let Ok(msg) = audio_rx.try_recv() {
             match msg {
                 OutboundAudioMsg::Frame(pcm) => {
-                    if pcm.len() == OPUS_FRAME_SAMPLES {
-                        if let Ok(encoded_len) =
-                            opus_encoder.encode(&pcm, OPUS_FRAME_SAMPLES, &mut encode_buf)
-                        {
-                            let pkt = encode_mumble_opus_packet(
-                                tx_sequence,
-                                &encode_buf[..encoded_len],
-                                false,
-                            );
-                            tx_sequence = tx_sequence.wrapping_add(2); // 20 ms = 2 x 10 ms ticks
-                            if let Err(e) = send_mumble_packet(&mut tls, MSG_UDP_TUNNEL, &pkt) {
-                                return Err(format!("Voice send failed: {}", e));
-                            }
+                    if let Ok(encoded_len) =
+                        opus_encoder.encode(&pcm, OPUS_FRAME_SAMPLES, &mut encode_buf)
+                    {
+                        let pkt = encode_mumble_opus_packet(
+                            tx_sequence,
+                            &encode_buf[..encoded_len],
+                            false,
+                        );
+                        tx_sequence = tx_sequence.wrapping_add(2); // 20 ms = 2 x 10 ms ticks
+                        if let Err(e) = send_mumble_packet(&mut tls, MSG_UDP_TUNNEL, &pkt) {
+                            return Err(format!("Voice send failed: {}", e));
                         }
                     }
                 }
@@ -1546,20 +1801,23 @@ fn run_mumble_session(
             }
         }
 
-        // Read 6-byte Mumble frame header
-        let mut hdr = [0u8; 6];
-        match tls.read_exact(&mut hdr) {
-            Ok(()) => {
-                let msg_type = u16::from_be_bytes([hdr[0], hdr[1]]);
-                let len = u32::from_be_bytes([hdr[2], hdr[3], hdr[4], hdr[5]]) as usize;
-                if len > 2_097_152 {
-                    return Err("Oversized Mumble frame received".to_string());
-                }
-                let mut payload = vec![0u8; len];
-                if len > 0 {
-                    tls.read_exact(&mut payload).map_err(|e| e.to_string())?;
-                }
+        // Track dynamic output device sample-rate changes from cpal stream restarts
+        let target_out_rate = controls.output_sample_rate.load(Ordering::Acquire).max(8_000);
+        if target_out_rate != current_out_rate {
+            current_out_rate = target_out_rate;
+            mixer.set_output_rate(current_out_rate);
+        }
 
+        // Flush mixed audio into the lock-free SPSC playback ring buffer
+        if mixer.has_pending_audio() && playback_ring.len() < (current_out_rate as usize / 10) {
+            let chunk = ((current_out_rate as usize) / 50).clamp(256, 2048); // ~20 ms at out_rate
+            mixer.pull_mixed(chunk, 1.0, &mut mix_scratch);
+            playback_ring.push_slice(&mix_scratch);
+        }
+
+        // Incrementally read Mumble 6-byte header + payload (preserves partial bytes on timeout)
+        match frame_reader.poll_frame(&mut tls)? {
+            Some((msg_type, payload)) => {
                 // Fast path: inbound voice packet (MSG_UDP_TUNNEL = 1)
                 if msg_type == MSG_UDP_TUNNEL {
                     if let Some(pkt) = decode_mumble_opus_packet(&payload) {
@@ -1595,8 +1853,11 @@ fn run_mumble_session(
                                 &mut decode_buf,
                             ) {
                                 if decoded_n > 0 {
-                                    if let Ok(mut m) = mixer.lock() {
-                                        m.push_speaker_pcm(pkt.session, &decode_buf[..decoded_n]);
+                                    mixer.push_speaker_pcm(pkt.session, &decode_buf[..decoded_n]);
+                                    if playback_ring.len() < (current_out_rate as usize / 10) {
+                                        let chunk = ((current_out_rate as usize) / 50).clamp(256, 2048);
+                                        mixer.pull_mixed(chunk, 1.0, &mut mix_scratch);
+                                        playback_ring.push_slice(&mix_scratch);
                                     }
                                 }
                             }
@@ -1623,11 +1884,17 @@ fn run_mumble_session(
                                 reason = String::from_utf8_lossy(&b).into_owned();
                             }
                         }
-                        return Err(if reason.is_empty() {
+                        let msg = if reason.is_empty() {
                             "Server rejected authentication".to_string()
                         } else {
                             format!("Rejected: {}", reason)
-                        });
+                        };
+                        crate::core::error_handler::log_diagnostic_error(
+                            crate::core::error_handler::AuraErrorCode::VoipAuthRejected,
+                            "run_mumble_session",
+                            &msg,
+                        );
+                        return Err(msg);
                     }
                     MSG_SERVER_SYNC => {
                         for (f, _, _, v) in fields {
@@ -1745,9 +2012,7 @@ fn run_mumble_session(
                                 user_names.remove(&sess);
                                 decoders.remove(&sess);
                                 speaking_timers.remove(&sess);
-                                if let Ok(mut m) = mixer.lock() {
-                                    m.remove_speaker(sess);
-                                }
+                                mixer.remove_speaker(sess);
                                 let _ = ev_tx.send(VoipEvent::UserRemoved(sess));
                             }
                         }
@@ -1776,10 +2041,7 @@ fn run_mumble_session(
                     _ => {}
                 }
             }
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut => {}
-            Err(e) => return Err(format!("Mumble connection closed: {}", e)),
+            None => {}
         }
     }
 }

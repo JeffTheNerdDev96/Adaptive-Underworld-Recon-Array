@@ -594,7 +594,6 @@ pub fn read_listener_from_log_header(path: &Path) -> Option<String> {
 
 struct TailedFile {
     path: PathBuf,
-    root_dir: PathBuf,
     channel: String,
     listener: Option<String>,
     is_local: bool,
@@ -602,6 +601,369 @@ struct TailedFile {
     offset: u64,
     last_activity: Instant,
     decoder: IncrementalLogDecoder,
+}
+
+/// Output of a single disk-polling pass from `IntelLogTailer`.
+pub struct IntelPollBatch {
+    pub new_location: Option<String>,
+    pub raw_reports: Vec<IntelReport>,
+    pub active_tailed_channels: Option<Vec<String>>,
+    pub discovered_characters: Vec<String>,
+    pub character_locations: Vec<(String, String)>,
+}
+
+/// Stateful filesystem scanner & file tailer for EVE Chatlogs and Gamelogs.
+/// Designed to run either on a background worker thread (in the desktop UI)
+/// or synchronously inside `IntelService::poll_logs` (in unit/integration tests).
+pub struct IntelLogTailer {
+    tailed_files: HashMap<PathBuf, TailedFile>,
+    last_scan: Option<Instant>,
+    last_config_sig: String,
+    discovered_characters: Vec<String>,
+    character_locations: HashMap<String, String>,
+}
+
+impl Default for IntelLogTailer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl IntelLogTailer {
+    pub fn new() -> Self {
+        Self {
+            tailed_files: HashMap::new(),
+            last_scan: None,
+            last_config_sig: String::new(),
+            discovered_characters: Vec::new(),
+            character_locations: HashMap::new(),
+        }
+    }
+
+    /// Perform one directory-scan (every 4s) and incremental file-tail pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn poll(
+        &mut self,
+        chatlogs_dir: &Path,
+        gamelogs_dir: &Path,
+        allowed_channels: &[String],
+        allow_local_as_intel: bool,
+        monitored_character: &str,
+        max_multibox_clients: usize,
+        pilot_system: &str,
+    ) -> IntelPollBatch {
+        let filter_char = monitored_character.trim();
+        let restrict_char = !filter_char.is_empty() && !filter_char.eq_ignore_ascii_case("Auto");
+
+        let config_sig = format!(
+            "{}|{}|{}|{}",
+            chatlogs_dir.display(),
+            gamelogs_dir.display(),
+            allowed_channels.join(","),
+            allow_local_as_intel
+        );
+        if self.last_config_sig != config_sig {
+            self.tailed_files.clear();
+            self.last_config_sig = config_sig;
+            self.last_scan = None;
+        }
+
+        let mut new_location: Option<String> = None;
+        let mut active_tailed_channels: Option<Vec<String>> = None;
+        let max_locals = max_multibox_clients.clamp(1, 32);
+
+        if restrict_char {
+            if let Some(known_sys) = self
+                .character_locations
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(filter_char))
+                .map(|(_, v)| v.clone())
+            {
+                if pilot_system != known_sys {
+                    new_location = Some(known_sys);
+                }
+            }
+        }
+
+        let needs_scan = self
+            .last_scan
+            .map(|t| t.elapsed() >= Duration::from_secs(4))
+            .unwrap_or(true);
+        if needs_scan {
+            self.last_scan = Some(Instant::now());
+            let mut active_names: Vec<String> = Vec::new();
+
+            // 1. Scan Chatlogs (Local + up to 20 matching intel channels)
+            if chatlogs_dir.is_dir() {
+                match fs::read_dir(chatlogs_dir) {
+                    Err(e) => {
+                        crate::core::error_handler::log_diagnostic_error(
+                            crate::core::error_handler::AuraErrorCode::LogDirInaccessible,
+                            "IntelLogTailer::poll(chatlogs)",
+                            &format!("{}: {}", chatlogs_dir.display(), e),
+                        );
+                    }
+                    Ok(entries) => {
+                    let mut candidates: Vec<(SystemTime, PathBuf, String)> = Vec::new();
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if path.extension().and_then(|e| e.to_str()) != Some("txt") {
+                            continue;
+                        }
+                        if let Ok(meta) = entry.metadata() {
+                            if let Ok(mtime) = meta.modified() {
+                                let ch = extract_channel_name(&path);
+                                candidates.push((mtime, path, ch));
+                            }
+                        }
+                    }
+                    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+
+                    let mut local_added = 0usize;
+                    let mut other_added = 0usize;
+                    for (_, path, ch) in candidates {
+                        let is_local = ch.eq_ignore_ascii_case("Local");
+                        if is_local {
+                            if local_added < max_locals * 2 {
+                                let (listener, init_loc) = read_header_metadata(&path);
+                                if let Some(ref pilot) = listener {
+                                    if !self
+                                        .discovered_characters
+                                        .iter()
+                                        .any(|c| c.eq_ignore_ascii_case(pilot))
+                                    {
+                                        self.discovered_characters.push(pilot.clone());
+                                    }
+                                    if let Some(ref loc) = init_loc {
+                                        self.character_locations
+                                            .entry(pilot.clone())
+                                            .or_insert_with(|| loc.clone());
+                                    }
+                                }
+                                if local_added < max_locals {
+                                    if !active_names.contains(&ch) {
+                                        active_names.push(ch.clone());
+                                    }
+                                    if !self.tailed_files.contains_key(&path) {
+                                        if let Some(loc) = init_loc {
+                                            let ok = !restrict_char
+                                                || listener
+                                                    .as_deref()
+                                                    .map(|p| p.eq_ignore_ascii_case(filter_char))
+                                                    .unwrap_or(true);
+                                            if ok {
+                                                new_location = Some(loc);
+                                            }
+                                        }
+                                        self.register_tailed_file(
+                                            path,
+                                            chatlogs_dir,
+                                            ch,
+                                            listener,
+                                            true,
+                                            false,
+                                        );
+                                    }
+                                    local_added += 1;
+                                }
+                            }
+                        } else if other_added < 20 {
+                            let matches_filter = allowed_channels.is_empty()
+                                || allowed_channels
+                                    .iter()
+                                    .any(|f| ch.to_lowercase().contains(&f.to_lowercase()));
+                            if matches_filter {
+                                if !active_names.contains(&ch) {
+                                    active_names.push(ch.clone());
+                                }
+                                if !self.tailed_files.contains_key(&path) {
+                                    self.register_tailed_file(
+                                        path,
+                                        chatlogs_dir,
+                                        ch,
+                                        None,
+                                        false,
+                                        false,
+                                    );
+                                }
+                                other_added += 1;
+                            }
+                        }
+                    }
+                    }
+                }
+            }
+
+            // 2. Scan Gamelogs (for `Jumping from X to Y` / `Connecting to X` location tracking)
+            if gamelogs_dir.is_dir() {
+                if let Ok(entries) = fs::read_dir(gamelogs_dir) {
+                    let mut gfiles: Vec<(SystemTime, PathBuf)> = Vec::new();
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if path.extension().and_then(|e| e.to_str()) != Some("txt") {
+                            continue;
+                        }
+                        if let Ok(meta) = entry.metadata() {
+                            if let Ok(mtime) = meta.modified() {
+                                gfiles.push((mtime, path));
+                            }
+                        }
+                    }
+                    gfiles.sort_by(|a, b| b.0.cmp(&a.0));
+                    for (_, path) in gfiles.into_iter().take(max_locals) {
+                        if !self.tailed_files.contains_key(&path) {
+                            let (listener, _) = read_header_metadata(&path);
+                            if let Some(ref pilot) = listener {
+                                if !self
+                                    .discovered_characters
+                                    .iter()
+                                    .any(|c| c.eq_ignore_ascii_case(pilot))
+                                {
+                                    self.discovered_characters.push(pilot.clone());
+                                }
+                            }
+                            self.register_tailed_file(
+                                path,
+                                gamelogs_dir,
+                                "Gamelog".to_string(),
+                                listener,
+                                false,
+                                true,
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Prune stale files untouched for > 2 hours
+            let now = Instant::now();
+            self.tailed_files
+                .retain(|_, tf| now.duration_since(tf.last_activity) < Duration::from_secs(7200));
+            active_tailed_channels = Some(active_names);
+        }
+
+        let mut raw_reports = Vec::new();
+        for tf in self.tailed_files.values_mut() {
+            // Path was canonicalized & verified under root_dir at registration time;
+            // only do a cheap symlink check here instead of calling fs::canonicalize() twice every 250ms.
+            let Ok(sym_meta) = fs::symlink_metadata(&tf.path) else {
+                continue;
+            };
+            if !sym_meta.is_file() || sym_meta.file_type().is_symlink() {
+                continue;
+            }
+            let Ok(mut file) = File::open(&tf.path) else {
+                continue;
+            };
+            let Ok(meta) = file.metadata() else {
+                continue;
+            };
+            let len = meta.len();
+            if len < tf.offset {
+                tf.offset = 0;
+                tf.decoder.reset();
+            }
+            if len == tf.offset {
+                continue;
+            }
+            if file.seek(SeekFrom::Start(tf.offset)).is_err() {
+                continue;
+            }
+            let to_read = (len - tf.offset).min(131_072) as usize;
+            let mut buf = vec![0u8; to_read];
+            if let Ok(n) = file.read(&mut buf) {
+                buf.truncate(n);
+                tf.offset += n as u64;
+                tf.last_activity = Instant::now();
+                let lines = tf.decoder.feed(&buf);
+                let char_matches = !restrict_char
+                    || tf
+                        .listener
+                        .as_deref()
+                        .map(|p| p.eq_ignore_ascii_case(filter_char))
+                        .unwrap_or(true);
+                let emit_intel = !tf.is_gamelog && (!tf.is_local || allow_local_as_intel);
+
+                for line in lines {
+                    if tf.is_local || tf.is_gamelog {
+                        if let Some((loc, _)) = parse_location_line(&line) {
+                            if let Some(ref pilot) = tf.listener {
+                                self.character_locations.insert(pilot.clone(), loc.clone());
+                            }
+                            if char_matches {
+                                new_location = Some(loc);
+                            }
+                        }
+                    }
+                    if emit_intel {
+                        if let Some(rep) = parse_intel_line(&line, &tf.channel, pilot_system) {
+                            raw_reports.push(rep);
+                        }
+                    }
+                }
+            }
+        }
+
+        IntelPollBatch {
+            new_location,
+            raw_reports,
+            active_tailed_channels,
+            discovered_characters: self.discovered_characters.clone(),
+            character_locations: self
+                .character_locations
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        }
+    }
+
+    fn register_tailed_file(
+        &mut self,
+        path: PathBuf,
+        root_dir: &Path,
+        channel: String,
+        listener: Option<String>,
+        is_local: bool,
+        is_gamelog: bool,
+    ) {
+        // Validate containment & symlink safety once at registration time
+        if !is_safe_log_file_under(&path, root_dir) {
+            crate::core::error_handler::log_diagnostic_error(
+                crate::core::error_handler::AuraErrorCode::LogPathBlocked,
+                "IntelLogTailer::register_tailed_file",
+                &format!("Blocked unsafe log path: {}", path.display()),
+            );
+            return;
+        }
+        let mut decoder = IncrementalLogDecoder::new();
+        let initial_offset = if let Ok(mut file) = File::open(&path) {
+            let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+            let desired = if !is_local && !is_gamelog {
+                len.saturating_sub(8192)
+            } else {
+                len
+            };
+            let (enc, aligned) = detect_file_encoding_and_align(&mut file, desired);
+            decoder.set_encoding(enc);
+            aligned
+        } else {
+            0
+        };
+
+        self.tailed_files.insert(
+            path.clone(),
+            TailedFile {
+                path,
+                channel,
+                listener,
+                is_local,
+                is_gamelog,
+                offset: initial_offset,
+                last_activity: Instant::now(),
+                decoder,
+            },
+        );
+    }
 }
 
 pub struct IntelService {
@@ -622,9 +984,7 @@ pub struct IntelService {
     pub monitoring_active: bool,
     pub last_alert_banner: Option<String>,
     pub discovered_characters: Vec<String>,
-    tailed_files: HashMap<PathBuf, TailedFile>,
-    last_scan: Instant,
-    last_config_sig: String,
+    tailer: IntelLogTailer,
 }
 
 impl Default for IntelService {
@@ -649,9 +1009,7 @@ impl IntelService {
             monitoring_active: false,
             last_alert_banner: None,
             discovered_characters: Vec::new(),
-            tailed_files: HashMap::new(),
-            last_scan: Instant::now() - Duration::from_secs(60),
-            last_config_sig: String::new(),
+            tailer: IntelLogTailer::new(),
         }
     }
 
@@ -843,8 +1201,47 @@ impl IntelService {
         )
     }
 
-    /// Poll EVE Chatlogs AND Gamelogs directories with full encoding alignment, startup
-    /// 8 KiB history bootstrap, truncation recovery, Local isolation, and per-character tracking.
+    /// Apply a batch produced by `IntelLogTailer` (either from a background worker
+    /// thread or synchronously via `poll_logs`) onto in-memory intel state.
+    pub fn apply_poll_batch(&mut self, batch: IntelPollBatch) -> (Option<String>, Vec<IntelReport>) {
+        for ch in batch.discovered_characters {
+            if !self
+                .discovered_characters
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(&ch))
+            {
+                self.discovered_characters.push(ch);
+            }
+        }
+        for (pilot, loc) in batch.character_locations {
+            self.character_locations.insert(pilot, loc);
+        }
+        if let Some(active) = batch.active_tailed_channels {
+            self.active_tailed_channels = active;
+        }
+        if let Some(ref loc) = batch.new_location {
+            self.pilot_location_known = true;
+            if self.pilot_system != *loc {
+                self.pilot_system = loc.clone();
+                self.recompute_hops();
+            }
+        }
+
+        let mut ingested = Vec::with_capacity(batch.raw_reports.len());
+        for mut rep in batch.raw_reports {
+            if rep.hops_from_pilot.is_none() && !self.pilot_system.is_empty() {
+                rep.hops_from_pilot =
+                    eve_map().hop_distance(&self.pilot_system, &rep.system_name, 15);
+            }
+            if self.ingest_report(rep.clone()) {
+                ingested.push(rep);
+            }
+        }
+
+        (batch.new_location, ingested)
+    }
+
+    /// Poll EVE Chatlogs AND Gamelogs directories synchronously (used by tests and CLI).
     pub fn poll_logs(
         &mut self,
         chatlogs_dir: &Path,
@@ -858,307 +1255,15 @@ impl IntelService {
         if !self.monitoring_active {
             return (None, Vec::new());
         }
-
-        let filter_char = monitored_character.trim();
-        let restrict_char = !filter_char.is_empty() && !filter_char.eq_ignore_ascii_case("Auto");
-
-        // Reset tailed state when directory or filter settings change
-        let config_sig = format!(
-            "{}|{}|{}|{}",
-            chatlogs_dir.display(),
-            gamelogs_dir.display(),
-            allowed_channels.join(","),
-            allow_local_as_intel
+        let batch = self.tailer.poll(
+            chatlogs_dir,
+            gamelogs_dir,
+            allowed_channels,
+            allow_local_as_intel,
+            monitored_character,
+            max_multibox_clients,
+            &self.pilot_system,
         );
-        if self.last_config_sig != config_sig {
-            self.tailed_files.clear();
-            self.active_tailed_channels.clear();
-            self.last_config_sig = config_sig;
-            self.last_scan = Instant::now() - Duration::from_secs(60);
-        }
-
-        let mut new_location: Option<String> = None;
-        let max_locals = max_multibox_clients.clamp(1, 32);
-
-        // If user switched to a specific character whose last location is already known, sync immediately
-        if restrict_char {
-            if let Some(known_sys) = self
-                .character_locations
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(filter_char))
-                .map(|(_, v)| v.clone())
-            {
-                if self.pilot_system != known_sys {
-                    new_location = Some(known_sys);
-                }
-            }
-        }
-
-        // Rescan directories every 4 seconds
-        if self.last_scan.elapsed() >= Duration::from_secs(4) {
-            self.last_scan = Instant::now();
-            let mut active_names: Vec<String> = Vec::new();
-
-            // 1. Scan Chatlogs (Local + up to 20 matching intel channels)
-            if chatlogs_dir.is_dir() {
-                if let Ok(entries) = fs::read_dir(chatlogs_dir) {
-                    let mut candidates: Vec<(SystemTime, PathBuf, String)> = Vec::new();
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if path.extension().and_then(|e| e.to_str()) != Some("txt") {
-                            continue;
-                        }
-                        if let Ok(meta) = entry.metadata() {
-                            if let Ok(mtime) = meta.modified() {
-                                let ch = extract_channel_name(&path);
-                                candidates.push((mtime, path, ch));
-                            }
-                        }
-                    }
-                    candidates.sort_by(|a, b| b.0.cmp(&a.0));
-
-                    let mut local_added = 0usize;
-                    let mut other_added = 0usize;
-                    for (_, path, ch) in candidates {
-                        let is_local = ch.eq_ignore_ascii_case("Local");
-                        if is_local {
-                            if local_added < max_locals * 2 {
-                                let (listener, init_loc) = read_header_metadata(&path);
-                                if let Some(ref pilot) = listener {
-                                    if !self
-                                        .discovered_characters
-                                        .iter()
-                                        .any(|c| c.eq_ignore_ascii_case(pilot))
-                                    {
-                                        self.discovered_characters.push(pilot.clone());
-                                    }
-                                    if let Some(ref loc) = init_loc {
-                                        self.character_locations
-                                            .entry(pilot.clone())
-                                            .or_insert_with(|| loc.clone());
-                                    }
-                                }
-                                if local_added < max_locals {
-                                    if !active_names.contains(&ch) {
-                                        active_names.push(ch.clone());
-                                    }
-                                    if !self.tailed_files.contains_key(&path) {
-                                        if let Some(loc) = init_loc {
-                                            let ok = !restrict_char
-                                                || listener
-                                                    .as_deref()
-                                                    .map(|p| p.eq_ignore_ascii_case(filter_char))
-                                                    .unwrap_or(true);
-                                            if ok {
-                                                new_location = Some(loc);
-                                            }
-                                        }
-                                        self.register_tailed_file(
-                                            path,
-                                            chatlogs_dir.to_path_buf(),
-                                            ch,
-                                            listener,
-                                            true,
-                                            false,
-                                        );
-                                    }
-                                    local_added += 1;
-                                }
-                            }
-                        } else if other_added < 20 {
-                            let matches_filter = allowed_channels.is_empty()
-                                || allowed_channels
-                                    .iter()
-                                    .any(|f| ch.to_lowercase().contains(&f.to_lowercase()));
-                            if matches_filter {
-                                if !active_names.contains(&ch) {
-                                    active_names.push(ch.clone());
-                                }
-                                if !self.tailed_files.contains_key(&path) {
-                                    self.register_tailed_file(
-                                        path,
-                                        chatlogs_dir.to_path_buf(),
-                                        ch,
-                                        None,
-                                        false,
-                                        false,
-                                    );
-                                }
-                                other_added += 1;
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 2. Scan Gamelogs (for `Jumping from X to Y` / `Connecting to X` location tracking)
-            if gamelogs_dir.is_dir() {
-                if let Ok(entries) = fs::read_dir(gamelogs_dir) {
-                    let mut gfiles: Vec<(SystemTime, PathBuf)> = Vec::new();
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if path.extension().and_then(|e| e.to_str()) != Some("txt") {
-                            continue;
-                        }
-                        if let Ok(meta) = entry.metadata() {
-                            if let Ok(mtime) = meta.modified() {
-                                gfiles.push((mtime, path));
-                            }
-                        }
-                    }
-                    gfiles.sort_by(|a, b| b.0.cmp(&a.0));
-                    for (_, path) in gfiles.into_iter().take(max_locals) {
-                        if !self.tailed_files.contains_key(&path) {
-                            let (listener, _) = read_header_metadata(&path);
-                            if let Some(ref pilot) = listener {
-                                if !self
-                                    .discovered_characters
-                                    .iter()
-                                    .any(|c| c.eq_ignore_ascii_case(pilot))
-                                {
-                                    self.discovered_characters.push(pilot.clone());
-                                }
-                            }
-                            self.register_tailed_file(
-                                path,
-                                gamelogs_dir.to_path_buf(),
-                                "Gamelog".to_string(),
-                                listener,
-                                false,
-                                true,
-                            );
-                        }
-                    }
-                }
-            }
-
-            // Prune stale files untouched for > 2 hours
-            let now = Instant::now();
-            self.tailed_files
-                .retain(|_, tf| now.duration_since(tf.last_activity) < Duration::from_secs(7200));
-            self.active_tailed_channels = active_names;
-        }
-
-        let mut new_reports = Vec::new();
-        for tf in self.tailed_files.values_mut() {
-            if !is_safe_log_file_under(&tf.path, &tf.root_dir) {
-                continue;
-            }
-            let Ok(mut file) = File::open(&tf.path) else {
-                continue;
-            };
-            let Ok(meta) = file.metadata() else {
-                continue;
-            };
-            let len = meta.len();
-            // Reset on file truncation / rotation
-            if len < tf.offset {
-                tf.offset = 0;
-                tf.decoder.reset();
-            }
-            if len == tf.offset {
-                continue;
-            }
-            if file.seek(SeekFrom::Start(tf.offset)).is_err() {
-                continue;
-            }
-            let to_read = (len - tf.offset).min(131_072) as usize;
-            let mut buf = vec![0u8; to_read];
-            if let Ok(n) = file.read(&mut buf) {
-                buf.truncate(n);
-                tf.offset += n as u64;
-                tf.last_activity = Instant::now();
-                let lines = tf.decoder.feed(&buf);
-                let char_matches = !restrict_char
-                    || tf
-                        .listener
-                        .as_deref()
-                        .map(|p| p.eq_ignore_ascii_case(filter_char))
-                        .unwrap_or(true);
-                let emit_intel = !tf.is_gamelog && (!tf.is_local || allow_local_as_intel);
-
-                for line in lines {
-                    if tf.is_local || tf.is_gamelog {
-                        if let Some((loc, _)) = parse_location_line(&line) {
-                            if let Some(ref pilot) = tf.listener {
-                                self.character_locations.insert(pilot.clone(), loc.clone());
-                            }
-                            if char_matches {
-                                new_location = Some(loc);
-                            }
-                        }
-                    }
-                    if emit_intel {
-                        if let Some(rep) = parse_intel_line(&line, &tf.channel, &self.pilot_system) {
-                            new_reports.push(rep);
-                        }
-                    }
-                }
-            }
-        }
-
-        if let Some(ref loc) = new_location {
-            self.pilot_location_known = true;
-            if self.pilot_system != *loc {
-                self.pilot_system = loc.clone();
-                self.recompute_hops();
-            }
-        }
-
-        let mut ingested = Vec::with_capacity(new_reports.len());
-        for mut rep in new_reports {
-            if rep.hops_from_pilot.is_none() && !self.pilot_system.is_empty() {
-                rep.hops_from_pilot =
-                    eve_map().hop_distance(&self.pilot_system, &rep.system_name, 15);
-            }
-            if self.ingest_report(rep.clone()) {
-                ingested.push(rep);
-            }
-        }
-
-        (new_location, ingested)
-    }
-
-    /// Open a newly discovered log file, detect its encoding, align its seek offset, and
-    /// bootstrap the last 8 KiB (up to 25 lines) for active intel channels.
-    fn register_tailed_file(
-        &mut self,
-        path: PathBuf,
-        root_dir: PathBuf,
-        channel: String,
-        listener: Option<String>,
-        is_local: bool,
-        is_gamelog: bool,
-    ) {
-        let mut decoder = IncrementalLogDecoder::new();
-        let initial_offset = if let Ok(mut file) = File::open(&path) {
-            let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-            // Bootstrap last 8 KiB on active intel channels; seek to EOF on Local/Gamelog
-            let desired = if !is_local && !is_gamelog {
-                len.saturating_sub(8192)
-            } else {
-                len
-            };
-            let (enc, aligned) = detect_file_encoding_and_align(&mut file, desired);
-            decoder.set_encoding(enc);
-            aligned
-        } else {
-            0
-        };
-
-        self.tailed_files.insert(
-            path.clone(),
-            TailedFile {
-                path,
-                root_dir,
-                channel,
-                listener,
-                is_local,
-                is_gamelog,
-                offset: initial_offset,
-                last_activity: Instant::now(),
-                decoder,
-            },
-        );
+        self.apply_poll_batch(batch)
     }
 }

@@ -327,11 +327,39 @@ fn dispatch_os_notification(title: &str, body: &str) {
     });
 }
 
-#[cfg(not(target_os = "windows"))]
-fn dispatch_os_notification(_title: &str, _body: &str) {
-    // Non-Windows platforms rely on pure-Rust in-app toast overlay, `cpal` synth
-    // chimes, and `egui::ViewportCommand::RequestUserAttention` (no shell-outs).
+#[cfg(target_os = "macos")]
+fn dispatch_os_notification(title: &str, body: &str) {
+    let sanitize = |s: &str| {
+        s.replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace(['\r', '\n'], " ")
+    };
+    let script = format!(
+        "display notification \"{}\" with title \"{}\"",
+        sanitize(body),
+        sanitize(title)
+    );
+    thread::spawn(move || {
+        let _ = std::process::Command::new("osascript")
+            .arg("-e")
+            .arg(script)
+            .status();
+    });
 }
+
+#[cfg(target_os = "linux")]
+fn dispatch_os_notification(title: &str, body: &str) {
+    let title_owned = title.replace(['\r', '\n'], " ");
+    let body_owned = body.replace(['\r', '\n'], " ");
+    thread::spawn(move || {
+        let _ = std::process::Command::new("notify-send")
+            .args(["--app-name=A.U.R.A.", "--", &title_owned, &body_owned])
+            .status();
+    });
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+fn dispatch_os_notification(_title: &str, _body: &str) {}
 
 // ============================================================================
 // Pure-Rust System Clipboard Reader (Windows Win32 CF_UNICODETEXT)
@@ -384,7 +412,35 @@ pub fn read_system_clipboard_text() -> Option<String> {
             result
         }
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("pbpaste").output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        if text.is_empty() { None } else { Some(text) }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let candidates: &[(&str, &[&str])] = &[
+            ("wl-paste", &["--no-newline"]),
+            ("xclip", &["-selection", "clipboard", "-o"]),
+            ("xsel", &["--clipboard", "--output"]),
+        ];
+        for (cmd, args) in candidates {
+            if let Ok(out) = std::process::Command::new(cmd).args(*args).output() {
+                if out.status.success() {
+                    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+                    if !text.is_empty() {
+                        return Some(text);
+                    }
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         None
     }
@@ -417,6 +473,124 @@ mod win_ptt {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod macos_ptt {
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventSourceKeyState(state_id: i32, key: u16) -> bool;
+        fn CGEventSourceButtonState(state_id: i32, button: u32) -> bool;
+    }
+
+    const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION: i32 = 0;
+
+    pub fn is_key_pressed(key_name: &str) -> bool {
+        unsafe {
+            match key_name {
+                "RightCtrl" => CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, 0x3E),
+                "LeftAlt" => CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, 0x3A),
+                "CapsLock" => CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, 0x39),
+                "V" => CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, 0x09),
+                "F13" => CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, 0x69),
+                "Mouse4 (XButton1)" => {
+                    CGEventSourceButtonState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, 3)
+                }
+                "Mouse5 (XButton2)" => {
+                    CGEventSourceButtonState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, 4)
+                }
+                _ => false,
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_ptt {
+    use core::ffi::{c_char, c_int, c_ulong, c_void};
+    use std::sync::{Mutex, OnceLock};
+
+    const RTLD_LAZY: c_int = 1;
+
+    unsafe extern "C" {
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+
+    type XOpenDisplayFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+    type XKeysymToKeycodeFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> u8;
+    type XQueryKeymapFn = unsafe extern "C" fn(*mut c_void, *mut u8) -> c_int;
+
+    struct X11Api {
+        display: *mut c_void,
+        keysym_to_keycode: XKeysymToKeycodeFn,
+        query_keymap: XQueryKeymapFn,
+    }
+
+    // SAFETY: Access to `X11Api` is serialized behind a `Mutex`.
+    unsafe impl Send for X11Api {}
+
+    fn x11_api() -> &'static Mutex<Option<X11Api>> {
+        static API: OnceLock<Mutex<Option<X11Api>>> = OnceLock::new();
+        API.get_or_init(|| {
+            let api = unsafe {
+                let handle = dlopen(c"libX11.so.6".as_ptr(), RTLD_LAZY);
+                if handle.is_null() {
+                    None
+                } else {
+                    let open_sym = dlsym(handle, c"XOpenDisplay".as_ptr());
+                    let k2k_sym = dlsym(handle, c"XKeysymToKeycode".as_ptr());
+                    let qkm_sym = dlsym(handle, c"XQueryKeymap".as_ptr());
+                    if open_sym.is_null() || k2k_sym.is_null() || qkm_sym.is_null() {
+                        None
+                    } else {
+                        let open_display: XOpenDisplayFn = core::mem::transmute(open_sym);
+                        let keysym_to_keycode: XKeysymToKeycodeFn = core::mem::transmute(k2k_sym);
+                        let query_keymap: XQueryKeymapFn = core::mem::transmute(qkm_sym);
+                        let display = open_display(core::ptr::null());
+                        if display.is_null() {
+                            None
+                        } else {
+                            Some(X11Api {
+                                display,
+                                keysym_to_keycode,
+                                query_keymap,
+                            })
+                        }
+                    }
+                }
+            };
+            Mutex::new(api)
+        })
+    }
+
+    pub fn is_key_pressed(key_name: &str) -> bool {
+        let keysym: c_ulong = match key_name {
+            "RightCtrl" => 0xFFE4, // XK_Control_R
+            "LeftAlt" => 0xFFE9,   // XK_Alt_L
+            "CapsLock" => 0xFFE5,  // XK_Caps_Lock
+            "V" => 0x0076,         // XK_v
+            "F13" => 0xFFCA,       // XK_F13
+            _ => return false,
+        };
+        let Ok(guard) = x11_api().lock() else {
+            return false;
+        };
+        let Some(ref api) = *guard else {
+            return false;
+        };
+        unsafe {
+            let kc = (api.keysym_to_keycode)(api.display, keysym);
+            if kc == 0 {
+                return false;
+            }
+            let mut keymap = [0u8; 32];
+            (api.query_keymap)(api.display, keymap.as_mut_ptr());
+            let byte_idx = (kc as usize) / 8;
+            let bit_mask = 1u8 << ((kc as usize) % 8);
+            byte_idx < 32 && (keymap[byte_idx] & bit_mask) != 0
+        }
+    }
+}
+
 /// Poll whether the configured global Push-to-Talk key is currently held down.
 pub fn is_global_ptt_key_pressed(key_name: &str) -> bool {
     #[cfg(target_os = "windows")]
@@ -433,7 +607,15 @@ pub fn is_global_ptt_key_pressed(key_name: &str) -> bool {
         };
         win_ptt::is_vk_pressed(vk)
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        macos_ptt::is_key_pressed(key_name)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_ptt::is_key_pressed(key_name)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         let _ = key_name;
         false

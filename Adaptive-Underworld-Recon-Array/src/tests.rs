@@ -569,3 +569,126 @@ fn test_full_feature_parity_alerts_wormhole_combat_map_dscan_comp() {
     assert_eq!(comp.hostile.recons_ewar, 1);
     assert!(!comp.primary_order.is_empty());
 }
+
+#[test]
+fn test_mumble_frame_reader_survives_split_segments_and_timeouts() {
+    use crate::subsystems::voip_mumble::{MumbleFrameReader, SpscAudioRing};
+    use std::io::{Error, ErrorKind, Read};
+
+    struct FragmentedReader {
+        chunks: std::collections::VecDeque<Result<Vec<u8>, ErrorKind>>,
+    }
+
+    impl Read for FragmentedReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.chunks.pop_front() {
+                Some(Ok(data)) => {
+                    let n = data.len().min(buf.len());
+                    buf[..n].copy_from_slice(&data[..n]);
+                    if n < data.len() {
+                        self.chunks.push_front(Ok(data[n..].to_vec()));
+                    }
+                    Ok(n)
+                }
+                Some(Err(k)) => Err(Error::new(k, "simulated timeout")),
+                None => Ok(0),
+            }
+        }
+    }
+
+    // Build two frames: type=5 len=4 payload="SYNC", type=11 len=0 payload=""
+    let mut frame1 = Vec::new();
+    frame1.extend_from_slice(&5u16.to_be_bytes());
+    frame1.extend_from_slice(&4u32.to_be_bytes());
+    frame1.extend_from_slice(b"SYNC");
+
+    let mut frame2 = Vec::new();
+    frame2.extend_from_slice(&11u16.to_be_bytes());
+    frame2.extend_from_slice(&0u32.to_be_bytes());
+
+    let mut stream = FragmentedReader {
+        chunks: std::collections::VecDeque::from(vec![
+            Ok(frame1[0..2].to_vec()),      // partial header
+            Err(ErrorKind::TimedOut),       // 10ms timeout mid-header
+            Ok(frame1[2..6].to_vec()),      // rest of header
+            Err(ErrorKind::WouldBlock),     // timeout before payload
+            Ok(frame1[6..8].to_vec()),      // partial payload
+            Err(ErrorKind::TimedOut),       // timeout mid-payload
+            Ok(frame1[8..10].to_vec()),     // rest of payload
+            Ok(frame2[0..3].to_vec()),      // next frame partial header
+            Err(ErrorKind::TimedOut),
+            Ok(frame2[3..6].to_vec()),      // zero-length frame complete
+        ]),
+    };
+
+    let mut fr = MumbleFrameReader::new();
+    assert_eq!(fr.poll_frame(&mut stream).unwrap(), None);
+    assert_eq!(fr.poll_frame(&mut stream).unwrap(), None);
+    assert_eq!(fr.poll_frame(&mut stream).unwrap(), None);
+    assert_eq!(
+        fr.poll_frame(&mut stream).unwrap(),
+        Some((5, b"SYNC".to_vec()))
+    );
+    assert_eq!(fr.poll_frame(&mut stream).unwrap(), None);
+    assert_eq!(fr.poll_frame(&mut stream).unwrap(), Some((11, Vec::new())));
+
+    // Lock-free SPSC audio ring buffer roundtrip & clear
+    let ring = SpscAudioRing::new(64);
+    assert_eq!(ring.push_slice(&[0.25, -0.5, 0.75]), 3);
+    assert_eq!(ring.pop(), Some(0.25));
+    assert_eq!(ring.pop(), Some(-0.5));
+    ring.request_clear();
+    assert_eq!(ring.pop(), None);
+}
+
+#[test]
+fn test_xmpp_utf8_stream_decoder_and_xml_parser_edge_cases() {
+    use crate::subsystems::xmpp_chat::{
+        extract_next_stanza, extract_xml_tag_body, Utf8StreamDecoder,
+    };
+
+    // 4-byte emoji + 2-byte Cyrillic split across chunk boundaries
+    let original = "<message from='fc@alliance.net/ops' type='groupchat'><body>🚀 Флот готов!</body></message>";
+    let bytes = original.as_bytes();
+    let mut dec = Utf8StreamDecoder::new();
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        dec.decode_chunk(chunk, &mut out);
+    }
+    assert_eq!(out, original, "Split multi-byte UTF-8 must reassemble without U+FFFD");
+
+    // Quotes containing '>', XML comments, CDATA, and namespaces
+    let mut xml_buf = String::from(
+        "<!-- comment with </message> --><jc:message xmlns:jc='jabber:client' from='a>b@c.net' type='chat'><body><![CDATA[Fleet > 50 & ready]]></body></jc:message>",
+    );
+    let (tag, stanza) = extract_next_stanza(&mut xml_buf).expect("extract stanza");
+    assert_eq!(tag, "message");
+    assert_eq!(
+        extract_xml_tag_body(&stanza, "body").as_deref(),
+        Some("Fleet > 50 & ready")
+    );
+}
+
+#[test]
+fn test_map_hydrate_from_config_and_bridge_preservation() {
+    use crate::core::config::AppConfig;
+    use crate::ui::tabs::map_tab::MapTabState;
+
+    let mut cfg = AppConfig::default();
+    cfg.current_system = "Jita".to_string();
+    cfg.map_max_hops = 2;
+    cfg.avoided_systems = vec!["Tama".to_string(), "Rancer".to_string()];
+    cfg.ansiblex_bridges = vec![("Jita".to_string(), "Perimeter".to_string())];
+
+    let mut map_ui = MapTabState::default();
+    map_ui.hydrate_from_config(&cfg);
+    assert_eq!(map_ui.avoid_csv, "Tama, Rancer");
+    assert_eq!(map_ui.max_hops, 2);
+
+    map_ui.focus_system_with_bridges("Jita", &cfg.ansiblex_bridges);
+    let sg = map_ui.subgraph.as_ref().expect("subgraph built");
+    assert!(
+        !sg.bridge_edges.is_empty(),
+        "focus_system_with_bridges must preserve configured Ansiblex bridges"
+    );
+}

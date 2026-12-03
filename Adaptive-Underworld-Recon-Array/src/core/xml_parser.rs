@@ -102,6 +102,22 @@ impl XmlElement {
         }
         None
     }
+
+    /// Find all descendants (depth-first) whose `local_name()` matches `local`.
+    pub fn find_all_descendants<'a>(&'a self, local: &str) -> Vec<&'a XmlElement> {
+        let mut out = Vec::new();
+        self.collect_descendants(local, &mut out);
+        out
+    }
+
+    fn collect_descendants<'a>(&'a self, local: &str, out: &mut Vec<&'a XmlElement>) {
+        for c in &self.children {
+            if c.local_name() == local {
+                out.push(c);
+            }
+            c.collect_descendants(local, out);
+        }
+    }
 }
 
 /// Returns `true` if `buf` contains forbidden DTD / entity declarations (`<!DOCTYPE` or `<!ENTITY`).
@@ -179,6 +195,31 @@ pub fn extract_next_stanza(buf: &mut String) -> Result<Option<String>, XmlError>
         if buf.starts_with("<!--") {
             if let Some(end) = buf.find("-->") {
                 buf.drain(..end + 3);
+                continue;
+            }
+            return Ok(None);
+        }
+        if buf.starts_with("<stream:stream") {
+            let bytes = buf.as_bytes();
+            let mut idx = 14usize;
+            let mut quote: Option<u8> = None;
+            let mut end = None;
+            while idx < bytes.len() {
+                let b = bytes[idx];
+                if let Some(q) = quote {
+                    if b == q {
+                        quote = None;
+                    }
+                } else if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                } else if b == b'>' {
+                    end = Some(idx);
+                    break;
+                }
+                idx += 1;
+            }
+            if let Some(end_idx) = end {
+                buf.drain(..=end_idx);
                 continue;
             }
             return Ok(None);

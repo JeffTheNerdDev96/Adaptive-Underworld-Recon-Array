@@ -26,12 +26,9 @@ pub struct SavedFitEntry {
 }
 
 fn saved_fits_path() -> PathBuf {
-    if let Some(proj) = directories::ProjectDirs::from("com", "JeffTheNerdDev96", "AURA") {
-        let dir = proj.config_dir();
-        let _ = std::fs::create_dir_all(dir);
-        return dir.join("aura_saved_fits.json");
-    }
-    PathBuf::from("aura_saved_fits.json")
+    let dir = crate::core::paths::config_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join("aura_saved_fits.json")
 }
 
 fn load_saved_fits() -> Vec<SavedFitEntry> {

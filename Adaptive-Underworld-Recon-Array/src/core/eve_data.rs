@@ -308,24 +308,22 @@ pub fn eve_data() -> &'static EveData {
 
 impl EveData {
     fn load_embedded() -> Self {
-        let ships: ShipsDataset =
-            serde_json::from_str(include_str!("../../data/ships.json"))
-                .expect("Failed to parse embedded data/ships.json");
-        let modules: ModulesDataset =
-            serde_json::from_str(include_str!("../../data/modules.json"))
-                .expect("Failed to parse embedded data/modules.json");
-        let market: MarketDataset =
-            serde_json::from_str(include_str!("../../data/market.json"))
-                .expect("Failed to parse embedded data/market.json");
-        let pi: PiDataset =
-            serde_json::from_str(include_str!("../../data/pi.json"))
-                .expect("Failed to parse embedded data/pi.json");
-        let wormhole: WormholeDataset =
-            serde_json::from_str(include_str!("../../data/wormhole.json"))
-                .expect("Failed to parse embedded data/wormhole.json");
-        let map_raw: EveMapRaw =
-            serde_json::from_str(include_str!("../../data/eve_map.json"))
-                .expect("Failed to parse embedded data/eve_map.json");
+        fn parse<T: serde::de::DeserializeOwned>(name: &str, raw: &str) -> T {
+            serde_json::from_str(raw).unwrap_or_else(|e| {
+                crate::core::error_handler::log_diagnostic_error(
+                    crate::core::error_handler::AuraErrorCode::SdeIntegrityError,
+                    name,
+                    &e.to_string(),
+                );
+                panic!("Failed to parse embedded {}: {}", name, e);
+            })
+        }
+        let ships: ShipsDataset = parse("data/ships.json", include_str!("../../data/ships.json"));
+        let modules: ModulesDataset = parse("data/modules.json", include_str!("../../data/modules.json"));
+        let market: MarketDataset = parse("data/market.json", include_str!("../../data/market.json"));
+        let pi: PiDataset = parse("data/pi.json", include_str!("../../data/pi.json"));
+        let wormhole: WormholeDataset = parse("data/wormhole.json", include_str!("../../data/wormhole.json"));
+        let map_raw: EveMapRaw = parse("data/eve_map.json", include_str!("../../data/eve_map.json"));
 
         let mut ship_lower_index = HashMap::with_capacity(ships.ship_database.len());
         let mut sorted_ship_names_desc: Vec<String> = Vec::with_capacity(ships.ship_database.len());

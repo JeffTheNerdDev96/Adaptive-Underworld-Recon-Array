@@ -15,9 +15,9 @@ use crate::core::alerts::{is_global_ptt_key_pressed, AlertManager, AlertTone, PT
 use crate::core::config::{AppConfig, ChannelFilterMode};
 use crate::core::events::{AppEvent, EventBus};
 use crate::core::version;
-use crate::subsystems::combat::CombatService;
+use crate::subsystems::combat::{CombatLogTailer, CombatPollBatch, CombatService};
 use crate::subsystems::fleet_comp::evaluate_matchup;
-use crate::subsystems::intel::{IntelService, ThreatLevel};
+use crate::subsystems::intel::{IntelLogTailer, IntelPollBatch, IntelService, ThreatLevel};
 use crate::subsystems::map::eve_map;
 use crate::subsystems::voip_mumble::{VoipConnectionState, VoipService};
 use crate::subsystems::xmpp_chat::{PingUrgency, XmppService};
@@ -34,8 +34,91 @@ use crate::ui::tabs::{
     xmpp_tab::{self, XmppTabState},
 };
 use crate::ui::theme;
+use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender};
 use egui::{CornerRadius, FontFamily, RichText, Stroke};
+use std::path::PathBuf;
+use std::thread;
 use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LogWorkerConfig {
+    intel_active: bool,
+    combat_active: bool,
+    chatlogs_dir: PathBuf,
+    gamelogs_dir: PathBuf,
+    allowed_channels: Vec<String>,
+    allow_local_intel: bool,
+    monitored_character: String,
+    max_multibox_clients: usize,
+    pilot_system: String,
+}
+
+enum LogWorkerCmd {
+    UpdateConfig(LogWorkerConfig),
+    Shutdown,
+}
+
+enum LogWorkerMsg {
+    Intel(IntelPollBatch),
+    Combat(CombatPollBatch),
+}
+
+fn spawn_log_monitor_worker(
+    initial_cfg: LogWorkerConfig,
+) -> (Sender<LogWorkerCmd>, Receiver<LogWorkerMsg>) {
+    let (cmd_tx, cmd_rx) = unbounded::<LogWorkerCmd>();
+    let (ev_tx, ev_rx) = unbounded::<LogWorkerMsg>();
+
+    thread::spawn(move || {
+        let mut cfg = initial_cfg;
+        let mut intel_tailer = IntelLogTailer::new();
+        let mut combat_tailer = CombatLogTailer::new();
+
+        loop {
+            match cmd_rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(LogWorkerCmd::UpdateConfig(new_cfg)) => {
+                    cfg = new_cfg;
+                    while let Ok(cmd) = cmd_rx.try_recv() {
+                        match cmd {
+                            LogWorkerCmd::UpdateConfig(c) => cfg = c,
+                            LogWorkerCmd::Shutdown => return,
+                        }
+                    }
+                }
+                Ok(LogWorkerCmd::Shutdown) | Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+
+            if cfg.intel_active {
+                let batch = intel_tailer.poll(
+                    &cfg.chatlogs_dir,
+                    &cfg.gamelogs_dir,
+                    &cfg.allowed_channels,
+                    cfg.allow_local_intel,
+                    &cfg.monitored_character,
+                    cfg.max_multibox_clients,
+                    &cfg.pilot_system,
+                );
+                if ev_tx.send(LogWorkerMsg::Intel(batch)).is_err() {
+                    return;
+                }
+            }
+
+            if cfg.combat_active {
+                let batch = combat_tailer.poll(
+                    &cfg.gamelogs_dir,
+                    &cfg.monitored_character,
+                    cfg.max_multibox_clients,
+                );
+                if ev_tx.send(LogWorkerMsg::Combat(batch)).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+
+    (cmd_tx, ev_rx)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
@@ -73,12 +156,43 @@ pub struct AuraApp {
     show_settings_modal: bool,
     show_credits_modal: bool,
     last_poll: Instant,
+    log_cmd_tx: Sender<LogWorkerCmd>,
+    log_ev_rx: Receiver<LogWorkerMsg>,
+    last_log_worker_cfg: LogWorkerConfig,
     cached_header_sys: String,
     cached_header_hull: String,
     cached_header_text: String,
 }
 
 impl AuraApp {
+    fn build_log_worker_config(
+        config: &AppConfig,
+        intel: &IntelService,
+        combat: &CombatService,
+    ) -> LogWorkerConfig {
+        LogWorkerConfig {
+            intel_active: intel.monitoring_active,
+            combat_active: combat.monitoring_active,
+            chatlogs_dir: config.chatlogs_dir(),
+            gamelogs_dir: config.gamelogs_dir(),
+            allowed_channels: config.effective_channel_keywords(),
+            allow_local_intel: matches!(
+                config.channel_filter_mode,
+                ChannelFilterMode::LocalOnly | ChannelFilterMode::AllChannels
+            ),
+            monitored_character: if (config.monitored_character.trim().is_empty()
+                || config.monitored_character.eq_ignore_ascii_case("Auto"))
+                && !config.pilot_name.trim().is_empty()
+            {
+                config.pilot_name.clone()
+            } else {
+                config.monitored_character.clone()
+            },
+            max_multibox_clients: config.max_multibox_clients,
+            pilot_system: intel.pilot_system.clone(),
+        }
+    }
+
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::apply_angel_cartel_theme(&cc.egui_ctx);
         let config = AppConfig::load();
@@ -88,15 +202,18 @@ impl AuraApp {
             config.alert_max_hops,
         );
         let mut map_ui = MapTabState::default();
-        if !config.current_system.is_empty() {
-            map_ui.max_hops = config.map_max_hops;
-            map_ui.center_system = config.current_system.clone();
-            map_ui.selected_system = config.current_system.clone();
-        }
+        map_ui.hydrate_from_config(&config);
+
+        let mut xmpp = XmppService::new();
+        xmpp.set_client_identity(&config.xmpp_resource, &config.xmpp_nickname);
 
         let mut voip = VoipService::new();
         voip.set_volumes(config.voip_input_gain_pct, config.voip_output_gain_pct);
         voip.set_tx_mode(config.voip_tx_mode, config.voip_vad_threshold);
+
+        let combat = CombatService::new();
+        let initial_log_cfg = Self::build_log_worker_config(&config, &intel, &combat);
+        let (log_cmd_tx, log_ev_rx) = spawn_log_monitor_worker(initial_log_cfg.clone());
 
         Self {
             active_tab: ActiveTab::Intel,
@@ -104,8 +221,8 @@ impl AuraApp {
             bus: EventBus::new(),
             alerts: AlertManager::new(),
             intel,
-            combat: CombatService::new(),
-            xmpp: XmppService::new(),
+            combat,
+            xmpp,
             voip,
             intel_ui: IntelTabState::default(),
             combat_ui: CombatTabState::default(),
@@ -120,6 +237,9 @@ impl AuraApp {
             show_settings_modal: false,
             show_credits_modal: false,
             last_poll: Instant::now(),
+            log_cmd_tx,
+            log_ev_rx,
+            last_log_worker_cfg: initial_log_cfg,
             cached_header_sys: String::new(),
             cached_header_hull: String::new(),
             cached_header_text: String::new(),
@@ -142,69 +262,74 @@ impl AuraApp {
 
         if self.last_poll.elapsed() >= Duration::from_millis(250) {
             self.last_poll = Instant::now();
-            let keywords = self.config.effective_channel_keywords();
-            let allow_local_intel = matches!(
-                self.config.channel_filter_mode,
-                ChannelFilterMode::LocalOnly | ChannelFilterMode::AllChannels
-            );
-            let (new_loc, new_intel) = self.intel.poll_logs(
-                &self.config.chatlogs_dir(),
-                &self.config.gamelogs_dir(),
-                &keywords,
-                allow_local_intel,
-                &self.config.monitored_character,
-                self.config.max_multibox_clients,
-            );
-            if let Some(loc) = new_loc {
-                self.config.current_system = loc.clone();
-                self.map_ui.focus_system(&loc);
-                if self.wh_ui.auto_track_local {
-                    let next_id = self
-                        .wh_ui
-                        .chain
-                        .track_pilot_jump(&loc, self.wh_ui.selected_node_id);
-                    self.wh_ui.selected_node_id = next_id;
-                }
+            let _ = self.intel.expire_old_threats();
+
+            // Push any config/monitoring changes to the background log worker thread
+            let cur_log_cfg =
+                Self::build_log_worker_config(&self.config, &self.intel, &self.combat);
+            if cur_log_cfg != self.last_log_worker_cfg {
+                let _ = self
+                    .log_cmd_tx
+                    .send(LogWorkerCmd::UpdateConfig(cur_log_cfg.clone()));
+                self.last_log_worker_cfg = cur_log_cfg;
             }
 
-            // Trigger Intel audio/desktop alerts respecting alert_min_level & alert_max_hops
+            // Drain non-blocking log batches produced on the background I/O thread
             let min_lvl = match self.config.alert_min_level.to_ascii_uppercase().as_str() {
                 "LOW" => ThreatLevel::Low,
                 "HIGH" => ThreatLevel::High,
                 "CRITICAL" => ThreatLevel::Critical,
                 _ => ThreatLevel::Elevated,
             };
-            for rep in new_intel {
-                if rep.is_clear || rep.threat_level < min_lvl {
-                    continue;
-                }
-                if let Some(hops) = rep.hops_from_pilot {
-                    if hops <= self.intel.alert_max_hops {
-                        let tone = if rep.threat_level >= ThreatLevel::High || rep.has_cyno {
-                            AlertTone::IntelCritical
-                        } else {
-                            AlertTone::IntelWarning
-                        };
-                        let msg_prefix: String = rep.raw_message.chars().take(80).collect();
-                        self.alerts.trigger(
-                            &format!("intel:{}|{}", rep.system_name, msg_prefix),
-                            format!("[{}] {} ({}j)", rep.threat_level.as_str(), rep.system_name, hops),
-                            rep.raw_message.clone(),
-                            tone,
-                            self.config.alert_debounce_sec,
-                            self.config.alert_sound_enabled,
-                            self.config.alert_volume_pct,
-                            self.config.desktop_alerts_enabled,
-                        );
+            while let Ok(msg) = self.log_ev_rx.try_recv() {
+                match msg {
+                    LogWorkerMsg::Intel(batch) => {
+                        let (new_loc, new_intel) = self.intel.apply_poll_batch(batch);
+                        if let Some(loc) = new_loc {
+                            self.config.current_system = loc.clone();
+                            self.map_ui
+                                .focus_system_with_bridges(&loc, &self.config.ansiblex_bridges);
+                            if self.wh_ui.auto_track_local {
+                                let next_id = self
+                                    .wh_ui
+                                    .chain
+                                    .track_pilot_jump(&loc, self.wh_ui.selected_node_id);
+                                self.wh_ui.selected_node_id = next_id;
+                            }
+                        }
+
+                        // Trigger Intel audio/desktop alerts respecting alert_min_level & alert_max_hops
+                        for rep in new_intel {
+                            if rep.is_clear || rep.threat_level < min_lvl {
+                                continue;
+                            }
+                            if let Some(hops) = rep.hops_from_pilot {
+                                if hops <= self.intel.alert_max_hops {
+                                    let tone = if rep.threat_level >= ThreatLevel::High || rep.has_cyno {
+                                        AlertTone::IntelCritical
+                                    } else {
+                                        AlertTone::IntelWarning
+                                    };
+                                    let msg_prefix: String = rep.raw_message.chars().take(80).collect();
+                                    self.alerts.trigger(
+                                        &format!("intel:{}|{}", rep.system_name, msg_prefix),
+                                        format!("[{}] {} ({}j)", rep.threat_level.as_str(), rep.system_name, hops),
+                                        rep.raw_message.clone(),
+                                        tone,
+                                        self.config.alert_debounce_sec,
+                                        self.config.alert_sound_enabled,
+                                        self.config.alert_volume_pct,
+                                        self.config.desktop_alerts_enabled,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    LogWorkerMsg::Combat(batch) => {
+                        self.combat.apply_poll_batch(batch);
                     }
                 }
             }
-
-            self.combat.poll_gamelogs(
-                &self.config.gamelogs_dir(),
-                &self.config.monitored_character,
-                self.config.max_multibox_clients,
-            );
 
             // Trigger XMPP broadcast ping alerts for CTA / StratOp / Formup
             for msg in self.xmpp.poll() {
@@ -233,7 +358,8 @@ impl AuraApp {
         for ev in self.bus.drain() {
             match ev {
                 AppEvent::FocusSystemOnMap { system_name } => {
-                    self.map_ui.focus_system(&system_name);
+                    self.map_ui
+                        .focus_system_with_bridges(&system_name, &self.config.ansiblex_bridges);
                     self.active_tab = ActiveTab::Map;
                 }
                 AppEvent::ImportEftToFitting { eft_text } => {
@@ -252,9 +378,65 @@ impl AuraApp {
                 }
                 AppEvent::PilotLocationChanged { system_name, .. } => {
                     self.intel.pilot_system = system_name.clone();
-                    self.map_ui.focus_system(&system_name);
+                    self.map_ui
+                        .focus_system_with_bridges(&system_name, &self.config.ansiblex_bridges);
                 }
-                _ => {}
+                AppEvent::IntelThreatDetected {
+                    system_name,
+                    threat_level,
+                    hops,
+                    summary,
+                } => {
+                    let hops_str = hops
+                        .map(|h| format!(" ({}j)", h))
+                        .unwrap_or_default();
+                    self.intel.last_alert_banner =
+                        Some(format!("[{}] {}{}: {}", threat_level, system_name, hops_str, summary));
+                }
+                AppEvent::XmppPingReceived {
+                    urgency,
+                    sender,
+                    body,
+                } => {
+                    self.alerts.trigger(
+                        &format!("ev:xmpp:{}:{}", urgency, sender),
+                        format!("XMPP [{}] — {}", urgency, sender),
+                        body,
+                        if urgency.eq_ignore_ascii_case("CTA") {
+                            AlertTone::XmppCta
+                        } else {
+                            AlertTone::XmppStratOp
+                        },
+                        self.config.alert_debounce_sec,
+                        self.config.alert_sound_enabled,
+                        self.config.alert_volume_pct,
+                        self.config.desktop_alerts_enabled,
+                    );
+                }
+                AppEvent::FittingCalculated {
+                    ship_name,
+                    fit_name,
+                    ..
+                } => {
+                    if !ship_name.is_empty() {
+                        self.cached_header_hull = format!("{} ({})", ship_name, fit_name);
+                        self.cached_header_text.clear();
+                    }
+                }
+                AppEvent::IntelStaleExpired { system_name } => {
+                    self.intel.active_threats.remove(&system_name);
+                }
+                AppEvent::StatusMessage(msg) => {
+                    self.alerts.toasts.push_front(crate::core::alerts::ToastBanner {
+                        title: "A.U.R.A. Status".to_string(),
+                        body: msg,
+                        is_critical: false,
+                        created_at: Instant::now(),
+                    });
+                    while self.alerts.toasts.len() > 4 {
+                        self.alerts.toasts.pop_back();
+                    }
+                }
             }
         }
     }
@@ -286,8 +468,9 @@ impl AuraApp {
 
 impl eframe::App for AuraApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        // Clean teardown: disconnect live comms sessions (wiping volatile credentials),
-        // stop audio capture/playback streams, and flush persistent settings.
+        // Clean teardown: stop background log worker, disconnect live comms sessions
+        // (wiping volatile credentials), stop audio capture/playback streams, and flush settings.
+        let _ = self.log_cmd_tx.send(LogWorkerCmd::Shutdown);
         self.xmpp.disconnect();
         self.voip.disconnect();
         let _ = self.config.save();
