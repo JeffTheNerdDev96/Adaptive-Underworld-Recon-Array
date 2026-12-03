@@ -9,9 +9,39 @@
 // SECURITY NOTICE: XMPP and Mumble credentials are NEVER stored here or written
 // to disk. They exist strictly in volatile memory for the active session only.
 
+use crate::core::paths;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
+
+/// Transmit gating mode for the built-in Mumble VOIP client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VoipTxMode {
+    /// Transmit only while Push-to-Talk button or global hotkey is held.
+    Ptt,
+    /// Voice Activity Detection: transmit automatically when mic RMS exceeds threshold.
+    Vad,
+    /// Open Microphone: continuously transmit whenever unmuted/undeafened.
+    OpenMic,
+}
+
+impl Default for VoipTxMode {
+    fn default() -> Self {
+        Self::Ptt
+    }
+}
+
+impl VoipTxMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Ptt => "Push-to-Talk (PTT)",
+            Self::Vad => "Voice Activity (VAD)",
+            Self::OpenMic => "Open Mic",
+        }
+    }
+
+    pub const ALL: [VoipTxMode; 3] = [Self::Ptt, Self::Vad, Self::OpenMic];
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChannelFilterMode {
@@ -75,6 +105,12 @@ pub struct AppConfig {
     pub avoided_systems: Vec<String>,
     pub ansiblex_bridges: Vec<(String, String)>,
     pub voip_ptt_key: String,
+    pub voip_tx_mode: VoipTxMode,
+    pub voip_vad_threshold: f32,
+    pub voip_input_gain_pct: u32,
+    pub voip_output_gain_pct: u32,
+    pub xmpp_resource: String,
+    pub xmpp_nickname: String,
     pub ui_scale: f32,
 }
 
@@ -88,7 +124,7 @@ impl Default for AppConfig {
             current_system: "Jita".to_string(),
             intel_channels: vec!["Intel".to_string(), "Local".to_string()],
             channel_filter_mode: ChannelFilterMode::IntelChannels,
-            custom_intel_channels: "imperium, delve, horde, frt, winter, init, brave, snuff, standing".to_string(),
+            custom_intel_channels: "imperium, delve, horde, frt, winter, init, brave, snuff, standing, dock, recon, defense, scout, pvp".to_string(),
             max_multibox_clients: 4,
             alert_max_hops: 5,
             alert_sound_enabled: true,
@@ -103,6 +139,12 @@ impl Default for AppConfig {
             avoided_systems: Vec::new(),
             ansiblex_bridges: Vec::new(),
             voip_ptt_key: "RightCtrl".to_string(),
+            voip_tx_mode: VoipTxMode::Ptt,
+            voip_vad_threshold: 0.06,
+            voip_input_gain_pct: 100,
+            voip_output_gain_pct: 100,
+            xmpp_resource: "AURA-Standard".to_string(),
+            xmpp_nickname: String::new(),
             ui_scale: 1.0,
         }
     }
@@ -111,24 +153,36 @@ impl Default for AppConfig {
 impl AppConfig {
     /// Resolve active channel keywords based on the selected `ChannelFilterMode`.
     pub fn effective_channel_keywords(&self) -> Vec<String> {
+        let default_intel = || {
+            vec![
+                "intel".to_string(),
+                "imperium".to_string(),
+                "delve".to_string(),
+                "horde".to_string(),
+                "frt".to_string(),
+                "winter".to_string(),
+                "init".to_string(),
+                "brave".to_string(),
+                "snuff".to_string(),
+                "standing".to_string(),
+                "dock".to_string(),
+                "recon".to_string(),
+                "defense".to_string(),
+                "scout".to_string(),
+                "pvp".to_string(),
+            ]
+        };
         match self.channel_filter_mode {
             ChannelFilterMode::AllChannels => Vec::new(),
             ChannelFilterMode::LocalOnly => vec!["local".to_string()],
-            ChannelFilterMode::AllianceOnly => vec!["alliance".to_string()],
+            ChannelFilterMode::AllianceOnly => {
+                let mut kws = default_intel();
+                kws.push("alliance".to_string());
+                kws
+            }
             ChannelFilterMode::CorpOnly => vec!["corp".to_string()],
             ChannelFilterMode::IntelChannels => {
-                let mut kws = vec![
-                    "intel".to_string(),
-                    "imperium".to_string(),
-                    "delve".to_string(),
-                    "horde".to_string(),
-                    "frt".to_string(),
-                    "winter".to_string(),
-                    "init".to_string(),
-                    "brave".to_string(),
-                    "snuff".to_string(),
-                    "standing".to_string(),
-                ];
+                let mut kws = default_intel();
                 for extra in self.custom_intel_channels.split(',') {
                     let t = extra.trim().to_lowercase();
                     if !t.is_empty() && !kws.contains(&t) {
@@ -148,12 +202,7 @@ impl AppConfig {
 }
 
 pub fn config_file_path() -> PathBuf {
-    if let Some(proj) = directories::ProjectDirs::from("com", "JeffTheNerdDev96", "AURA") {
-        let dir = proj.config_dir();
-        let _ = fs::create_dir_all(dir);
-        return dir.join("aura_config.json");
-    }
-    PathBuf::from("aura_config.json")
+    paths::config_file_path()
 }
 
 pub fn detect_eve_logs_dir() -> Option<String> {

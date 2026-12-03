@@ -456,18 +456,19 @@ impl EveData {
     }
 
     /// Exact-before-substring ore lookup so variants (e.g. Compressed Concentrated
-    /// Veldspar) are never shadowed by base ore names.
+    /// Veldspar or Batch Compressed Veldspar) are never shadowed by base ore names.
     pub fn lookup_ore(&self, query: &str) -> Option<(&str, &HashMap<String, f64>, bool)> {
         let q = query.trim();
         if q.is_empty() {
             return None;
         }
         let lower = q.to_lowercase();
-        let is_compressed = lower.starts_with("compressed ");
-        let base_query = if is_compressed {
-            lower.trim_start_matches("compressed ").trim()
+        let (is_compressed, base_query) = if let Some(rest) = lower.strip_prefix("batch compressed ") {
+            (true, rest.trim())
+        } else if let Some(rest) = lower.strip_prefix("compressed ") {
+            (true, rest.trim())
         } else {
-            lower.as_str()
+            (false, lower.as_str())
         };
 
         // 1. Exact match on full name (e.g. if compressed variant is explicitly in table)
@@ -520,5 +521,120 @@ impl EveData {
 
     pub fn sorted_ship_names_desc(&self) -> &[String] {
         &self.sorted_ship_names_desc
+    }
+
+    /// Return all 51 offline SDE ore names sorted alphabetically (for Reprocessing selector).
+    pub fn all_ore_names_sorted(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.market.ore_reprocessing_table.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    /// Estimate per-unit packaged/unpacked volume (m³) using ore tables, ship hull classes,
+    /// and EVE category heuristics (replaces flat `1.0 m³` fallback).
+    pub fn estimate_item_volume_m3(&self, name: &str, category_hint: Option<&str>) -> f64 {
+        let low = name.trim().to_ascii_lowercase();
+        let cat = category_hint.unwrap_or("").to_ascii_lowercase();
+
+        // 1. Minerals (0.01 m³)
+        if self.market.mineral_prices.keys().any(|m| m.eq_ignore_ascii_case(name.trim()))
+            || cat.contains("mineral")
+        {
+            return 0.01;
+        }
+
+        // 2. Ores (17 base ore volume classes; compressed is 1/100th volume)
+        let is_comp = low.starts_with("compressed ") || low.starts_with("batch compressed ");
+        let ore_vols: &[(&str, f64)] = &[
+            ("dark ochre", 8.0),
+            ("veldspar", 0.1),
+            ("scordite", 0.15),
+            ("pyroxeres", 0.3),
+            ("plagioclase", 0.35),
+            ("omber", 0.6),
+            ("kernite", 1.2),
+            ("jaspet", 2.0),
+            ("hemorphite", 3.0),
+            ("hedbergite", 3.0),
+            ("gneiss", 5.0),
+            ("ochre", 8.0),
+            ("spodumain", 16.0),
+            ("crokite", 16.0),
+            ("bistot", 16.0),
+            ("arkonor", 16.0),
+            ("mercoxit", 40.0),
+        ];
+        for &(k, v) in ore_vols {
+            if low.contains(k) {
+                return if is_comp { (v / 100.0).max(0.01) } else { v };
+            }
+        }
+
+        // 3. Ship hulls (packaged m³ by ship class)
+        if let Some((_, ship)) = self.lookup_ship(name) {
+            let cls = ship.ship_class.to_ascii_lowercase();
+            return if cls.contains("titan") || cls.contains("supercarrier") || cls.contains("dreadnought") || cls.contains("carrier") || cls.contains("force auxiliary") {
+                1_000_000.0
+            } else if cls.contains("freighter") {
+                1_000_000.0
+            } else if cls.contains("battleship") || cls.contains("marauder") || cls.contains("black ops") {
+                50_000.0
+            } else if cls.contains("industrial") || cls.contains("transport") || cls.contains("barge") || cls.contains("exhumer") {
+                20_000.0
+            } else if cls.contains("battlecruiser") || cls.contains("command ship") {
+                15_000.0
+            } else if cls.contains("cruiser") || cls.contains("recon") || cls.contains("logistics") {
+                10_000.0
+            } else if cls.contains("destroyer") || cls.contains("interdictor") {
+                5_000.0
+            } else {
+                2_500.0
+            };
+        }
+
+        // 4. Planetary Industry commodities
+        if self.pi.p4_recipes.contains_key(name.trim()) {
+            return *self.pi.tier_volumes_m3.get("P4").unwrap_or(&100.0);
+        }
+        if self.pi.p3_recipes.contains_key(name.trim()) {
+            return *self.pi.tier_volumes_m3.get("P3").unwrap_or(&6.0);
+        }
+        if self.pi.p2_recipes.contains_key(name.trim()) {
+            return *self.pi.tier_volumes_m3.get("P2").unwrap_or(&1.5);
+        }
+        if self.pi.p1_to_p0_map.contains_key(name.trim()) {
+            return *self.pi.tier_volumes_m3.get("P1").unwrap_or(&0.38);
+        }
+
+        // 5. Category / keyword heuristics (salvage, ammo, missiles, drones, modules)
+        if cat.contains("salvage") || low.contains("salvage") || low.contains("wrecked") || low.contains("melted") || low.contains("burned") {
+            return 0.01;
+        }
+        if cat.contains("missile") || low.contains("missile") || low.contains("torpedo") || low.contains("rocket") {
+            return 0.1;
+        }
+        if cat.contains("charge") || cat.contains("ammo") || low.contains("ammo") || low.contains("charge") || low.contains("crystal") || low.contains("script") {
+            return 0.05;
+        }
+        if cat.contains("drone") || self.lookup_module(name).is_some() || low.contains(" ii") || low.contains(" i") {
+            return 5.0;
+        }
+        1.0
+    }
+
+    /// Optional tier-based fallback price estimate for items absent from the offline SDE price index.
+    pub fn estimate_tier_fallback_price(name: &str) -> f64 {
+        let low = name.to_ascii_lowercase();
+        if low.contains("estamel") || low.contains("tobias") || low.contains("chelm") || low.contains("cormack") || low.contains("hakim") || low.contains("setele") || low.contains("draclira") || low.contains("ahremen") || low.contains("officer") {
+            2_500_000_000.0
+        } else if low.contains("a-type") || low.contains("b-type") || low.contains("c-type") || low.contains("x-type") || low.contains("gisti") || low.contains("pithi") || low.contains("corpi") || low.contains("centi") || low.contains("coreli") {
+            180_000_000.0
+        } else if low.contains("federation navy") || low.contains("caldari navy") || low.contains("imperial navy") || low.contains("republic fleet") || low.contains("domination") || low.contains("dread guristas") || low.contains("dark blood") || low.contains("shadow serpentis") || low.contains("true sansha") {
+            45_000_000.0
+        } else if low.ends_with(" ii") {
+            2_500_000.0
+        } else {
+            100_000.0
+        }
     }
 }

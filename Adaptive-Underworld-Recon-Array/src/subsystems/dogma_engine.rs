@@ -59,6 +59,7 @@ pub const ATTR_MAX_VELOCITY: i32 = 37;
 pub const ATTR_CPU_OUTPUT: i32 = 48;
 pub const ATTR_CPU: i32 = 50;
 pub const ATTR_SPEED: i32 = 51;
+pub const ATTR_MAX_RANGE: i32 = 54;
 pub const ATTR_RECHARGE_RATE: i32 = 55;
 pub const ATTR_DAMAGE_MULT: i32 = 64;
 pub const ATTR_CAP_BONUS: i32 = 67;
@@ -78,6 +79,8 @@ pub const ATTR_EXP_DMG: i32 = 116;
 pub const ATTR_KIN_DMG: i32 = 117;
 pub const ATTR_THM_DMG: i32 = 118;
 pub const ATTR_CHARGE_SIZE: i32 = 128;
+pub const ATTR_FALLOFF: i32 = 158;
+pub const ATTR_TRACKING_SPEED: i32 = 160;
 pub const ATTR_MAX_LOCKED_TARGETS: i32 = 192;
 pub const ATTR_SCAN_RADAR: i32 = 208;
 pub const ATTR_SCAN_LADAR: i32 = 209;
@@ -95,6 +98,7 @@ pub const ATTR_SHIELD_EXP_RES: i32 = 272;
 pub const ATTR_SHIELD_KIN_RES: i32 = 273;
 pub const ATTR_SHIELD_THM_RES: i32 = 274;
 pub const ATTR_SKILL_LEVEL: i32 = 280;
+pub const ATTR_EXPLOSION_DELAY: i32 = 281;
 pub const ATTR_DRONE_CAPACITY: i32 = 283;
 pub const ATTR_SHIELD_RECHARGE_RATE: i32 = 479;
 pub const ATTR_CAP_CAPACITY: i32 = 482;
@@ -448,10 +452,31 @@ pub struct EngineModuleInput {
 pub struct EngineDroneInput {
     pub name: String,
     pub qty: usize,
+    pub active: Option<usize>,
+}
+
+/// Per-module Dogma-evaluated telemetry (CPU/PG/Cal/Cap/Range/Tracking/DPS).
+#[derive(Debug, Clone, Default)]
+pub struct ModuleDogmaSummary {
+    pub name: String,
+    pub slot: String,
+    pub state: String,
+    pub cpu: f64,
+    pub pg: f64,
+    pub cal: f64,
+    pub cap_need: f64,
+    pub duration_s: f64,
+    pub dps: f64,
+    pub volley: f64,
+    pub optimal_km: f64,
+    pub falloff_km: f64,
+    pub tracking: f64,
+    pub missile_range_km: f64,
 }
 
 #[derive(Debug, Clone)]
 struct Entity {
+    #[allow(dead_code)]
     uid: usize,
     type_id: i32,
     category_id: i32,
@@ -502,6 +527,7 @@ pub struct DogmaFitResult {
     pub hull_ehp: f64,
     pub total_ehp: f64,
     pub lowest_ehp: f64,
+    pub passive_shield_hps: f64,
     pub passive_shield_ehps: f64,
     pub active_shield_hps: f64,
     pub active_shield_ehps: f64,
@@ -516,12 +542,17 @@ pub struct DogmaFitResult {
     pub cap_stable: bool,
     pub cap_stable_pct: f64,
     pub cap_lasts_seconds: Option<f64>,
+    pub cap_events: Vec<(f64, f64)>,
     pub turret_dps: f64,
     pub missile_dps: f64,
     pub drone_dps: f64,
     pub total_dps: f64,
+    pub turret_volley: f64,
+    pub missile_volley: f64,
+    pub drone_volley: f64,
     pub alpha_volley: f64,
     pub active_drones_count: usize,
+    pub active_drones: Vec<(String, usize)>,
     pub drone_bw_used: f64,
     pub drone_bw_max: f64,
     pub drone_bay_used: f64,
@@ -536,6 +567,7 @@ pub struct DogmaFitResult {
     pub max_locked_targets: usize,
     pub sensor_type: String,
     pub sensor_strength: f64,
+    pub modules: Vec<ModuleDogmaSummary>,
     pub warnings: Vec<String>,
 }
 
@@ -777,11 +809,103 @@ impl<'a> EngineRuntime<'a> {
     }
 }
 
+/// Closed-form event-driven EVE capacitor simulation usable both inside Dogma evaluation
+/// and when re-simulating under Wormhole weather (Pulsar / Cataclysmic Variable).
+pub fn simulate_capacitor(
+    cap_capacity: f64,
+    cap_recharge_s: f64,
+    cap_events: &[(f64, f64)],
+) -> (bool, f64, Option<f64>) {
+    if cap_capacity <= 0.0 || cap_events.is_empty() {
+        return (true, 100.0, None);
+    }
+    let mut heap = BinaryHeap::new();
+    for (idx, &(period, drain)) in cap_events.iter().enumerate() {
+        heap.push(CapEvent {
+            time: 0.0,
+            idx,
+            period,
+            drain,
+        });
+    }
+    let mut cap = cap_capacity;
+    let mut t_cur = 0.0;
+    let t_limit = 7200.0;
+    let mut min_cap_seen = cap_capacity;
+    let mut min_cap_after = cap_capacity;
+    let mut depleted_at: Option<f64> = None;
+    let mut steps = 0usize;
+
+    while let Some(ev) = heap.pop() {
+        if ev.time > t_limit || steps >= 100_000 {
+            break;
+        }
+        let dt = ev.time - t_cur;
+        if dt > 0.0 {
+            let u = (cap / cap_capacity).max(0.0).sqrt();
+            let u_new = 1.0 + (u - 1.0) * (-5.0 * dt / cap_recharge_s.max(0.1)).exp();
+            cap = cap_capacity * u_new * u_new;
+            t_cur = ev.time;
+        }
+        cap = (cap - ev.drain).min(cap_capacity);
+        if cap < 0.0 {
+            depleted_at = Some(t_cur);
+            break;
+        }
+        if cap < min_cap_seen {
+            min_cap_seen = cap;
+        }
+        if t_cur >= 600.0 && cap < min_cap_after {
+            min_cap_after = cap;
+        }
+        heap.push(CapEvent {
+            time: ev.time + ev.period,
+            idx: ev.idx,
+            period: ev.period,
+            drain: ev.drain,
+        });
+        steps += 1;
+    }
+
+    if let Some(dep) = depleted_at {
+        (false, 0.0, Some(dep))
+    } else {
+        let eq = if t_cur >= 600.0 {
+            (min_cap_after / cap_capacity) * 100.0
+        } else {
+            (min_cap_seen / cap_capacity) * 100.0
+        };
+        (true, eq.clamp(0.0, 100.0), None)
+    }
+}
+
 pub fn evaluate_dogma_fit(
     hull_name: &str,
     modules: &[EngineModuleInput],
     drones: &[EngineDroneInput],
     skill_level: u8,
+) -> DogmaFitResult {
+    evaluate_dogma_fit_full(
+        hull_name,
+        modules,
+        drones,
+        &[],
+        &[],
+        skill_level,
+        &HashMap::new(),
+    )
+}
+
+/// Full SDE Dogma evaluation supporting real `CAT_IMPLANT` implants & boosters,
+/// per-skill level overrides, per-drone active counts, and per-module range/tracking.
+pub fn evaluate_dogma_fit_full(
+    hull_name: &str,
+    modules: &[EngineModuleInput],
+    drones: &[EngineDroneInput],
+    implants: &[String],
+    boosters: &[String],
+    skill_level: u8,
+    skill_overrides: &HashMap<String, u8>,
 ) -> DogmaFitResult {
     let sde = dogma_sde();
     let Some(ship_type) = sde.resolve_type(hull_name, Some(CAT_SHIP)) else {
@@ -840,13 +964,18 @@ pub fn evaluate_dogma_fit(
         other_uid: None,
     });
 
-    // Skills (all published EVE skills from SDE)
+    // Skills (all published EVE skills from SDE, honoring per-skill overrides)
     let clamped_lvl = skill_level.min(5) as f64;
     let skill_start = entities.len();
     for &sid in &sde.skill_ids {
         if let Some(st) = sde.types.get(&sid) {
             let mut s_attrs = st.attrs.clone();
-            s_attrs.insert(ATTR_SKILL_LEVEL, clamped_lvl);
+            let eff_lvl = skill_overrides
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(&st.name))
+                .map(|(_, &v)| v.min(5) as f64)
+                .unwrap_or(clamped_lvl);
+            s_attrs.insert(ATTR_SKILL_LEVEL, eff_lvl);
             let uid = entities.len();
             entities.push(Entity {
                 uid,
@@ -863,6 +992,27 @@ pub fn evaluate_dogma_fit(
         }
     }
     let skill_end = entities.len();
+
+    // Real SDE Implants & Combat Boosters (`CAT_IMPLANT`, category 20)
+    let mut implant_uids: Vec<usize> = Vec::new();
+    for imp_name in implants.iter().chain(boosters.iter()) {
+        if let Some(it) = sde.resolve_type(imp_name, Some(CAT_IMPLANT)) {
+            let uid = entities.len();
+            entities.push(Entity {
+                uid,
+                type_id: it.type_id,
+                category_id: it.category_id,
+                group_id: it.group_id,
+                volume: it.volume,
+                base_attrs: it.attrs.clone(),
+                effects: it.effects.clone(),
+                required_skills: Vec::new(),
+                state: ModState::Passive,
+                other_uid: None,
+            });
+            implant_uids.push(uid);
+        }
+    }
 
     // Fitted modules, rigs, subsystems + charges
     let mut module_uids: Vec<usize> = Vec::with_capacity(modules.len());
@@ -978,11 +1128,19 @@ pub fn evaluate_dogma_fit(
         computing: HashSet::new(),
     };
 
-    // Register effects for all entities (skills, ship, modules, charges, drones)
-    let mut reg_uids = Vec::with_capacity((skill_end - skill_start) + 1 + module_uids.len() + charge_uids.len() + drone_uids.len());
+    // Register effects for all entities (skills, implants/boosters, ship, modules, charges, drones)
+    let mut reg_uids = Vec::with_capacity(
+        (skill_end - skill_start)
+            + implant_uids.len()
+            + 1
+            + module_uids.len()
+            + charge_uids.len()
+            + drone_uids.len(),
+    );
     for u in skill_start..skill_end {
         reg_uids.push(u);
     }
+    reg_uids.extend_from_slice(&implant_uids);
     reg_uids.push(ship_uid);
     reg_uids.extend_from_slice(&module_uids);
     reg_uids.extend_from_slice(&charge_uids);
@@ -1249,41 +1407,92 @@ pub fn evaluate_dogma_fit(
     let active_armor_ehps = active_armor_hps / ar_avg_res.max(0.0001);
     let total_tank_ehps = passive_shield_ehps + active_shield_ehps + active_armor_ehps;
 
-    // --- Offense: Turrets & Missiles ---
+    // --- Offense: Turrets, Missiles & Per-Module Dogma Breakdown ---
     let mut turret_dps = 0.0;
     let mut missile_dps = 0.0;
+    let mut turret_volley = 0.0;
+    let mut missile_volley = 0.0;
     let mut alpha_volley = 0.0;
     let missile_mult = rt.get_attr(char_uid, ATTR_MISSILE_DMG_MULT);
     let missile_mult = if missile_mult > 0.0 { missile_mult } else { 1.0 };
+    let mut module_summaries: Vec<ModuleDogmaSummary> = Vec::with_capacity(module_uids.len());
 
     for &mu in &module_uids {
-        if !matches!(rt.entities[mu].state, ModState::Active | ModState::Overheated) {
-            continue;
-        }
-        let Some(cu) = rt.entities[mu].other_uid else {
-            continue;
+        let tid = rt.entities[mu].type_id;
+        let state = rt.entities[mu].state;
+        let active = matches!(state, ModState::Active | ModState::Overheated);
+        let (mod_name, slot_str) = sde
+            .types
+            .get(&tid)
+            .map(|mt| (mt.name.clone(), sde.slot_type(mt).unwrap_or("Other").to_string()))
+            .unwrap_or_else(|| ("Unknown".to_string(), "Other".to_string()));
+
+        let m_cpu = if state == ModState::Offline { 0.0 } else { rt.get_attr(mu, ATTR_CPU) };
+        let m_pg = if state == ModState::Offline { 0.0 } else { rt.get_attr(mu, ATTR_POWER) };
+        let m_cal = rt.get_attr(mu, ATTR_UPGRADE_COST);
+        let m_cap = rt.get_attr(mu, ATTR_CAP_NEED);
+        let dur_ms = {
+            let d = rt.get_attr(mu, ATTR_DURATION);
+            if d > 0.0 { d } else { rt.get_attr(mu, ATTR_SPEED) }
         };
-        let dmg_sum = rt.get_attr(cu, ATTR_EM_DMG)
-            + rt.get_attr(cu, ATTR_THM_DMG)
-            + rt.get_attr(cu, ATTR_KIN_DMG)
-            + rt.get_attr(cu, ATTR_EXP_DMG);
-        let cycle_s = rt.get_attr(mu, ATTR_SPEED) / 1000.0;
-        if dmg_sum > 0.0 && cycle_s > 0.0 {
-            let tid = rt.entities[mu].type_id;
-            if let Some(mt) = sde.types.get(&tid) {
-                if sde.is_turret(mt) {
-                    let dm = rt.get_attr(mu, ATTR_DAMAGE_MULT);
-                    let dm = if dm > 0.0 { dm } else { 1.0 };
-                    let volley = dmg_sum * dm;
-                    alpha_volley += volley;
-                    turret_dps += volley / cycle_s;
-                } else if sde.is_launcher(mt) {
-                    let volley = dmg_sum * missile_mult;
-                    alpha_volley += volley;
-                    missile_dps += volley / cycle_s;
+        let duration_s = dur_ms / 1000.0;
+        let optimal_km = rt.get_attr(mu, ATTR_MAX_RANGE) / 1000.0;
+        let falloff_km = rt.get_attr(mu, ATTR_FALLOFF) / 1000.0;
+        let tracking = rt.get_attr(mu, ATTR_TRACKING_SPEED);
+        let mut missile_range_km = 0.0;
+        let mut m_dps = 0.0;
+        let mut m_volley = 0.0;
+
+        if active {
+            if let Some(cu) = rt.entities[mu].other_uid {
+                let dmg_sum = rt.get_attr(cu, ATTR_EM_DMG)
+                    + rt.get_attr(cu, ATTR_THM_DMG)
+                    + rt.get_attr(cu, ATTR_KIN_DMG)
+                    + rt.get_attr(cu, ATTR_EXP_DMG);
+                let cycle_s = rt.get_attr(mu, ATTR_SPEED) / 1000.0;
+                if let Some(mt) = sde.types.get(&tid) {
+                    if sde.is_turret(mt) && dmg_sum > 0.0 && cycle_s > 0.0 {
+                        let dm = rt.get_attr(mu, ATTR_DAMAGE_MULT);
+                        let dm = if dm > 0.0 { dm } else { 1.0 };
+                        m_volley = dmg_sum * dm;
+                        m_dps = m_volley / cycle_s;
+                        turret_volley += m_volley;
+                        alpha_volley += m_volley;
+                        turret_dps += m_dps;
+                    } else if sde.is_launcher(mt) {
+                        let m_vel = rt.get_attr(cu, ATTR_MAX_VELOCITY);
+                        let m_delay_ms = rt.get_attr(cu, ATTR_EXPLOSION_DELAY);
+                        if m_vel > 0.0 && m_delay_ms > 0.0 {
+                            missile_range_km = (m_vel * (m_delay_ms / 1000.0)) / 1000.0;
+                        }
+                        if dmg_sum > 0.0 && cycle_s > 0.0 {
+                            m_volley = dmg_sum * missile_mult;
+                            m_dps = m_volley / cycle_s;
+                            missile_volley += m_volley;
+                            alpha_volley += m_volley;
+                            missile_dps += m_dps;
+                        }
+                    }
                 }
             }
         }
+
+        module_summaries.push(ModuleDogmaSummary {
+            name: mod_name,
+            slot: slot_str,
+            state: format!("{:?}", state),
+            cpu: m_cpu,
+            pg: m_pg,
+            cal: m_cal,
+            cap_need: m_cap,
+            duration_s,
+            dps: m_dps,
+            volley: m_volley,
+            optimal_km,
+            falloff_km,
+            tracking,
+            missile_range_km,
+        });
     }
 
     // --- Offense: Drones ---
@@ -1296,12 +1505,19 @@ pub fn evaluate_dogma_fit(
     let mut drone_bw_used = 0.0;
     let mut drone_bay_used = 0.0;
     let mut active_drones_count = 0usize;
+    let mut active_drones: Vec<(String, usize)> = Vec::new();
     let mut drone_dps = 0.0;
+    let mut drone_volley = 0.0;
 
-    for &(du, qty) in &drone_uids {
+    for (idx, &(du, qty)) in drone_uids.iter().enumerate() {
         let vol = rt.entities[du].volume;
         let bw = rt.get_attr(du, ATTR_DRONE_BANDWIDTH_USED);
         drone_bay_used += vol * qty as f64;
+        let desired_active = drones
+            .get(idx)
+            .and_then(|d| d.active)
+            .unwrap_or(qty)
+            .min(qty);
 
         let dmg_sum = rt.get_attr(du, ATTR_EM_DMG)
             + rt.get_attr(du, ATTR_THM_DMG)
@@ -1313,13 +1529,24 @@ pub fn evaluate_dogma_fit(
         let per_volley = dmg_sum * dm;
         let per_dps = if dmg_sum > 0.0 { per_volley / cycle_s } else { 0.0 };
 
-        for _ in 0..qty {
+        let mut launched = 0usize;
+        for _ in 0..desired_active {
             if active_drones_count < max_active_drones && (drone_bw_used + bw) <= drone_bw_max + 0.01 {
                 active_drones_count += 1;
+                launched += 1;
                 drone_bw_used += bw;
                 drone_dps += per_dps;
+                drone_volley += per_volley;
                 alpha_volley += per_volley;
             }
+        }
+        if launched > 0 {
+            let dname = sde
+                .types
+                .get(&rt.entities[du].type_id)
+                .map(|t| t.name.clone())
+                .unwrap_or_else(|| "Drone".to_string());
+            active_drones.push((dname, launched));
         }
     }
     let total_dps = turret_dps + missile_dps + drone_dps;
@@ -1389,69 +1616,8 @@ pub fn evaluate_dogma_fit(
         }
     }
 
-    let (cap_stable, cap_stable_pct, cap_lasts_seconds) = if cap_capacity <= 0.0 || cap_events.is_empty() {
-        (true, 100.0, None)
-    } else {
-        let mut heap = BinaryHeap::new();
-        for (idx, &(period, drain)) in cap_events.iter().enumerate() {
-            heap.push(CapEvent {
-                time: 0.0,
-                idx,
-                period,
-                drain,
-            });
-        }
-        let mut cap = cap_capacity;
-        let mut t_cur = 0.0;
-        let t_limit = 7200.0;
-        let mut min_cap_seen = cap_capacity;
-        let mut min_cap_after = cap_capacity;
-        let mut depleted_at: Option<f64> = None;
-        let mut steps = 0usize;
-
-        while let Some(ev) = heap.pop() {
-            if ev.time > t_limit || steps >= 100_000 {
-                break;
-            }
-            let dt = ev.time - t_cur;
-            if dt > 0.0 {
-                // Closed-form EVE capacitor recharge over dt
-                let u = (cap / cap_capacity).max(0.0).sqrt();
-                let u_new = 1.0 + (u - 1.0) * (-5.0 * dt / cap_recharge_s).exp();
-                cap = cap_capacity * u_new * u_new;
-                t_cur = ev.time;
-            }
-            cap = (cap - ev.drain).min(cap_capacity);
-            if cap < 0.0 {
-                depleted_at = Some(t_cur);
-                break;
-            }
-            if cap < min_cap_seen {
-                min_cap_seen = cap;
-            }
-            if t_cur >= 600.0 && cap < min_cap_after {
-                min_cap_after = cap;
-            }
-            heap.push(CapEvent {
-                time: ev.time + ev.period,
-                idx: ev.idx,
-                period: ev.period,
-                drain: ev.drain,
-            });
-            steps += 1;
-        }
-
-        if let Some(dep) = depleted_at {
-            (false, 0.0, Some(dep))
-        } else {
-            let eq = if t_cur >= 600.0 {
-                (min_cap_after / cap_capacity) * 100.0
-            } else {
-                (min_cap_seen / cap_capacity) * 100.0
-            };
-            (true, eq.clamp(0.0, 100.0), None)
-        }
-    };
+    let (cap_stable, cap_stable_pct, cap_lasts_seconds) =
+        simulate_capacitor(cap_capacity, cap_recharge_s, &cap_events);
 
     // --- Mobility & Navigation ---
     let total_mass = rt.get_attr(ship_uid, ATTR_MASS).max(1.0);
@@ -1547,6 +1713,7 @@ pub fn evaluate_dogma_fit(
         hull_ehp,
         total_ehp,
         lowest_ehp,
+        passive_shield_hps: passive_sh_hps,
         passive_shield_ehps,
         active_shield_hps,
         active_shield_ehps,
@@ -1561,12 +1728,17 @@ pub fn evaluate_dogma_fit(
         cap_stable,
         cap_stable_pct,
         cap_lasts_seconds,
+        cap_events,
         turret_dps,
         missile_dps,
         drone_dps,
         total_dps,
+        turret_volley,
+        missile_volley,
+        drone_volley,
         alpha_volley,
         active_drones_count,
+        active_drones,
         drone_bw_used,
         drone_bw_max,
         drone_bay_used,
@@ -1581,6 +1753,7 @@ pub fn evaluate_dogma_fit(
         max_locked_targets,
         sensor_type: sensor_type.to_string(),
         sensor_strength,
+        modules: module_summaries,
         warnings,
     }
 }

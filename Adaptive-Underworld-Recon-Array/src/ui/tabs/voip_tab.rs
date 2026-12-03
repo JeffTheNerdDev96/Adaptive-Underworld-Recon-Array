@@ -8,7 +8,7 @@
 // Tab 10: Built-In Mumble VOIP Client (48 kHz Pure-Rust Opus)
 
 use crate::core::alerts::{is_global_ptt_key_pressed, PTT_KEY_OPTIONS};
-use crate::core::config::AppConfig;
+use crate::core::config::{AppConfig, VoipTxMode};
 use crate::subsystems::voip_mumble::{MumbleTextMsg, VoipConnectionState, VoipService};
 use crate::ui::theme;
 use egui::{ProgressBar, RichText, ScrollArea};
@@ -18,6 +18,7 @@ pub struct VoipTabState {
     pub port: u16,
     pub username: String,
     pub password: String,
+    pub tokens_input: String,
     pub auto_channel: String,
     pub allow_self_signed: bool,
     pub chat_input: String,
@@ -30,6 +31,7 @@ impl Default for VoipTabState {
             port: 64738,
             username: String::new(),
             password: String::new(),
+            tokens_input: String::new(),
             auto_channel: String::new(),
             allow_self_signed: false,
             chat_input: String::new(),
@@ -49,11 +51,23 @@ fn render_channel_subtree(
     };
     let indent = "  ".repeat(depth.min(8));
     let is_cur = ch.id == voip.current_channel_id;
-    let label = format!("{}📁 {}", indent, ch.name);
-    let resp = ui.selectable_label(is_cur, label);
-    if resp.double_clicked() {
-        *join_target = Some(ch.id);
-    }
+    let user_count = voip.users.values().filter(|u| u.channel_id == ch.id).count();
+    let label = if user_count > 0 {
+        format!("{}📁 {} ({})", indent, ch.name, user_count)
+    } else {
+        format!("{}📁 {}", indent, ch.name)
+    };
+    ui.horizontal(|ui| {
+        let resp = ui.selectable_label(is_cur, label);
+        if resp.double_clicked() {
+            *join_target = Some(ch.id);
+        }
+        if !is_cur && voip.state == VoipConnectionState::Connected {
+            if ui.small_button("Join").clicked() {
+                *join_target = Some(ch.id);
+            }
+        }
+    });
 
     for u in voip.users.values().filter(|u| u.channel_id == ch.id) {
         let status = if u.self_deaf || u.deaf {
@@ -102,6 +116,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut VoipTabState, voip: &mut VoipService,
                 let (txt, fg, bg) = match &voip.state {
                     VoipConnectionState::Disconnected => ("● Offline".to_string(), theme::BONE_MUTED, theme::VOID_PANEL),
                     VoipConnectionState::Connecting => ("● Connecting...".to_string(), theme::HUD_AMBER, theme::VOID_PANEL),
+                    VoipConnectionState::Authenticating => ("● Authenticating...".to_string(), theme::HUD_CYAN, theme::VOID_PANEL),
                     VoipConnectionState::Connected => ("● Connected (Opus/TLS)".to_string(), theme::STATUS_ONLINE, theme::STATUS_ONLINE_BG),
                     VoipConnectionState::Error(e) => (format!("● Error: {}", e), theme::CARTEL_ALERT, theme::CARTEL_CRIMSON_DIM),
                 };
@@ -111,13 +126,20 @@ pub fn show(ui: &mut egui::Ui, state: &mut VoipTabState, voip: &mut VoipService,
 
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Host:").small());
-            ui.add(egui::TextEdit::singleline(&mut state.host).desired_width(180.0).hint_text("mumble.alliance.net"));
+            ui.add(egui::TextEdit::singleline(&mut state.host).desired_width(170.0).hint_text("mumble.alliance.net"));
             ui.label(RichText::new("Port:").small());
             ui.add(egui::DragValue::new(&mut state.port).range(1..=65535));
             ui.label(RichText::new("Pilot:").small());
-            ui.add(egui::TextEdit::singleline(&mut state.username).desired_width(160.0).hint_text("PilotName"));
+            ui.add(egui::TextEdit::singleline(&mut state.username).desired_width(140.0).hint_text("PilotName"));
             ui.label(RichText::new("Password:").small());
-            ui.add(egui::TextEdit::singleline(&mut state.password).password(true).desired_width(150.0));
+            ui.add(egui::TextEdit::singleline(&mut state.password).password(true).desired_width(120.0));
+            ui.label(RichText::new("Tokens:").small());
+            ui.add(
+                egui::TextEdit::singleline(&mut state.tokens_input)
+                    .password(true)
+                    .desired_width(120.0)
+                    .hint_text("ACL tokens (comma)"),
+            );
         });
 
         ui.horizontal(|ui| {
@@ -128,28 +150,45 @@ pub fn show(ui: &mut egui::Ui, state: &mut VoipTabState, voip: &mut VoipService,
                     .desired_width(ch_w)
                     .hint_text("Fleet 1 / Alpha (auto-join, blank for root)"),
             );
-            ui.checkbox(&mut state.allow_self_signed, "Allow Self-Signed TLS");
+            ui.checkbox(&mut state.allow_self_signed, "Allow Self-Signed TLS")
+                .on_hover_text("WARNING: Disables TLS certificate verification. Only enable for trusted alliance self-signed Mumble servers (MITM risk).");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.add(theme::slate_button("Disconnect")).clicked() {
                     voip.disconnect();
                     state.password.clear();
+                    state.tokens_input.clear();
                 }
                 if ui.add(theme::crimson_button("Connect")).clicked()
                     && !state.host.trim().is_empty()
                     && !state.username.trim().is_empty()
                 {
                     let pw = std::mem::take(&mut state.password);
-                    voip.connect(
+                    let raw_toks = std::mem::take(&mut state.tokens_input);
+                    let tokens: Vec<String> = raw_toks
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    voip.connect_with_tokens(
                         state.host.clone(),
                         state.port,
                         state.username.clone(),
                         pw,
+                        tokens,
                         state.auto_channel.clone(),
                         state.allow_self_signed,
                     );
                 }
             });
         });
+
+        if let Some(ref audio_err) = voip.last_audio_error {
+            ui.label(
+                RichText::new(format!("⚠ Audio Device Warning: {}", audio_err))
+                    .color(theme::HUD_AMBER)
+                    .small(),
+            );
+        }
     });
 
     // Main 2-column split: Channels & Voice Controls (left) + Channel Text (right)
@@ -189,13 +228,27 @@ pub fn show(ui: &mut egui::Ui, state: &mut VoipTabState, voip: &mut VoipService,
                 voip.join_channel(ch_id);
             }
 
-            // Voice controls strip (PTT, mute/deafen, volumes, mic/speaker meters, device pickers)
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Voice Controls").color(theme::BONE_IVORY).small().strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // Voice controls strip (TX mode, PTT/VAD/OpenMic, mute/deafen, volumes, mic/speaker meters, device pickers)
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("TX Mode:").color(theme::BONE_MUTED).small());
+                let prev_mode = config.voip_tx_mode;
+                egui::ComboBox::from_id_salt("voip_tx_mode_cb")
+                    .selected_text(config.voip_tx_mode.label())
+                    .width(120.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut config.voip_tx_mode, VoipTxMode::Ptt, VoipTxMode::Ptt.label());
+                        ui.selectable_value(&mut config.voip_tx_mode, VoipTxMode::Vad, VoipTxMode::Vad.label());
+                        ui.selectable_value(&mut config.voip_tx_mode, VoipTxMode::OpenMic, VoipTxMode::OpenMic.label());
+                    });
+                if config.voip_tx_mode != prev_mode {
+                    voip.set_tx_mode(config.voip_tx_mode, config.voip_vad_threshold);
+                    let _ = config.save();
+                }
+                if config.voip_tx_mode == VoipTxMode::Ptt {
+                    ui.label(RichText::new("PTT Key:").color(theme::BONE_MUTED).small());
                     egui::ComboBox::from_id_salt("voip_ptt_key_cb")
                         .selected_text(&config.voip_ptt_key)
-                        .width(125.0)
+                        .width(115.0)
                         .show_ui(ui, |ui| {
                             for &k in PTT_KEY_OPTIONS {
                                 if ui.selectable_value(&mut config.voip_ptt_key, k.to_string(), k).changed() {
@@ -203,19 +256,52 @@ pub fn show(ui: &mut egui::Ui, state: &mut VoipTabState, voip: &mut VoipService,
                                 }
                             }
                         });
-                    ui.label(RichText::new("Global PTT:").color(theme::BONE_MUTED).small());
-                });
+                } else if config.voip_tx_mode == VoipTxMode::Vad {
+                    ui.label(RichText::new("VAD:").color(theme::BONE_MUTED).small());
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut config.voip_vad_threshold, 0.005..=0.25)
+                                .fixed_decimals(3),
+                        )
+                        .changed()
+                    {
+                        voip.set_tx_mode(config.voip_tx_mode, config.voip_vad_threshold);
+                        let _ = config.save();
+                    }
+                }
             });
             ui.horizontal(|ui| {
                 let ptt_w = (ui.available_width() - 140.0).max(120.0);
-                let ptt_lbl = if voip.ptt_active {
-                    "🎙 TRANSMITTING (HOLD)"
-                } else {
-                    "🎙 Hold to Talk"
+                let ptt_lbl = match config.voip_tx_mode {
+                    VoipTxMode::Ptt => {
+                        if voip.ptt_active {
+                            "🎙 TRANSMITTING (HOLD)"
+                        } else {
+                            "🎙 Hold to Talk"
+                        }
+                    }
+                    VoipTxMode::Vad => {
+                        if voip.is_transmitting {
+                            "🎙 VOICE ACTIVE (TX)"
+                        } else {
+                            "🎙 Voice Activation Ready"
+                        }
+                    }
+                    VoipTxMode::OpenMic => {
+                        if voip.self_mute || voip.self_deaf {
+                            "🎙 Open Mic (Muted)"
+                        } else {
+                            "🎙 OPEN MIC LIVE"
+                        }
+                    }
                 };
                 let ptt_btn = ui.add_sized(egui::vec2(ptt_w, 28.0), theme::crimson_button(ptt_lbl));
-                let global_held = is_global_ptt_key_pressed(&config.voip_ptt_key);
-                voip.set_ptt_active(ptt_btn.is_pointer_button_down_on() || global_held);
+                if config.voip_tx_mode == VoipTxMode::Ptt {
+                    let global_held = is_global_ptt_key_pressed(&config.voip_ptt_key);
+                    voip.set_ptt_active(ptt_btn.is_pointer_button_down_on() || global_held);
+                } else {
+                    voip.set_ptt_active(false);
+                }
 
                 if ui
                     .selectable_label(voip.self_mute, if voip.self_mute { "🔇 Muted" } else { "Mute" })
@@ -231,7 +317,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut VoipTabState, voip: &mut VoipService,
                 }
             });
 
-            // Input / Output gain sliders
+            // Input / Output gain sliders (persisted to AppConfig)
             ui.horizontal(|ui| {
                 let mut in_vol = voip.input_volume_pct;
                 let mut out_vol = voip.output_volume_pct;
@@ -245,6 +331,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut VoipTabState, voip: &mut VoipService,
                     .changed();
                 if in_changed || out_changed {
                     voip.set_volumes(in_vol, out_vol);
+                    config.voip_input_gain_pct = in_vol;
+                    config.voip_output_gain_pct = out_vol;
+                    let _ = config.save();
                 }
             });
 
@@ -256,7 +345,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut VoipTabState, voip: &mut VoipService,
                     ProgressBar::new(voip.mic_level)
                         .desired_width(half_w)
                         .desired_height(6.0)
-                        .fill(if voip.ptt_active { theme::STATUS_ONLINE } else { theme::HUD_CYAN }),
+                        .fill(if voip.ptt_active || voip.is_transmitting {
+                            theme::STATUS_ONLINE
+                        } else {
+                            theme::HUD_CYAN
+                        }),
                 );
                 ui.label(RichText::new("Spk:").small());
                 ui.add(
@@ -338,7 +431,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut VoipTabState, voip: &mut VoipService,
                             ui.label(RichText::new(format!("[{}]", m.timestamp)).color(theme::BONE_MUTED).small());
                             let name_color = if m.is_self { theme::HUD_AMBER } else { theme::HUD_CYAN };
                             ui.label(RichText::new(format!("{}:", m.sender)).color(name_color).small());
-                            ui.label(RichText::new(&m.body).small());
+                            for tok in m.body.split_whitespace() {
+                                if tok.starts_with("https://") || tok.starts_with("http://") {
+                                    ui.hyperlink_to(RichText::new(tok).small(), tok);
+                                } else {
+                                    ui.label(RichText::new(tok).small());
+                                }
+                            }
                         });
                     }
                     for l in voip.logs.iter().take(6) {

@@ -80,9 +80,11 @@ pub struct FittingTabState {
     pub slot_filter: String,
     pub selected_module: Option<String>,
     pub drone_input: String,
+    pub cargo_input: String,
     pub fitting_alert: Option<String>,
     pub saved_fits: Vec<SavedFitEntry>,
     pub compare_baseline: Option<(String, FitStats, f64)>,
+    cached_charges: std::collections::HashMap<String, Vec<String>>,
 }
 
 impl Default for FittingTabState {
@@ -100,10 +102,12 @@ impl Default for FittingTabState {
             module_search: String::new(),
             slot_filter: "All slots".to_string(),
             selected_module: None,
-            drone_input: "Valkyrie II x5".to_string(),
+            drone_input: String::new(),
+            cargo_input: String::new(),
             fitting_alert: None,
             saved_fits: load_saved_fits(),
             compare_baseline: None,
+            cached_charges: std::collections::HashMap::new(),
         }
     }
 }
@@ -150,6 +154,7 @@ impl FittingTabState {
             charge: None,
             online: true,
             overheated: false,
+            inactive_online: false,
             slot_kind: slot_kind.to_string(),
         };
         match slot_kind {
@@ -163,22 +168,26 @@ impl FittingTabState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn slot_rack_row(
     ui: &mut egui::Ui,
     label: &str,
     accent: Color32,
     slots: &mut Vec<FittedModule>,
     max_slots: usize,
-) -> bool {
+    mod_summaries: &[crate::subsystems::dogma_engine::ModuleDogmaSummary],
+    cached_charges: &mut std::collections::HashMap<String, Vec<String>>,
+) -> (bool, bool) {
     let mut changed = false;
+    let mut clicked_empty = false;
     let count = max_slots.max(slots.len()).clamp(1, 8);
     let mut remove_idx: Option<usize> = None;
     let mut set_charge: Option<(usize, Option<String>)> = None;
     let mut toggle_online: Option<usize> = None;
+    let mut toggle_inactive: Option<usize> = None;
     let mut toggle_overheat: Option<usize> = None;
 
     ui.horizontal(|ui| {
-        // Left rack badge (HIGH / MED / LOW / RIG / SUB)
         egui::Frame::NONE
             .fill(theme::BURNT_IRON_DARK)
             .stroke(Stroke::new(1.0_f32, accent))
@@ -206,6 +215,7 @@ fn slot_rack_row(
             let (fill, stroke_col) = match mod_opt {
                 Some(m) if !m.online => (theme::VOID_PANEL, theme::GRAPHITE_LIGHT),
                 Some(m) if m.overheated => (theme::CARTEL_CRIMSON_DIM, theme::CARTEL_ALERT),
+                Some(m) if m.inactive_online => (theme::VOID_PANEL, theme::BONE_MUTED),
                 Some(_) => (theme::VOID_ELEVATED, accent),
                 None => (theme::VOID_PANEL, theme::GRAPHITE_LIGHT),
             };
@@ -221,10 +231,29 @@ fn slot_rack_row(
                 if let Some(ref c) = m.charge {
                     tip.push_str(&format!("\nCharge: {}", c));
                 }
+                if let Some(ms) = mod_summaries.iter().find(|x| x.name == m.name) {
+                    tip.push_str(&format!(
+                        "\nCPU: {:.1} tf · PG: {:.1} MW · Cal: {:.0} · Cap: {:.1} GJ",
+                        ms.cpu, ms.pg, ms.cal, ms.cap_need
+                    ));
+                    if ms.optimal_km > 0.0 || ms.falloff_km > 0.0 {
+                        tip.push_str(&format!(
+                            "\nOptimal: {:.1} km + {:.1} km · Track: {:.3}",
+                            ms.optimal_km, ms.falloff_km, ms.tracking
+                        ));
+                    } else if ms.missile_range_km > 0.0 {
+                        tip.push_str(&format!("\nMissile Range: {:.1} km", ms.missile_range_km));
+                    }
+                    if ms.dps > 0.0 {
+                        tip.push_str(&format!("\nDPS: {:.1} · Volley: {:.0}", ms.dps, ms.volley));
+                    }
+                }
                 if !m.online {
                     tip.push_str("\nState: OFFLINE");
                 } else if m.overheated {
                     tip.push_str("\nState: OVERHEATED");
+                } else if m.inactive_online {
+                    tip.push_str("\nState: ONLINE (INACTIVE)");
                 }
                 tip.push_str("\n(Click to unfit · Right-click for charges & state)");
                 let resp = resp.on_hover_text(tip);
@@ -233,10 +262,13 @@ fn slot_rack_row(
                 }
                 let mod_name_clone = m.name.clone();
                 let is_online = m.online;
+                let is_inactive = m.inactive_online;
                 let is_oh = m.overheated;
                 let has_chg = m.charge.is_some();
                 resp.context_menu(|ui| {
-                    let charges = dogma_sde().compatible_charges(&mod_name_clone);
+                    let charges = cached_charges
+                        .entry(mod_name_clone.clone())
+                        .or_insert_with(|| dogma_sde().compatible_charges(&mod_name_clone));
                     if !charges.is_empty() {
                         ui.menu_button("Load Charge / Ammo", |ui| {
                             ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
@@ -262,6 +294,17 @@ fn slot_rack_row(
                         ui.close_menu();
                     }
                     if ui
+                        .button(if is_inactive {
+                            "Activate Module (Active)"
+                        } else {
+                            "Online (Inactive)"
+                        })
+                        .clicked()
+                    {
+                        toggle_inactive = Some(i);
+                        ui.close_menu();
+                    }
+                    if ui
                         .button(if is_online { "Offline Module" } else { "Online Module" })
                         .clicked()
                     {
@@ -274,6 +317,11 @@ fn slot_rack_row(
                         ui.close_menu();
                     }
                 });
+            } else {
+                let resp = resp.on_hover_text("Empty slot — click to fit selected module");
+                if resp.clicked() {
+                    clicked_empty = true;
+                }
             }
         }
     });
@@ -289,6 +337,17 @@ fn slot_rack_row(
             m.overheated = !m.overheated;
             if m.overheated {
                 m.online = true;
+                m.inactive_online = false;
+            }
+            changed = true;
+        }
+    }
+    if let Some(idx) = toggle_inactive {
+        if let Some(m) = slots.get_mut(idx) {
+            m.inactive_online = !m.inactive_online;
+            if m.inactive_online {
+                m.online = true;
+                m.overheated = false;
             }
             changed = true;
         }
@@ -298,6 +357,7 @@ fn slot_rack_row(
             m.online = !m.online;
             if !m.online {
                 m.overheated = false;
+                m.inactive_online = false;
             }
             changed = true;
         }
@@ -306,7 +366,7 @@ fn slot_rack_row(
         slots.remove(idx);
         changed = true;
     }
-    changed
+    (changed, clicked_empty)
 }
 
 pub fn show(ui: &mut egui::Ui, state: &mut FittingTabState) {
@@ -331,11 +391,16 @@ pub fn show(ui: &mut egui::Ui, state: &mut FittingTabState) {
                         }
                     }
                 });
-            ui.add(
-                egui::TextEdit::singleline(&mut state.fit.fit_name)
-                    .desired_width(180.0)
-                    .hint_text("Custom Fit"),
-            );
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut state.fit.fit_name)
+                        .desired_width(180.0)
+                        .hint_text("Custom Fit"),
+                )
+                .changed()
+            {
+                state.eft_input = export_eft(&state.fit);
+            }
         });
     });
 
@@ -355,12 +420,35 @@ pub fn show(ui: &mut egui::Ui, state: &mut FittingTabState) {
                 let r_ship = ui.add(
                     egui::TextEdit::singleline(&mut state.ship_search)
                         .desired_width(f32::INFINITY)
-                        .hint_text("Hull name (e.g. Cynabal)"),
+                        .hint_text("Search hull (e.g. Cynabal, Loki)..."),
                 );
-                if r_ship.changed() && eve_data().lookup_ship_profile(&state.ship_search).is_some() {
-                    state.fit.hull = state.ship_search.trim().to_string();
-                    state.sync_from_fit();
+                let ship_q = state.ship_search.trim().to_lowercase();
+                if r_ship.changed() && eve_data().lookup_ship(&state.ship_search).is_some() {
+                    if let Some((canon, _)) = eve_data().lookup_ship(&state.ship_search) {
+                        state.fit.hull = canon.to_string();
+                        state.sync_from_fit();
+                    }
                 }
+                // Searchable ship dropdown matching all bundled SDE hulls
+                let mut ship_list: Vec<&String> = eve_data()
+                    .ships
+                    .ship_database
+                    .keys()
+                    .filter(|s| ship_q.is_empty() || s.to_lowercase().contains(&ship_q))
+                    .collect();
+                ship_list.sort();
+                egui::ComboBox::from_id_salt("fit_ship_selector_cb")
+                    .selected_text(&state.fit.hull)
+                    .width(ui.available_width())
+                    .show_ui(ui, |ui| {
+                        for hull_name in ship_list.iter().take(120) {
+                            if ui.selectable_label(state.fit.hull == **hull_name, *hull_name).clicked() {
+                                state.fit.hull = (*hull_name).clone();
+                                state.ship_search = (*hull_name).clone();
+                                state.sync_from_fit();
+                            }
+                        }
+                    });
 
                 if let Some((_, info)) = eve_data().lookup_ship(&state.fit.hull) {
                     ui.label(
@@ -414,7 +502,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut FittingTabState) {
                     .map(|(n, _)| n)
                     .collect();
                 mods.sort();
-                mods.truncate(150);
+                mods.truncate(if q.is_empty() { 250 } else { 400 });
 
                 let mut double_clicked_mod: Option<String> = None;
                 theme::well_frame().show(ui, |ui| {
@@ -422,15 +510,27 @@ pub fn show(ui: &mut egui::Ui, state: &mut FittingTabState) {
                     ScrollArea::vertical().id_salt("fit_mod_list").max_height(list_h).show(ui, |ui| {
                         for m_name in mods {
                             let sel = state.selected_module.as_deref() == Some(m_name.as_str());
-                            let resp = ui.selectable_label(sel, RichText::new(m_name).small());
-                            if let Some((_, cm)) = eve_data().lookup_module(m_name) {
-                                if !cm.description.is_empty() {
-                                    resp.clone().on_hover_text(format!(
-                                        "{} ({})\nCPU {:.1} tf · PG {:.1} MW\n{}",
-                                        m_name, cm.category, cm.cpu, cm.powergrid, cm.description
-                                    ));
-                                }
-                            }
+                            let (row_lbl, tip_txt) = if let Some((_, cm)) = eve_data().lookup_module(m_name) {
+                                let sub = format!(
+                                    "{}\n{} · CPU {:.0} · PG {:.0} · Cap {:.0}",
+                                    m_name, cm.slot, cm.cpu, cm.powergrid, cm.cap_need
+                                );
+                                let tip = if cm.description.is_empty() {
+                                    format!(
+                                        "{} ({})\nSlot: {} · CPU {:.1} tf · PG {:.1} MW · Cap {:.1} GJ",
+                                        m_name, cm.category, cm.slot, cm.cpu, cm.powergrid, cm.cap_need
+                                    )
+                                } else {
+                                    format!(
+                                        "{} ({})\nSlot: {} · CPU {:.1} tf · PG {:.1} MW · Cap {:.1} GJ\n{}",
+                                        m_name, cm.category, cm.slot, cm.cpu, cm.powergrid, cm.cap_need, cm.description
+                                    )
+                                };
+                                (sub, tip)
+                            } else {
+                                (m_name.clone(), m_name.clone())
+                            };
+                            let resp = ui.selectable_label(sel, RichText::new(row_lbl).small()).on_hover_text(tip_txt);
                             if resp.clicked() {
                                 state.selected_module = Some(m_name.clone());
                             }
@@ -583,7 +683,15 @@ pub fn show(ui: &mut egui::Ui, state: &mut FittingTabState) {
                     );
 
                     if s.warnings.is_empty() {
-                        ui.label(RichText::new("Fit is legal (CCP SDE Dogma verified)").color(theme::STATUS_ONLINE).small());
+                        ui.label(
+                            RichText::new(format!(
+                                "Fit legal · Free: {:.1} tf CPU / {:.1} MW PG",
+                                (s.cpu_max - s.cpu_used).max(0.0),
+                                (s.pg_max - s.pg_used).max(0.0)
+                            ))
+                            .color(theme::STATUS_ONLINE)
+                            .small(),
+                        );
                     } else {
                         for w in &s.warnings {
                             ui.label(RichText::new(format!("⚠ {}", w)).color(theme::CARTEL_ALERT).small());
@@ -617,17 +725,30 @@ pub fn show(ui: &mut egui::Ui, state: &mut FittingTabState) {
                             }
                         });
                     let weathers = ["None", "Wolf-Rayet", "Pulsar", "Magnetar", "Black Hole", "Cataclysmic Variable", "Red Giant"];
-                    egui::ComboBox::from_id_salt("fit_weather_cb")
-                        .selected_text(format!("Weather: {}", state.fit.weather_effect))
-                        .width(ui.available_width())
-                        .show_ui(ui, |ui| {
-                            for w in weathers {
-                                if ui.selectable_label(state.fit.weather_effect == w, w).clicked() {
-                                    state.fit.weather_effect = w.to_string();
-                                    state.stats = calculate_fit_stats(&state.fit);
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("fit_weather_cb")
+                            .selected_text(format!("Weather: {}", state.fit.weather_effect))
+                            .width((ui.available_width() - 62.0).max(120.0))
+                            .show_ui(ui, |ui| {
+                                for w in weathers {
+                                    if ui.selectable_label(state.fit.weather_effect == w, w).clicked() {
+                                        state.fit.weather_effect = w.to_string();
+                                        state.stats = calculate_fit_stats(&state.fit);
+                                    }
                                 }
-                            }
-                        });
+                            });
+                        egui::ComboBox::from_id_salt("fit_weather_cls_cb")
+                            .selected_text(&state.fit.weather_class)
+                            .width(54.0)
+                            .show_ui(ui, |ui| {
+                                for cls in ["C1", "C2", "C3", "C4", "C5", "C6"] {
+                                    if ui.selectable_label(state.fit.weather_class == cls, cls).clicked() {
+                                        state.fit.weather_class = cls.to_string();
+                                        state.stats = calculate_fit_stats(&state.fit);
+                                    }
+                                }
+                            });
+                    });
 
                     ui.add_space(8.0);
                     ui.label(RichText::new("EFT IMPORT / EXPORT").color(theme::BONE_MUTED).small().strong());
@@ -638,7 +759,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut FittingTabState) {
                             .code_editor(),
                     );
                     ui.horizontal(|ui| {
-                        let bw = (ui.available_width() - 8.0) * 0.5;
+                        let bw = (ui.available_width() - 12.0) * 0.25;
                         if ui.add_sized(egui::vec2(bw, 26.0), theme::crimson_button("Import")).clicked() {
                             let txt = state.eft_input.clone();
                             state.load_eft(&txt);
@@ -647,6 +768,22 @@ pub fn show(ui: &mut egui::Ui, state: &mut FittingTabState) {
                             let exp = export_eft(&state.fit);
                             state.eft_input = exp.clone();
                             ui.ctx().copy_text(exp);
+                        }
+                        if ui.add_sized(egui::vec2(bw, 26.0), theme::slate_button("Open .txt")).clicked() {
+                            if let Some(path) = rfd::FileDialog::new().add_filter("EFT Text", &["txt", "eft"]).pick_file() {
+                                if let Ok(txt) = std::fs::read_to_string(&path) {
+                                    state.load_eft(&txt);
+                                }
+                            }
+                        }
+                        if ui.add_sized(egui::vec2(bw, 26.0), theme::slate_button("Save .txt")).clicked() {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .add_filter("EFT Text", &["txt"])
+                                .set_file_name(format!("{}.txt", state.fit.hull))
+                                .save_file()
+                            {
+                                let _ = std::fs::write(&path, export_eft(&state.fit));
+                            }
                         }
                     });
 
@@ -756,23 +893,40 @@ pub fn show(ui: &mut egui::Ui, state: &mut FittingTabState) {
             theme::well_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let mut changed = false;
+                let mut fit_selected_now = false;
+                let mod_summaries = state.stats.modules.clone();
                 if mh > 0 || !state.fit.high_slots.is_empty() {
-                    changed |= slot_rack_row(ui, "HIGH", theme::CARTEL_VERMILION, &mut state.fit.high_slots, mh);
+                    let (c, e) = slot_rack_row(ui, "HIGH", theme::CARTEL_VERMILION, &mut state.fit.high_slots, mh, &mod_summaries, &mut state.cached_charges);
+                    changed |= c;
+                    fit_selected_now |= e;
                 }
                 if mm > 0 || !state.fit.med_slots.is_empty() {
-                    changed |= slot_rack_row(ui, "MED", theme::HUD_CYAN, &mut state.fit.med_slots, mm);
+                    let (c, e) = slot_rack_row(ui, "MED", theme::HUD_CYAN, &mut state.fit.med_slots, mm, &mod_summaries, &mut state.cached_charges);
+                    changed |= c;
+                    fit_selected_now |= e;
                 }
                 if ml > 0 || !state.fit.low_slots.is_empty() {
-                    changed |= slot_rack_row(ui, "LOW", theme::HUD_AMBER, &mut state.fit.low_slots, ml);
+                    let (c, e) = slot_rack_row(ui, "LOW", theme::HUD_AMBER, &mut state.fit.low_slots, ml, &mod_summaries, &mut state.cached_charges);
+                    changed |= c;
+                    fit_selected_now |= e;
                 }
                 if mr > 0 || !state.fit.rig_slots.is_empty() {
-                    changed |= slot_rack_row(ui, "RIG", theme::STATUS_ONLINE, &mut state.fit.rig_slots, mr);
+                    let (c, e) = slot_rack_row(ui, "RIG", theme::STATUS_ONLINE, &mut state.fit.rig_slots, mr, &mod_summaries, &mut state.cached_charges);
+                    changed |= c;
+                    fit_selected_now |= e;
                 }
                 if ms > 0 || !state.fit.sub_slots.is_empty() {
-                    changed |= slot_rack_row(ui, "SUB", Color32::from_rgb(176, 140, 212), &mut state.fit.sub_slots, ms);
+                    let (c, e) = slot_rack_row(ui, "SUB", Color32::from_rgb(176, 140, 212), &mut state.fit.sub_slots, ms, &mod_summaries, &mut state.cached_charges);
+                    changed |= c;
+                    fit_selected_now |= e;
                 }
                 if changed {
                     state.sync_from_fit();
+                }
+                if fit_selected_now {
+                    if let Some(sel_mod) = state.selected_module.clone() {
+                        state.fit_module_by_name(&sel_mod);
+                    }
                 }
             });
 
@@ -818,41 +972,99 @@ pub fn show(ui: &mut egui::Ui, state: &mut FittingTabState) {
                         ui.label(RichText::new("EXP").color(theme::HUD_AMBER).strong().small());
                         ui.end_row();
 
+                        let resist_col = |v: f64| -> Color32 {
+                            let pct = v * 100.0;
+                            if pct >= 75.0 {
+                                theme::STATUS_ONLINE
+                            } else if pct >= 50.0 {
+                                theme::HUD_AMBER
+                            } else {
+                                theme::CARTEL_ALERT
+                            }
+                        };
                         for (name, col, r) in [
                             ("SHIELD", theme::SHIELD_BLUE, &s.shield_resists),
                             ("ARMOR", theme::ARMOR_ORANGE, &s.armor_resists),
                             ("HULL", theme::HULL_GRAY, &s.hull_resists),
                         ] {
                             ui.label(RichText::new(name).color(col).strong().small());
-                            ui.label(RichText::new(format!("{:.0}%", r.em * 100.0)).small());
-                            ui.label(RichText::new(format!("{:.0}%", r.thermal * 100.0)).small());
-                            ui.label(RichText::new(format!("{:.0}%", r.kinetic * 100.0)).small());
-                            ui.label(RichText::new(format!("{:.0}%", r.explosive * 100.0)).small());
+                            ui.label(RichText::new(format!("{:.0}%", r.em * 100.0)).color(resist_col(r.em)).strong().small());
+                            ui.label(RichText::new(format!("{:.0}%", r.thermal * 100.0)).color(resist_col(r.thermal)).strong().small());
+                            ui.label(RichText::new(format!("{:.0}%", r.kinetic * 100.0)).color(resist_col(r.kinetic)).strong().small());
+                            ui.label(RichText::new(format!("{:.0}%", r.explosive * 100.0)).color(resist_col(r.explosive)).strong().small());
                             ui.end_row();
                         }
                     });
             });
 
-            // Bottom Drone Bay quick bar
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.drone_input)
-                        .desired_width((ui.available_width() - 90.0).max(140.0))
-                        .hint_text("Drone bay (e.g. Valkyrie II x5)"),
-                );
-                if ui.add(theme::slate_button("Set Drones")).clicked() {
-                    let line = state.drone_input.trim();
-                    state.fit.drones.clear();
-                    if let Some((name, qty)) = line.rsplit_once(" x") {
-                        if let Ok(q) = qty.trim().parse::<usize>() {
-                            state.fit.drones.push(crate::subsystems::fitting::DroneStack {
-                                name: name.trim().to_string(),
-                                qty: q,
-                            });
+            // Bottom Multi-Stack Drone Bay & Cargo Bay Manager
+            theme::card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.columns(2, |cols| {
+                    cols[0].horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.drone_input)
+                                .desired_width((ui.available_width() - 80.0).max(100.0))
+                                .hint_text("Add drone (e.g. Valkyrie II x5)"),
+                        );
+                        if ui.add(theme::slate_button("+ Drone")).clicked() && !state.drone_input.trim().is_empty() {
+                            let line = state.drone_input.trim();
+                            let (name, qty) = if let Some((n, q)) = line.rsplit_once(" x") {
+                                (n.trim().to_string(), q.trim().parse::<usize>().unwrap_or(1).max(1))
+                            } else {
+                                (line.to_string(), 1)
+                            };
+                            state.fit.drones.push(crate::subsystems::fitting::DroneStack { name, qty });
+                            state.drone_input.clear();
+                            state.sync_from_fit();
                         }
+                    });
+                    let mut del_drone: Option<usize> = None;
+                    for (idx, d) in state.fit.drones.iter().enumerate() {
+                        cols[0].horizontal(|ui| {
+                            ui.label(RichText::new(format!("{} x{}", d.name, d.qty)).small());
+                            if ui.small_button("×").clicked() {
+                                del_drone = Some(idx);
+                            }
+                        });
                     }
-                    state.sync_from_fit();
-                }
+                    if let Some(idx) = del_drone {
+                        state.fit.drones.remove(idx);
+                        state.sync_from_fit();
+                    }
+
+                    cols[1].horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.cargo_input)
+                                .desired_width((ui.available_width() - 80.0).max(100.0))
+                                .hint_text("Add cargo (e.g. Hail M x2000)"),
+                        );
+                        if ui.add(theme::slate_button("+ Cargo")).clicked() && !state.cargo_input.trim().is_empty() {
+                            let line = state.cargo_input.trim();
+                            let (name, qty) = if let Some((n, q)) = line.rsplit_once(" x") {
+                                (n.trim().to_string(), q.trim().parse::<usize>().unwrap_or(1).max(1))
+                            } else {
+                                (line.to_string(), 1)
+                            };
+                            state.fit.cargo.push((name, qty));
+                            state.cargo_input.clear();
+                            state.sync_from_fit();
+                        }
+                    });
+                    let mut del_cargo: Option<usize> = None;
+                    for (idx, (c, q)) in state.fit.cargo.iter().enumerate() {
+                        cols[1].horizontal(|ui| {
+                            ui.label(RichText::new(format!("{} x{}", c, q)).small());
+                            if ui.small_button("×").clicked() {
+                                del_cargo = Some(idx);
+                            }
+                        });
+                    }
+                    if let Some(idx) = del_cargo {
+                        state.fit.cargo.remove(idx);
+                        state.sync_from_fit();
+                    }
+                });
             });
         });
 

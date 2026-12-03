@@ -20,6 +20,14 @@ desktop.ini
 
 # Local dev tooling, screenshot scripts & artifacts
 tools/
+artifacts/
+*.profraw
+*.profdata
+*.lcov
+
+# Local integration test suites
+test/
+tests/
 
 # Local AI agent working directories
 .agents/

@@ -326,6 +326,7 @@ fn test_fitting_slot_and_hardpoint_limits() {
         charge: None,
         online: true,
         overheated: false,
+        inactive_online: false,
         slot_kind: "High".to_string(),
     });
     let stats_full = calculate_fit_stats(&fit);

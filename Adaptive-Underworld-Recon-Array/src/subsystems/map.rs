@@ -5,12 +5,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // ==============================================================================
 //
-// Offline New Eden Stargate Graph, Dijkstra Route Planner (with avoidance &
-// security preferences), BFS Hop Distance, and Symmetric Force Layout.
+// Offline New Eden Stargate Graph, Dijkstra Route Planner (with avoidance,
+// security preferences, & Ansiblex Jump Bridges), BFS Hop Distance, Route-Merged
+// 250-Node Subgraph Builder, and Symmetric Force Layout (100% Pure Rust).
 
 use crate::core::eve_data::{eve_data, SolarSystem};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
+
+/// Maximum systems rendered in the local 2D bubble subgraph.
+pub const MAX_SUBGRAPH_NODES: usize = 250;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteMode {
@@ -28,6 +32,8 @@ pub struct RouteResult {
     pub highsec_count: usize,
     pub lowsec_count: usize,
     pub nullsec_count: usize,
+    pub min_sec: f64,
+    pub avg_sec: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -46,6 +52,9 @@ pub struct LocalSubgraph {
     pub center_id: i64,
     pub nodes: Vec<MapNodeLayout>,
     pub edges: Vec<(usize, usize)>,
+    pub bridge_edges: Vec<(usize, usize)>,
+    pub total_reachable: usize,
+    pub truncated: bool,
 }
 
 pub struct EveMap {
@@ -59,6 +68,24 @@ static EVE_MAP: OnceLock<EveMap> = OnceLock::new();
 
 pub fn eve_map() -> &'static EveMap {
     EVE_MAP.get_or_init(EveMap::build)
+}
+
+/// Strip EVE chat HTML `<url=...>Name</url>` tags and surrounding punctuation.
+fn sanitize_system_query(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_tag = false;
+    for ch in raw.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.trim()
+        .trim_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '(' | ')' | '[' | ']' | '"' | '\''))
+        .trim()
+        .to_string()
 }
 
 impl EveMap {
@@ -94,8 +121,19 @@ impl EveMap {
         }
     }
 
+    /// Resolve a solar system by name, HTML-wrapped EVE link, or numeric `solarSystemID`.
     pub fn lookup_id(&self, name: &str) -> Option<i64> {
-        self.id_by_name_lower.get(&name.trim().to_lowercase()).copied()
+        let clean = sanitize_system_query(name);
+        if clean.is_empty() {
+            return None;
+        }
+        if let Ok(id) = clean.parse::<i64>() {
+            let abs_id = id.abs();
+            if self.systems_by_id.contains_key(&abs_id) {
+                return Some(abs_id);
+            }
+        }
+        self.id_by_name_lower.get(&clean.to_lowercase()).copied()
     }
 
     pub fn lookup_system(&self, name: &str) -> Option<(i64, &SolarSystem)> {
@@ -205,10 +243,11 @@ impl EveMap {
                 highsec_count: usize::from(sys.security >= 0.45),
                 lowsec_count: usize::from(sys.security > 0.0 && sys.security < 0.45),
                 nullsec_count: usize::from(sys.security <= 0.0),
+                min_sec: sys.security,
+                avg_sec: sys.security,
             });
         }
 
-        // Dijkstra search with mode-dependent edge weights
         use std::cmp::Reverse;
         use std::collections::BinaryHeap;
 
@@ -279,9 +318,13 @@ impl EveMap {
         let mut high = 0;
         let mut low = 0;
         let mut null = 0;
+        let mut min_sec = f64::INFINITY;
+        let mut sum_sec = 0.0f64;
         for id in &path_ids {
             if let Some(sys) = self.systems_by_id.get(id) {
                 hops.push(sys.name.clone());
+                min_sec = min_sec.min(sys.security);
+                sum_sec += sys.security;
                 if sys.security >= 0.45 {
                     high += 1;
                 } else if sys.security > 0.0 {
@@ -291,7 +334,7 @@ impl EveMap {
                 }
             }
         }
-
+        let n = hops.len().max(1) as f64;
         Some(RouteResult {
             origin: hops.first().cloned().unwrap_or_default(),
             destination: hops.last().cloned().unwrap_or_default(),
@@ -300,38 +343,69 @@ impl EveMap {
             highsec_count: high,
             lowsec_count: low,
             nullsec_count: null,
+            min_sec: if min_sec.is_finite() { min_sec } else { 0.0 },
+            avg_sec: sum_sec / n,
         })
     }
 
-    /// Build a hop-limited subgraph around `center_name` with a symmetric
-    /// force-directed 2D layout.
+    /// Build a hop-limited subgraph around `center_name` (up to `MAX_SUBGRAPH_NODES`).
     pub fn build_local_subgraph(&self, center_name: &str, max_hops: usize) -> Option<LocalSubgraph> {
+        self.build_subgraph_with_route(center_name, max_hops, &[], &[])
+    }
+
+    /// Build a hop-limited subgraph around `center_name` AND merge any active route nodes,
+    /// consecutive route edges, and Ansiblex Jump Bridge edges so full routes are always visible.
+    pub fn build_subgraph_with_route(
+        &self,
+        center_name: &str,
+        max_hops: usize,
+        route_hops: &[String],
+        bridges: &[(String, String)],
+    ) -> Option<LocalSubgraph> {
         let center_id = self.lookup_id(center_name)?;
         let clamped_hops = max_hops.clamp(1, 5);
 
         let mut hop_map: HashMap<i64, usize> = HashMap::new();
         let mut queue = VecDeque::new();
+        let mut all_reachable: HashSet<i64> = HashSet::new();
         hop_map.insert(center_id, 0);
+        all_reachable.insert(center_id);
         queue.push_back((center_id, 0usize));
 
         while let Some((curr, d)) = queue.pop_front() {
-            if d >= clamped_hops || hop_map.len() >= 140 {
-                break;
+            if d >= clamped_hops {
+                continue;
             }
             if let Some(neighbors) = self.adjacency.get(&curr) {
                 for &nxt in neighbors {
-                    if !hop_map.contains_key(&nxt) && hop_map.len() < 140 {
+                    all_reachable.insert(nxt);
+                    if !hop_map.contains_key(&nxt) && hop_map.len() < MAX_SUBGRAPH_NODES {
                         hop_map.insert(nxt, d + 1);
                         queue.push_back((nxt, d + 1));
                     }
                 }
             }
         }
+        let total_reachable = all_reachable.len();
+        let truncated = total_reachable > hop_map.len();
+
+        // Inject every active route system (even hops beyond `max_hops`)
+        let mut max_ring = clamped_hops;
+        for (idx, hop_name) in route_hops.iter().enumerate() {
+            if let Some(id) = self.lookup_id(hop_name) {
+                hop_map.entry(id).or_insert_with(|| {
+                    let r = idx.max(1);
+                    if r > max_ring {
+                        max_ring = r;
+                    }
+                    r
+                });
+            }
+        }
 
         let mut nodes: Vec<MapNodeLayout> = Vec::with_capacity(hop_map.len());
         let mut idx_by_id: HashMap<i64, usize> = HashMap::with_capacity(hop_map.len());
 
-        // Initial concentric ring placement by hop count
         let mut by_ring: HashMap<usize, Vec<i64>> = HashMap::new();
         for (&id, &h) in &hop_map {
             by_ring.entry(h).or_default().push(id);
@@ -340,7 +414,7 @@ impl EveMap {
             ring.sort();
         }
 
-        for h in 0..=clamped_hops {
+        for h in 0..=max_ring {
             if let Some(ring) = by_ring.get(&h) {
                 let count = ring.len().max(1);
                 let radius = (h as f32) * 95.0;
@@ -383,7 +457,21 @@ impl EveMap {
             }
         }
 
-        // Fast symmetric Fruchterman-Reingold iterations (keeps center pinned at 0,0)
+        // Add Ansiblex bridge edges when both endpoints are in the visible subgraph
+        let mut bridge_edges = Vec::new();
+        let mut seen_bridges = HashSet::new();
+        for (a, b) in bridges {
+            if let (Some(id_a), Some(id_b)) = (self.lookup_id(a), self.lookup_id(b)) {
+                if let (Some(&u), Some(&v)) = (idx_by_id.get(&id_a), idx_by_id.get(&id_b)) {
+                    let key = if u < v { (u, v) } else { (v, u) };
+                    if seen_bridges.insert(key) {
+                        bridge_edges.push(key);
+                    }
+                }
+            }
+        }
+
+        // Fast symmetric Fruchterman-Reingold iterations (pins center at 0,0)
         let n = nodes.len();
         if n > 2 {
             let mut fx = vec![0.0f32; n];
@@ -395,7 +483,6 @@ impl EveMap {
             for iter in 0..45 {
                 fx.fill(0.0);
                 fy.fill(0.0);
-                // Symmetric upper-triangle repulsion
                 for i in 0..n {
                     for j in (i + 1)..n {
                         let dx = nodes[i].x - nodes[j].x;
@@ -411,8 +498,7 @@ impl EveMap {
                         fy[j] -= uy;
                     }
                 }
-                // Edge attraction
-                for &(u, v) in &edges {
+                for &(u, v) in edges.iter().chain(bridge_edges.iter()) {
                     let dx = nodes[v].x - nodes[u].x;
                     let dy = nodes[v].y - nodes[u].y;
                     let dist = (dx * dx + dy * dy).sqrt().max(1.0);
@@ -443,6 +529,9 @@ impl EveMap {
             center_id,
             nodes,
             edges,
+            bridge_edges,
+            total_reachable,
+            truncated,
         })
     }
 }

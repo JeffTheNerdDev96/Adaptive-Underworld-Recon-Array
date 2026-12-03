@@ -7,6 +7,10 @@ description = "Adaptive Underworld Recon Array (A.U.R.A.) — your all-in-one EV
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/JeffTheNerdDev96/Adaptive-Underworld-Recon-Array"
 
+[lib]
+name = "aura_rust"
+path = "src/lib.rs"
+
 [[bin]]
 name = "aura"
 path = "src/main.rs"

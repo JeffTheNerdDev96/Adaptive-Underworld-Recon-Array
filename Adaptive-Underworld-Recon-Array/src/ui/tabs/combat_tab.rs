@@ -5,7 +5,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // ==============================================================================
 //
-// Tab 2: Combat Threat HUD (DPS Sparkline, Repairs, Cap Warfare, Per-Attacker Threat)
+// Tab 2: Combat Threat HUD (Engagement Status, Peak/Rolling DPS, Sparkline,
+// Repairs, Cap Warfare, Top Attackers, 15s Active EWAR, 7-Col Event Stream)
 
 use crate::subsystems::combat::CombatService;
 use crate::ui::theme;
@@ -36,10 +37,15 @@ fn damage_bar_row(ui: &mut egui::Ui, label: &str, pct: f32, col: Color32) {
 }
 
 fn draw_dps_sparkline(ui: &mut egui::Ui, in_series: &[f32], out_series: &[f32]) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 74.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 72.0), Sense::hover());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, CornerRadius::same(4), theme::BLACKENED_METAL);
-    painter.rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.0_f32, theme::GRAPHITE_LIGHT), egui::StrokeKind::Inside);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0_f32, theme::GRAPHITE_LIGHT),
+        egui::StrokeKind::Inside,
+    );
 
     let max_val = in_series
         .iter()
@@ -79,32 +85,46 @@ fn draw_dps_sparkline(ui: &mut egui::Ui, in_series: &[f32], out_series: &[f32]) 
 pub fn show(ui: &mut egui::Ui, state: &mut CombatTabState, combat: &mut CombatService) {
     let m = combat.metrics();
 
-    // Top telemetry bar: monitoring toggle, rolling DPS, repairs, cap warfare, demo/export/reset
+    // Top telemetry bar: engagement badge, monitor toggle, rolling/peak DPS, totals, rep/cap
     theme::card_frame().show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
-            let (st_txt, st_fg, st_bg) = if combat.monitoring_active {
-                ("STATUS: WATCHING", theme::STATUS_ONLINE, theme::STATUS_ONLINE_BG)
+            let (eng_txt, eng_fg, eng_bg) = if m.is_engaged {
+                ("STATUS: HOSTILE ENGAGEMENT", theme::CARTEL_ALERT, Color32::from_rgb(0x2E, 0x10, 0x10))
             } else {
-                ("STATUS: STANDBY", theme::BONE_MUTED, theme::VOID_PANEL)
+                ("STATUS: STANDBY", theme::STATUS_ONLINE, theme::STATUS_ONLINE_BG)
             };
-            let st_btn = egui::Button::new(RichText::new(st_txt).color(st_fg).strong().small())
-                .fill(st_bg)
-                .stroke(Stroke::new(1.0_f32, st_fg));
-            if ui.add(st_btn).clicked() {
+            theme::status_pill(ui, eng_txt, eng_fg, eng_bg, eng_fg);
+
+            let (mon_txt, mon_fg, mon_bg) = if combat.monitoring_active {
+                ("● WATCHING GAMELOGS", theme::STATUS_ONLINE, theme::STATUS_ONLINE_BG)
+            } else {
+                ("○ GAMELOGS PAUSED", theme::BONE_MUTED, theme::VOID_PANEL)
+            };
+            let mon_btn = egui::Button::new(RichText::new(mon_txt).color(mon_fg).strong().small())
+                .fill(mon_bg)
+                .stroke(Stroke::new(1.0_f32, mon_fg));
+            if ui.add(mon_btn).clicked() {
                 combat.monitoring_active = !combat.monitoring_active;
             }
 
             theme::status_pill(
                 ui,
-                &format!("IN DPS (10s/60s): {:.0} / {:.0}", m.in_dps_10s, m.in_dps_60s),
+                &format!("IN DPS (10s/Peak): {:.0} / {:.0}", m.in_dps_10s, m.peak_in_dps),
                 theme::CARTEL_ALERT,
                 theme::VOID_PANEL,
                 theme::GRAPHITE_LIGHT,
             );
             theme::status_pill(
                 ui,
-                &format!("OUT DPS (10s/60s): {:.0} / {:.0}", m.out_dps_10s, m.out_dps_60s),
+                &format!("OUT DPS (10s/Peak): {:.0} / {:.0}", m.out_dps_10s, m.peak_out_dps),
                 theme::STATUS_ONLINE,
+                theme::VOID_PANEL,
+                theme::GRAPHITE_LIGHT,
+            );
+            theme::status_pill(
+                ui,
+                &format!("TOTAL (Dealt/Taken): {} / {}", m.total_out_dmg, m.total_in_dmg),
+                theme::BONE_WHITE,
                 theme::VOID_PANEL,
                 theme::GRAPHITE_LIGHT,
             );
@@ -142,11 +162,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut CombatTabState, combat: &mut CombatSe
                 }
                 if ui.add(theme::slate_button("SIMULATE")).clicked() {
                     let demo = "[ 2026.11.30 12:00:01 ] (combat) 412 from HostilePilot [Sabre] - 200mm AutoCannon II - Hits\n\
-                                [ 2026.11.30 12:00:02 ] (combat) 285 from AngelScout [Dramiel] - Heavy Pulse Laser II - Penetrates\n\
+                                [ 2026.11.30 12:00:02 ] (combat) 285 to You - AngelScout [Dramiel] - Heavy Pulse Laser II - EM - Penetrates\n\
                                 [ 2026.11.30 12:00:03 ] (combat) 510 to HostilePilot - 200mm AutoCannon II - Smashes\n\
                                 [ 2026.11.30 12:00:03 ] (combat) 360 remote shield boosted to you by LogiWing - Large Remote Shield Booster II\n\
-                                [ 2026.11.30 12:00:04 ] (combat) 240 GJ energy neutralized from BhaalgornPilot - Heavy Energy Neutralizer II\n\
-                                [ 2026.11.30 12:00:04 ] (combat) Warp scramble attempt from HostilePilot to you";
+                                [ 2026.11.30 12:00:04 ] (combat) 240 GJ energy neutralized from BhaalgornPilot [Bhaalgorn] - Heavy Energy Neutralizer II\n\
+                                [ 2026.11.30 12:00:04 ] (combat) Warp scramble attempt from HostilePilot [Sabre] to you";
                     combat.ingest_text_block(demo);
                 }
             });
@@ -159,11 +179,16 @@ pub fn show(ui: &mut egui::Ui, state: &mut CombatTabState, combat: &mut CombatSe
         }
     });
 
-    // Middle 3-column split: Damage Profile + Top Attackers + Active EWAR
+    // Middle 3-column split: Damage Profile + Top Attackers + Live 15s Active EWAR
     ui.columns(3, |cols| {
         theme::card_frame().show(&mut cols[0], |ui| {
             ui.set_min_height(170.0);
-            ui.label(RichText::new("INCOMING DAMAGE PROFILE (60s)").color(theme::BONE_WHITE).strong().small());
+            ui.label(
+                RichText::new("INCOMING DAMAGE PROFILE (60s)")
+                    .color(theme::BONE_WHITE)
+                    .strong()
+                    .small(),
+            );
             ui.separator();
             damage_bar_row(ui, "EM", m.em_pct, theme::HUD_CYAN);
             damage_bar_row(ui, "Thermal", m.thermal_pct, theme::ARMOR_ORANGE);
@@ -173,54 +198,92 @@ pub fn show(ui: &mut egui::Ui, state: &mut CombatTabState, combat: &mut CombatSe
 
         theme::card_frame().show(&mut cols[1], |ui| {
             ui.set_min_height(170.0);
-            ui.label(RichText::new("TOP HOSTILE ATTACKERS").color(theme::BONE_WHITE).strong().small());
+            ui.label(
+                RichText::new("TOP HOSTILE ATTACKERS")
+                    .color(theme::BONE_WHITE)
+                    .strong()
+                    .small(),
+            );
             ui.separator();
             theme::well_frame().show(ui, |ui| {
                 ui.set_min_size(egui::vec2(ui.available_width(), 125.0));
-                ScrollArea::vertical().id_salt("combat_attackers").max_height(125.0).show(ui, |ui| {
-                    egui::Grid::new("attackers_grid").striped(true).min_col_width(58.0).show(ui, |ui| {
-                        ui.label(RichText::new("Pilot").strong().small());
-                        ui.label(RichText::new("Hull").strong().small());
-                        ui.label(RichText::new("Total").strong().small());
-                        ui.label(RichText::new("DPS").strong().small());
-                        ui.end_row();
-                        for a in &m.top_attackers {
-                            ui.label(RichText::new(&a.attacker).small());
-                            ui.label(RichText::new(&a.ship).color(theme::HUD_AMBER).small());
-                            ui.label(RichText::new(a.total_dmg.to_string()).small());
-                            ui.label(RichText::new(format!("{:.0}", a.dps_60s)).color(theme::CARTEL_ALERT).small());
-                            ui.end_row();
-                        }
+                ScrollArea::vertical()
+                    .id_salt("combat_attackers")
+                    .max_height(125.0)
+                    .show(ui, |ui| {
+                        egui::Grid::new("attackers_grid")
+                            .striped(true)
+                            .min_col_width(58.0)
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("Pilot").strong().small());
+                                ui.label(RichText::new("Hull").strong().small());
+                                ui.label(RichText::new("Total").strong().small());
+                                ui.label(RichText::new("DPS").strong().small());
+                                ui.end_row();
+                                for a in &m.top_attackers {
+                                    ui.label(RichText::new(&a.attacker).small());
+                                    ui.label(RichText::new(&a.ship).color(theme::HUD_AMBER).small());
+                                    ui.label(RichText::new(a.total_dmg.to_string()).small());
+                                    ui.label(
+                                        RichText::new(format!("{:.0}", a.dps_60s))
+                                            .color(theme::CARTEL_ALERT)
+                                            .small(),
+                                    );
+                                    ui.end_row();
+                                }
+                            });
                     });
-                });
             });
         });
 
         theme::card_frame().show(&mut cols[2], |ui| {
             ui.set_min_height(170.0);
-            ui.label(RichText::new("⚠ ACTIVE EWAR & TACKLE").color(theme::HUD_AMBER).strong().small());
+            ui.label(
+                RichText::new(format!(
+                    "⚠ ACTIVE INCOMING EWAR (15s) [{}]",
+                    m.active_ewar_rows.len()
+                ))
+                .color(theme::HUD_AMBER)
+                .strong()
+                .small(),
+            );
             ui.separator();
             theme::well_frame().show(ui, |ui| {
                 ui.set_min_size(egui::vec2(ui.available_width(), 125.0));
-                ScrollArea::vertical().id_salt("combat_ewar_table").max_height(125.0).show(ui, |ui| {
-                    egui::Grid::new("ewar_grid").striped(true).min_col_width(58.0).show(ui, |ui| {
-                        ui.label(RichText::new("Attacker").strong().small());
-                        ui.label(RichText::new("Debuff").strong().small());
-                        ui.label(RichText::new("Dir").strong().small());
-                        ui.end_row();
-                        for e in combat.ewar_log.iter().rev().take(20) {
-                            ui.label(RichText::new(&e.attacker).small());
-                            ui.label(RichText::new(&e.ewar_type).color(theme::CARTEL_ALERT).strong().small());
-                            ui.label(RichText::new(if e.is_incoming { "IN" } else { "OUT" }).small());
-                            ui.end_row();
-                        }
+                ScrollArea::vertical()
+                    .id_salt("combat_ewar_table")
+                    .max_height(125.0)
+                    .show(ui, |ui| {
+                        egui::Grid::new("ewar_grid")
+                            .striped(true)
+                            .min_col_width(48.0)
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("Attacker").strong().small());
+                                ui.label(RichText::new("Ship").strong().small());
+                                ui.label(RichText::new("Type").strong().small());
+                                ui.label(RichText::new("Intensity").strong().small());
+                                ui.label(RichText::new("Age").strong().small());
+                                ui.end_row();
+                                for row in &m.active_ewar_rows {
+                                    ui.label(RichText::new(&row.attacker).small());
+                                    ui.label(RichText::new(&row.ship).color(theme::HUD_AMBER).small());
+                                    ui.label(
+                                        RichText::new(&row.ewar_type)
+                                            .color(theme::CARTEL_ALERT)
+                                            .strong()
+                                            .small(),
+                                    );
+                                    ui.label(RichText::new(&row.intensity).small());
+                                    ui.label(RichText::new(format!("{}s", row.age_secs)).color(theme::BONE_MUTED).small());
+                                    ui.end_row();
+                                }
+                            });
                     });
-                });
             });
         });
     });
 
-    // Bottom full-width card: LIVE COMBAT & GAMELOG EVENT STREAM
+    // Bottom full-width card: 7-column color-coded LIVE COMBAT & GAMELOG EVENT STREAM
     theme::card_frame().show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(
@@ -230,7 +293,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut CombatTabState, combat: &mut CombatSe
                     .small(),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(theme::slate_button("Parse Line")).clicked() && !state.paste_log_input.trim().is_empty() {
+                if ui.add(theme::slate_button("Parse Line")).clicked()
+                    && !state.paste_log_input.trim().is_empty()
+                {
                     combat.ingest_text_block(&state.paste_log_input);
                     state.paste_log_input.clear();
                 }
@@ -250,17 +315,46 @@ pub fn show(ui: &mut egui::Ui, state: &mut CombatTabState, combat: &mut CombatSe
                 .id_salt("combat_stream_grid")
                 .max_height(stream_h)
                 .show(ui, |ui| {
-                    if combat.event_feed.is_empty() {
+                    if combat.structured_feed.is_empty() {
                         ui.label(
-                            RichText::new("Waiting for EVE Gamelog events. Click STATUS to toggle live watching or SIMULATE to test.")
+                            RichText::new("Waiting for EVE Gamelog events. Click WATCHING GAMELOGS or SIMULATE to test.")
                                 .color(theme::BONE_MUTED)
                                 .italics()
                                 .small(),
                         );
                     } else {
-                        for line in &combat.event_feed {
-                            ui.label(RichText::new(line).monospace().small());
-                        }
+                        egui::Grid::new("combat_feed_7col")
+                            .striped(true)
+                            .min_col_width(56.0)
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("Time").strong().small());
+                                ui.label(RichText::new("Dir").strong().small());
+                                ui.label(RichText::new("Amount").strong().small());
+                                ui.label(RichText::new("Source / Target").strong().small());
+                                ui.label(RichText::new("Weapon / Info").strong().small());
+                                ui.label(RichText::new("Type").strong().small());
+                                ui.label(RichText::new("Quality").strong().small());
+                                ui.end_row();
+                                for r in combat.structured_feed.iter().take(120) {
+                                    let row_col = if r.is_ewar {
+                                        theme::HUD_AMBER
+                                    } else if r.is_repair {
+                                        theme::HUD_CYAN
+                                    } else if r.is_incoming {
+                                        theme::CARTEL_ALERT
+                                    } else {
+                                        theme::STATUS_ONLINE
+                                    };
+                                    ui.label(RichText::new(&r.time_str).monospace().color(theme::BONE_MUTED).small());
+                                    ui.label(RichText::new(&r.direction).monospace().color(row_col).strong().small());
+                                    ui.label(RichText::new(&r.amount).monospace().color(row_col).small());
+                                    ui.label(RichText::new(&r.source).small());
+                                    ui.label(RichText::new(&r.weapon).small());
+                                    ui.label(RichText::new(&r.kind).color(theme::BONE_IVORY).small());
+                                    ui.label(RichText::new(&r.quality).color(theme::BONE_MUTED).small());
+                                    ui.end_row();
+                                }
+                            });
                     }
                 });
         });

@@ -12,7 +12,7 @@
 // - Bottom Orbitron brand footer with GitHub / issue links
 
 use crate::core::alerts::{is_global_ptt_key_pressed, AlertManager, AlertTone, PTT_KEY_OPTIONS};
-use crate::core::config::AppConfig;
+use crate::core::config::{AppConfig, ChannelFilterMode};
 use crate::core::events::{AppEvent, EventBus};
 use crate::core::version;
 use crate::subsystems::combat::CombatService;
@@ -90,6 +90,10 @@ impl AuraApp {
             map_ui.focus_system(&config.current_system);
         }
 
+        let mut voip = VoipService::new();
+        voip.set_volumes(config.voip_input_gain_pct, config.voip_output_gain_pct);
+        voip.set_tx_mode(config.voip_tx_mode, config.voip_vad_threshold);
+
         Self {
             active_tab: ActiveTab::Intel,
             config,
@@ -98,7 +102,7 @@ impl AuraApp {
             intel,
             combat: CombatService::new(),
             xmpp: XmppService::new(),
-            voip: VoipService::new(),
+            voip,
             intel_ui: IntelTabState::default(),
             combat_ui: CombatTabState::default(),
             dscan_ui: DScanTabState::default(),
@@ -119,7 +123,10 @@ impl AuraApp {
         self.alerts.prune_expired_toasts();
 
         // Poll global Push-to-Talk key even when on another tab or while EVE has focus
-        if self.voip.state == VoipConnectionState::Connected && self.active_tab != ActiveTab::Voip {
+        if self.voip.state == VoipConnectionState::Connected
+            && self.active_tab != ActiveTab::Voip
+            && self.config.voip_tx_mode == crate::core::config::VoipTxMode::Ptt
+        {
             let held = is_global_ptt_key_pressed(&self.config.voip_ptt_key);
             if held != self.voip.ptt_active {
                 self.voip.set_ptt_active(held);
@@ -129,9 +136,15 @@ impl AuraApp {
         if self.last_poll.elapsed() >= Duration::from_millis(250) {
             self.last_poll = Instant::now();
             let keywords = self.config.effective_channel_keywords();
-            let (new_loc, new_intel) = self.intel.poll_chatlogs(
+            let allow_local_intel = matches!(
+                self.config.channel_filter_mode,
+                ChannelFilterMode::LocalOnly | ChannelFilterMode::AllChannels
+            );
+            let (new_loc, new_intel) = self.intel.poll_logs(
                 &self.config.chatlogs_dir(),
+                &self.config.gamelogs_dir(),
                 &keywords,
+                allow_local_intel,
                 &self.config.monitored_character,
                 self.config.max_multibox_clients,
             );
@@ -165,8 +178,9 @@ impl AuraApp {
                         } else {
                             AlertTone::IntelWarning
                         };
+                        let msg_prefix: String = rep.raw_message.chars().take(80).collect();
                         self.alerts.trigger(
-                            &format!("intel:{}", rep.system_name),
+                            &format!("intel:{}|{}", rep.system_name, msg_prefix),
                             format!("[{}] {} ({}j)", rep.threat_level.as_str(), rep.system_name, hops),
                             rep.raw_message.clone(),
                             tone,
@@ -256,7 +270,19 @@ impl AuraApp {
 }
 
 impl eframe::App for AuraApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Clean teardown: disconnect live comms sessions (wiping volatile credentials),
+        // stop audio capture/playback streams, and flush persistent settings.
+        self.xmpp.disconnect();
+        self.voip.disconnect();
+        let _ = self.config.save();
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let target_scale = self.config.ui_scale.clamp(0.75, 2.0);
+        if (ctx.pixels_per_point() - target_scale).abs() > 0.01 {
+            ctx.set_pixels_per_point(target_scale);
+        }
         self.poll_subsystems();
 
         if self.intel.monitoring_active
@@ -574,11 +600,51 @@ impl eframe::App for AuraApp {
                         ui.label("Alert Hops:");
                         ui.add(egui::DragValue::new(&mut self.config.alert_max_hops).range(1..=15));
                         ui.label("Multibox Clients:");
-                        ui.add(egui::DragValue::new(&mut self.config.max_multibox_clients).range(1..=16));
+                        ui.add(egui::DragValue::new(&mut self.config.max_multibox_clients).range(1..=32));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Channel Filter:");
+                        egui::ComboBox::from_id_salt("settings_ch_filter")
+                            .selected_text(self.config.channel_filter_mode.label())
+                            .width(230.0)
+                            .show_ui(ui, |ui| {
+                                for m in ChannelFilterMode::ALL {
+                                    ui.selectable_value(&mut self.config.channel_filter_mode, m, m.label());
+                                }
+                            });
+                        ui.label("Character:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.config.monitored_character)
+                                .desired_width(110.0),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Custom Keywords:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.config.custom_intel_channels)
+                                .desired_width(340.0),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Alert Min Level:");
+                        egui::ComboBox::from_id_salt("settings_alert_min")
+                            .selected_text(&self.config.alert_min_level)
+                            .width(100.0)
+                            .show_ui(ui, |ui| {
+                                for lvl in ["LOW", "ELEVATED", "HIGH", "CRITICAL"] {
+                                    ui.selectable_value(&mut self.config.alert_min_level, lvl.to_string(), lvl);
+                                }
+                            });
+                        ui.label("Debounce (s):");
+                        ui.add(egui::DragValue::new(&mut self.config.alert_debounce_sec).range(0..=120));
+                        ui.checkbox(&mut self.config.feed_in_range_only, "In-Range Only");
+                        ui.checkbox(&mut self.config.feed_hide_system_clears, "Hide CLR");
                     });
                     ui.horizontal(|ui| {
                         ui.checkbox(&mut self.config.alert_sound_enabled, "Audio Alert Chimes");
-                        ui.checkbox(&mut self.config.desktop_alerts_enabled, "Windows Desktop Toasts");
+                        ui.checkbox(&mut self.config.desktop_alerts_enabled, "Desktop Notifications");
+                        ui.label("UI Scale:");
+                        ui.add(egui::Slider::new(&mut self.config.ui_scale, 0.75..=1.75).step_by(0.05));
                     });
                     ui.horizontal(|ui| {
                         ui.label("Alert Volume:");
@@ -616,27 +682,40 @@ impl eframe::App for AuraApp {
             let mut open = true;
             egui::Window::new("About & Credits — A.U.R.A.")
                 .open(&mut open)
-                .resizable(false)
+                .resizable(true)
+                .default_size([520.0, 420.0])
                 .show(ctx, |ui| {
-                    ui.label(
-                        RichText::new(version::APP_FULL_NAME)
-                            .family(FontFamily::Name("Orbitron".into()))
-                            .color(theme::HUD_AMBER)
-                            .strong(),
-                    );
-                    ui.label(format!(
-                        "Standard Edition v{}  |  License: {}",
-                        version::APP_VERSION,
-                        version::LICENSE_ID
-                    ));
-                    ui.separator();
-                    ui.label("Adaptive Underworld Recon Array is your all-in-one EVE Online tool.");
-                    ui.label("This is the standard edition — the base offline-first tactical");
-                    ui.label("companion built in Rust with zero ESI calls and no AI enhancements.");
-                    ui.add_space(6.0);
-                    ui.label("Inspired by RIFT, PYFA, and dscan.info. Map data from Fuzzwork.");
-                    ui.label("EVE Online and related marks are trademarks of Fenris Creations / CCP Games.");
-                    ui.label("A.U.R.A. is an unofficial, fan-made tool with zero affiliation.");
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.label(
+                            RichText::new(version::APP_FULL_NAME)
+                                .family(FontFamily::Name("Orbitron".into()))
+                                .color(theme::HUD_AMBER)
+                                .strong()
+                                .size(16.0),
+                        );
+                        ui.label(format!(
+                            "Standard Edition v{}  |  100% Pure Rust  |  License: {}",
+                            version::APP_VERSION,
+                            version::LICENSE_ID
+                        ));
+                        ui.separator();
+                        ui.label("Adaptive Underworld Recon Array is an unofficial, offline-first EVE Online tactical companion built in 100% Pure Rust with zero ESI calls, zero cloud telemetry, and zero AI/LLM dependencies.");
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("Community Inspirations & Data Sources").color(theme::HUD_AMBER).strong());
+                        ui.label("• Tactical & Fitting Inspiration: RIFT, PYFA, dscan.info, Tripwire, Pathfinder, Wanderer");
+                        ui.label("• Map & Static Data Export (SDE): CCP Games SDE & Fuzzwork Enterprises");
+                        ui.label("• Communications Specifications: XMPP Standards Foundation (RFC 6120/6121, XEP-0045/0048/0199/0280) & The Mumble Project (Protobuf + Opus)");
+                        ui.label("• Typography: Orbitron Display Font (SIL Open Font License 1.1)");
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("Rust Ecosystem Crates").color(theme::HUD_AMBER).strong());
+                        ui.label("• GUI & Rendering: eframe / egui / egui_extras / image / rfd");
+                        ui.label("• Serialization & Data: serde / serde_json / regex / chrono / directories");
+                        ui.label("• Concurrency & Networking: crossbeam-channel / native-tls");
+                        ui.label("• Audio & Voice: cpal / rusty-opus (pure-Rust Opus VoIP codec)");
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("Legal & Trademark Notice").color(theme::HUD_AMBER).strong());
+                        ui.label("EVE Online, the EVE logo, and all associated logos, designs, artwork, and game mechanics are intellectual property of Fenris Creations / CCP Games. A.U.R.A. is an unofficial, fan-made open-source tool with zero affiliation or endorsement.");
+                    });
                 });
             if !open {
                 self.show_credits_modal = false;

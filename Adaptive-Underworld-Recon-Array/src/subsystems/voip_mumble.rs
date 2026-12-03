@@ -19,6 +19,7 @@
 // - OPSEC: Ephemeral in-memory credentials wiped on disconnect; explicit
 //   per-session opt-in required for self-signed community Mumble servers.
 
+use crate::core::config::VoipTxMode;
 use chrono::Utc;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
@@ -27,7 +28,7 @@ use rusty_opus::{Application, OpusDecoder, OpusEncoder};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -36,8 +37,10 @@ pub const OPUS_SAMPLE_RATE: usize = 48_000;
 pub const OPUS_FRAME_SAMPLES: usize = 960; // 20 ms at 48 kHz mono
 const OPUS_MAX_DECODE_SAMPLES: usize = 5760; // 120 ms max Opus packet
 const OPUS_BITRATE_BPS: i32 = 40_000;
-const MAX_SPEAKER_QUEUE_SAMPLES: usize = 9_600; // 200 ms jitter cap per speaker
+pub const MAX_SPEAKER_QUEUE_SAMPLES: usize = 9_600; // 200 ms jitter cap per speaker
 const SPEAKING_TIMEOUT: Duration = Duration::from_secs(3);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+const VAD_HANGOVER_MS: u64 = 250;
 
 #[derive(Debug, Clone)]
 pub struct MumbleChannel {
@@ -71,6 +74,7 @@ pub struct MumbleTextMsg {
 pub enum VoipConnectionState {
     Disconnected,
     Connecting,
+    Authenticating,
     Connected,
     Error(String),
 }
@@ -107,6 +111,7 @@ pub enum VoipEvent {
         speaking: bool,
     },
     TextReceived(MumbleTextMsg),
+    AudioError(String),
     Log(String),
 }
 
@@ -126,7 +131,7 @@ const MSG_USER_REMOVE: u16 = 8;
 const MSG_USER_STATE: u16 = 9;
 const MSG_TEXT_MESSAGE: u16 = 11;
 
-fn pb_write_varint(out: &mut Vec<u8>, mut val: u64) {
+pub fn pb_write_varint(out: &mut Vec<u8>, mut val: u64) {
     while val >= 0x80 {
         out.push(((val as u8) & 0x7F) | 0x80);
         val >>= 7;
@@ -134,12 +139,12 @@ fn pb_write_varint(out: &mut Vec<u8>, mut val: u64) {
     out.push(val as u8);
 }
 
-fn pb_write_field_varint(out: &mut Vec<u8>, field: u32, val: u64) {
+pub fn pb_write_field_varint(out: &mut Vec<u8>, field: u32, val: u64) {
     pb_write_varint(out, ((field as u64) << 3) | 0);
     pb_write_varint(out, val);
 }
 
-fn pb_write_field_bytes(out: &mut Vec<u8>, field: u32, data: &[u8]) {
+pub fn pb_write_field_bytes(out: &mut Vec<u8>, field: u32, data: &[u8]) {
     pb_write_varint(out, ((field as u64) << 3) | 2);
     pb_write_varint(out, data.len() as u64);
     out.extend_from_slice(data);
@@ -160,7 +165,7 @@ fn pb_read_varint(data: &[u8], pos: &mut usize) -> Option<u64> {
     None
 }
 
-fn pb_parse_fields(data: &[u8]) -> Vec<(u32, u8, Vec<u8>, u64)> {
+pub fn pb_parse_fields(data: &[u8]) -> Vec<(u32, u8, Vec<u8>, u64)> {
     let mut out = Vec::new();
     let mut pos = 0;
     while pos < data.len() {
@@ -204,6 +209,28 @@ fn pb_parse_fields(data: &[u8]) -> Vec<(u32, u8, Vec<u8>, u64)> {
         }
     }
     out
+}
+
+/// Encode a Mumble `Authenticate` protobuf payload (username, optional password,
+/// optional ACL access tokens on field 4, and `opus = true` on field 5).
+pub fn encode_authenticate_payload(
+    username: &str,
+    password: &str,
+    tokens: &[String],
+) -> Vec<u8> {
+    let mut auth_pb = Vec::new();
+    pb_write_field_bytes(&mut auth_pb, 1, username.as_bytes());
+    if !password.is_empty() {
+        pb_write_field_bytes(&mut auth_pb, 2, password.as_bytes());
+    }
+    for tok in tokens {
+        let trimmed = tok.trim();
+        if !trimmed.is_empty() {
+            pb_write_field_bytes(&mut auth_pb, 4, trimmed.as_bytes());
+        }
+    }
+    pb_write_field_varint(&mut auth_pb, 5, 1); // opus = true
+    auth_pb
 }
 
 fn send_mumble_packet<W: Write>(w: &mut W, msg_type: u16, payload: &[u8]) -> Result<(), String> {
@@ -432,14 +459,14 @@ impl LinearResampler {
 }
 
 /// Multi-speaker 48 kHz mono PCM mixer shared between the Mumble decoder and `cpal` output stream.
-struct PlaybackMixer {
+pub struct PlaybackMixer {
     speakers: HashMap<u32, VecDeque<f32>>,
     resampler: LinearResampler,
     resampled_buf: VecDeque<f32>,
 }
 
 impl PlaybackMixer {
-    fn new(output_rate: u32) -> Self {
+    pub fn new(output_rate: u32) -> Self {
         Self {
             speakers: HashMap::new(),
             resampler: LinearResampler::new(OPUS_SAMPLE_RATE as u32, output_rate),
@@ -447,12 +474,12 @@ impl PlaybackMixer {
         }
     }
 
-    fn set_output_rate(&mut self, output_rate: u32) {
+    pub fn set_output_rate(&mut self, output_rate: u32) {
         self.resampler = LinearResampler::new(OPUS_SAMPLE_RATE as u32, output_rate);
         self.resampled_buf.clear();
     }
 
-    fn push_speaker_pcm(&mut self, session: u32, samples: &[f32]) {
+    pub fn push_speaker_pcm(&mut self, session: u32, samples: &[f32]) {
         let q = self.speakers.entry(session).or_insert_with(|| VecDeque::with_capacity(2048));
         for &s in samples {
             q.push_back(s);
@@ -462,18 +489,22 @@ impl PlaybackMixer {
         }
     }
 
-    fn remove_speaker(&mut self, session: u32) {
+    pub fn speaker_queue_len(&self, session: u32) -> usize {
+        self.speakers.get(&session).map(|q| q.len()).unwrap_or(0)
+    }
+
+    pub fn remove_speaker(&mut self, session: u32) {
         self.speakers.remove(&session);
     }
 
-    fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.speakers.clear();
         self.resampled_buf.clear();
     }
 
     /// Pull `count` mono samples at the output device's native sample rate,
     /// returning the peak amplitude of the pulled block.
-    fn pull_mixed(&mut self, count: usize, gain: f32, out: &mut Vec<f32>) -> f32 {
+    pub fn pull_mixed(&mut self, count: usize, gain: f32, out: &mut Vec<f32>) -> f32 {
         out.clear();
         out.reserve(count);
 
@@ -522,8 +553,23 @@ impl PlaybackMixer {
     }
 }
 
+const TX_MODE_PTT: u8 = 0;
+const TX_MODE_VAD: u8 = 1;
+const TX_MODE_OPEN_MIC: u8 = 2;
+
+fn tx_mode_to_u8(mode: VoipTxMode) -> u8 {
+    match mode {
+        VoipTxMode::Ptt => TX_MODE_PTT,
+        VoipTxMode::Vad => TX_MODE_VAD,
+        VoipTxMode::OpenMic => TX_MODE_OPEN_MIC,
+    }
+}
+
 struct AudioControls {
     ptt_active: AtomicBool,
+    tx_mode: AtomicU8,
+    vad_threshold_bits: AtomicU32,
+    vad_active: AtomicBool,
     self_mute: AtomicBool,
     self_deaf: AtomicBool,
     input_gain_pct: AtomicU32,
@@ -536,6 +582,9 @@ impl AudioControls {
     fn new() -> Self {
         Self {
             ptt_active: AtomicBool::new(false),
+            tx_mode: AtomicU8::new(TX_MODE_PTT),
+            vad_threshold_bits: AtomicU32::new(0.03f32.to_bits()),
+            vad_active: AtomicBool::new(false),
             self_mute: AtomicBool::new(false),
             self_deaf: AtomicBool::new(false),
             input_gain_pct: AtomicU32::new(80),
@@ -567,15 +616,19 @@ fn spawn_capture_stream(
     selected_input: &str,
     controls: Arc<AudioControls>,
     audio_tx: Option<Sender<OutboundAudioMsg>>,
-) -> Option<cpal::Stream> {
+    ev_tx: Option<Sender<VoipEvent>>,
+) -> Result<cpal::Stream, String> {
     let host = cpal::default_host();
     let device = host
         .input_devices()
         .ok()
         .and_then(|mut devs| devs.find(|d| d.name().ok().as_deref() == Some(selected_input)))
-        .or_else(|| host.default_input_device())?;
+        .or_else(|| host.default_input_device())
+        .ok_or_else(|| "No audio input device available".to_string())?;
 
-    let config = device.default_input_config().ok()?;
+    let config = device
+        .default_input_config()
+        .map_err(|e| format!("Input config error: {}", e))?;
     let channels = config.channels() as usize;
     let in_rate = config.sample_rate().0;
     let fmt = config.sample_format();
@@ -586,6 +639,7 @@ fn spawn_capture_stream(
     let mut resampled_scratch: Vec<f32> = Vec::with_capacity(2048);
     let mut mono_scratch: Vec<f32> = Vec::with_capacity(2048);
     let mut was_transmitting = false;
+    let mut vad_last_voice: Option<Instant> = None;
 
     let mut handle_mono = move |mono: &[f32]| {
         let gain = (controls.input_gain_pct.load(Ordering::Relaxed).min(100) as f32) / 100.0;
@@ -593,13 +647,38 @@ fn spawn_capture_stream(
         resampler.process(mono, &mut resampled_scratch);
 
         let mut peak = 0.0f32;
+        let mut sum_sq = 0.0f32;
         for s in &mut resampled_scratch {
             *s = (*s * gain).clamp(-1.0, 1.0);
             peak = peak.max(s.abs());
+            sum_sq += (*s) * (*s);
         }
+        let rms = if resampled_scratch.is_empty() {
+            0.0
+        } else {
+            (sum_sq / resampled_scratch.len() as f32).sqrt()
+        };
         controls.mic_peak_bits.store(peak.to_bits(), Ordering::Relaxed);
 
-        let can_tx = controls.ptt_active.load(Ordering::Relaxed)
+        let tx_mode = controls.tx_mode.load(Ordering::Relaxed);
+        let gate_open = match tx_mode {
+            TX_MODE_OPEN_MIC => true,
+            TX_MODE_VAD => {
+                let thresh = f32::from_bits(controls.vad_threshold_bits.load(Ordering::Relaxed));
+                if rms >= thresh {
+                    vad_last_voice = Some(Instant::now());
+                    true
+                } else {
+                    vad_last_voice
+                        .map(|t| t.elapsed() <= Duration::from_millis(VAD_HANGOVER_MS))
+                        .unwrap_or(false)
+                }
+            }
+            _ => controls.ptt_active.load(Ordering::Relaxed),
+        };
+        controls.vad_active.store(gate_open, Ordering::Relaxed);
+
+        let can_tx = gate_open
             && !controls.self_mute.load(Ordering::Relaxed)
             && !controls.self_deaf.load(Ordering::Relaxed);
 
@@ -621,6 +700,13 @@ fn spawn_capture_stream(
         }
     };
 
+    let err_tx = ev_tx.clone();
+    let err_cb = move |err: cpal::StreamError| {
+        if let Some(ref tx) = err_tx {
+            let _ = tx.send(VoipEvent::AudioError(format!("Mic stream error: {}", err)));
+        }
+    };
+
     let stream = match fmt {
         cpal::SampleFormat::F32 => device.build_input_stream(
             &stream_cfg,
@@ -633,7 +719,7 @@ fn spawn_capture_stream(
                 }
                 handle_mono(&mono_scratch);
             },
-            |_| {},
+            err_cb,
             None,
         ),
         cpal::SampleFormat::I16 => device.build_input_stream(
@@ -647,7 +733,7 @@ fn spawn_capture_stream(
                 }
                 handle_mono(&mono_scratch);
             },
-            |_| {},
+            err_cb,
             None,
         ),
         cpal::SampleFormat::U16 => device.build_input_stream(
@@ -661,30 +747,35 @@ fn spawn_capture_stream(
                 }
                 handle_mono(&mono_scratch);
             },
-            |_| {},
+            err_cb,
             None,
         ),
-        _ => return None,
+        other => return Err(format!("Unsupported input sample format: {:?}", other)),
     };
 
-    let st = stream.ok()?;
-    st.play().ok()?;
-    Some(st)
+    let st = stream.map_err(|e| format!("Mic stream open failed: {}", e))?;
+    st.play()
+        .map_err(|e| format!("Mic stream start failed: {}", e))?;
+    Ok(st)
 }
 
 fn spawn_playback_stream(
     selected_output: &str,
     controls: Arc<AudioControls>,
     mixer: Arc<Mutex<PlaybackMixer>>,
-) -> Option<cpal::Stream> {
+    ev_tx: Option<Sender<VoipEvent>>,
+) -> Result<cpal::Stream, String> {
     let host = cpal::default_host();
     let device = host
         .output_devices()
         .ok()
         .and_then(|mut devs| devs.find(|d| d.name().ok().as_deref() == Some(selected_output)))
-        .or_else(|| host.default_output_device())?;
+        .or_else(|| host.default_output_device())
+        .ok_or_else(|| "No audio output device available".to_string())?;
 
-    let config = device.default_output_config().ok()?;
+    let config = device
+        .default_output_config()
+        .map_err(|e| format!("Output config error: {}", e))?;
     let channels = config.channels() as usize;
     let out_rate = config.sample_rate().0;
     let fmt = config.sample_format();
@@ -695,6 +786,13 @@ fn spawn_playback_stream(
     }
 
     let mut mono_out: Vec<f32> = Vec::with_capacity(2048);
+
+    let err_tx = ev_tx.clone();
+    let err_cb = move |err: cpal::StreamError| {
+        if let Some(ref tx) = err_tx {
+            let _ = tx.send(VoipEvent::AudioError(format!("Speaker stream error: {}", err)));
+        }
+    };
 
     let stream = match fmt {
         cpal::SampleFormat::F32 => device.build_output_stream(
@@ -725,7 +823,7 @@ fn spawn_playback_stream(
                     }
                 }
             },
-            |_| {},
+            err_cb,
             None,
         ),
         cpal::SampleFormat::I16 => device.build_output_stream(
@@ -757,7 +855,7 @@ fn spawn_playback_stream(
                     }
                 }
             },
-            |_| {},
+            err_cb,
             None,
         ),
         cpal::SampleFormat::U16 => device.build_output_stream(
@@ -789,15 +887,16 @@ fn spawn_playback_stream(
                     }
                 }
             },
-            |_| {},
+            err_cb,
             None,
         ),
-        _ => return None,
+        other => return Err(format!("Unsupported output sample format: {:?}", other)),
     };
 
-    let st = stream.ok()?;
-    st.play().ok()?;
-    Some(st)
+    let st = stream.map_err(|e| format!("Speaker stream open failed: {}", e))?;
+    st.play()
+        .map_err(|e| format!("Speaker stream start failed: {}", e))?;
+    Ok(st)
 }
 
 // ============================================================================
@@ -813,6 +912,10 @@ pub struct VoipService {
     pub self_mute: bool,
     pub self_deaf: bool,
     pub ptt_active: bool,
+    pub tx_mode: VoipTxMode,
+    pub vad_threshold: f32,
+    pub is_transmitting: bool,
+    pub last_audio_error: Option<String>,
     pub input_devices: Vec<String>,
     pub output_devices: Vec<String>,
     pub selected_input: String,
@@ -824,6 +927,7 @@ pub struct VoipService {
     pub text_messages: VecDeque<MumbleTextMsg>,
     pub logs: VecDeque<String>,
     cmd_tx: Option<Sender<VoipCommand>>,
+    ev_tx: Option<Sender<VoipEvent>>,
     ev_rx: Option<Receiver<VoipEvent>>,
     audio_tx: Option<Sender<OutboundAudioMsg>>,
     controls: Arc<AudioControls>,
@@ -859,6 +963,10 @@ impl VoipService {
             self_mute: false,
             self_deaf: false,
             ptt_active: false,
+            tx_mode: VoipTxMode::Ptt,
+            vad_threshold: 0.03,
+            is_transmitting: false,
+            last_audio_error: None,
             input_devices: inputs,
             output_devices: outputs,
             selected_input,
@@ -870,6 +978,7 @@ impl VoipService {
             text_messages: VecDeque::with_capacity(300),
             logs: VecDeque::with_capacity(200),
             cmd_tx: None,
+            ev_tx: None,
             ev_rx: None,
             audio_tx: None,
             controls: Arc::new(AudioControls::new()),
@@ -891,6 +1000,18 @@ impl VoipService {
         self.controls.ptt_active.store(active, Ordering::Relaxed);
     }
 
+    /// Configure voice transmission mode (`Ptt`, `Vad`, `OpenMic`) and RMS VAD threshold.
+    pub fn set_tx_mode(&mut self, mode: VoipTxMode, vad_threshold: f32) {
+        self.tx_mode = mode;
+        self.vad_threshold = vad_threshold.clamp(0.005, 0.5);
+        self.controls
+            .tx_mode
+            .store(tx_mode_to_u8(mode), Ordering::Relaxed);
+        self.controls
+            .vad_threshold_bits
+            .store(self.vad_threshold.to_bits(), Ordering::Relaxed);
+    }
+
     pub fn set_volumes(&mut self, input_pct: u32, output_pct: u32) {
         self.input_volume_pct = input_pct.min(100);
         self.output_volume_pct = output_pct.min(100);
@@ -903,16 +1024,41 @@ impl VoipService {
     }
 
     pub fn restart_audio_streams(&mut self) {
-        self._mic_stream = spawn_capture_stream(
+        self.last_audio_error = None;
+        let mut errs = Vec::new();
+        match spawn_capture_stream(
             &self.selected_input,
             self.controls.clone(),
             self.audio_tx.clone(),
-        );
-        self._spk_stream = spawn_playback_stream(
+            self.ev_tx.clone(),
+        ) {
+            Ok(st) => self._mic_stream = Some(st),
+            Err(e) => {
+                self._mic_stream = None;
+                errs.push(e);
+            }
+        }
+        match spawn_playback_stream(
             &self.selected_output,
             self.controls.clone(),
             self.mixer.clone(),
-        );
+            self.ev_tx.clone(),
+        ) {
+            Ok(st) => self._spk_stream = Some(st),
+            Err(e) => {
+                self._spk_stream = None;
+                errs.push(e);
+            }
+        }
+        if !errs.is_empty() {
+            let msg = errs.join(" | ");
+            self.last_audio_error = Some(msg.clone());
+            self.logs
+                .push_front(format!("[{}] Audio warning: {}", Utc::now().format("%H:%M:%S"), msg));
+            while self.logs.len() > 150 {
+                self.logs.pop_back();
+            }
+        }
     }
 
     pub fn connect(
@@ -920,7 +1066,29 @@ impl VoipService {
         host: String,
         port: u16,
         username: String,
+        password: String,
+        auto_channel: String,
+        allow_self_signed: bool,
+    ) {
+        self.connect_with_tokens(
+            host,
+            port,
+            username,
+            password,
+            Vec::new(),
+            auto_channel,
+            allow_self_signed,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_with_tokens(
+        &mut self,
+        host: String,
+        port: u16,
+        username: String,
         mut password: String,
+        mut tokens: Vec<String>,
         auto_channel: String,
         allow_self_signed: bool,
     ) {
@@ -929,6 +1097,7 @@ impl VoipService {
         let (ev_tx, ev_rx) = unbounded();
         let (audio_tx, audio_rx) = bounded::<OutboundAudioMsg>(16);
         self.cmd_tx = Some(cmd_tx);
+        self.ev_tx = Some(ev_tx.clone());
         self.ev_rx = Some(ev_rx);
         self.audio_tx = Some(audio_tx);
         self.own_username = username.clone();
@@ -946,6 +1115,12 @@ impl VoipService {
         self.controls
             .output_gain_pct
             .store(self.output_volume_pct, Ordering::Relaxed);
+        self.controls
+            .tx_mode
+            .store(tx_mode_to_u8(self.tx_mode), Ordering::Relaxed);
+        self.controls
+            .vad_threshold_bits
+            .store(self.vad_threshold.to_bits(), Ordering::Relaxed);
 
         self.restart_audio_streams();
 
@@ -958,6 +1133,7 @@ impl VoipService {
                 port,
                 &username,
                 &password,
+                &tokens,
                 &auto_channel,
                 allow_self_signed,
                 &cmd_rx,
@@ -966,13 +1142,20 @@ impl VoipService {
                 &controls,
                 &mixer,
             );
-            // Zeroize ephemeral password immediately on exit
+            // Zeroize ephemeral password and access tokens immediately on exit
             unsafe {
                 for b in password.as_bytes_mut() {
                     std::ptr::write_volatile(b, 0);
                 }
+                for tok in &mut tokens {
+                    for b in tok.as_bytes_mut() {
+                        std::ptr::write_volatile(b, 0);
+                    }
+                    tok.clear();
+                }
             }
             password.clear();
+            tokens.clear();
 
             if let Ok(mut m) = mixer.lock() {
                 m.clear();
@@ -994,11 +1177,14 @@ impl VoipService {
         if let Some(tx) = self.cmd_tx.take() {
             let _ = tx.send(VoipCommand::Disconnect);
         }
+        self.ev_tx = None;
         self.audio_tx = None;
         self._mic_stream = None;
         self._spk_stream = None;
         self.controls.ptt_active.store(false, Ordering::Relaxed);
+        self.controls.vad_active.store(false, Ordering::Relaxed);
         self.ptt_active = false;
+        self.is_transmitting = false;
         self.mic_level = 0.0;
         self.inbound_level = 0.0;
         if let Ok(mut m) = self.mixer.lock() {
@@ -1075,6 +1261,9 @@ impl VoipService {
         self.mic_level = (self.mic_level * 0.65 + raw_mic * 0.35).clamp(0.0, 1.0);
         let raw_spk = f32::from_bits(self.controls.spk_peak_bits.load(Ordering::Relaxed));
         self.inbound_level = (self.inbound_level * 0.65 + raw_spk * 0.35).clamp(0.0, 1.0);
+        self.is_transmitting = self.controls.vad_active.load(Ordering::Relaxed)
+            && !self.self_mute
+            && !self.self_deaf;
 
         let Some(ref rx) = self.ev_rx else {
             return;
@@ -1164,6 +1353,14 @@ impl VoipService {
                         self.text_messages.pop_back();
                     }
                 }
+                VoipEvent::AudioError(err) => {
+                    self.last_audio_error = Some(err.clone());
+                    self.logs
+                        .push_front(format!("[{}] Audio error: {}", Utc::now().format("%H:%M:%S"), err));
+                    while self.logs.len() > 150 {
+                        self.logs.pop_back();
+                    }
+                }
                 VoipEvent::Log(line) => {
                     self.logs
                         .push_front(format!("[{}] {}", Utc::now().format("%H:%M:%S"), line));
@@ -1186,6 +1383,7 @@ fn run_mumble_session(
     port: u16,
     username: &str,
     password: &str,
+    tokens: &[String],
     auto_channel: &str,
     allow_self_signed: bool,
     cmd_rx: &Receiver<VoipCommand>,
@@ -1234,18 +1432,14 @@ fn run_mumble_session(
     pb_write_field_bytes(&mut ver_pb, 3, std::env::consts::OS.as_bytes());
     send_mumble_packet(&mut tls, MSG_VERSION, &ver_pb)?;
 
-    // 2. Send Authenticate (advertising Opus support)
-    let mut auth_pb = Vec::new();
-    pb_write_field_bytes(&mut auth_pb, 1, username.as_bytes());
-    if !password.is_empty() {
-        pb_write_field_bytes(&mut auth_pb, 2, password.as_bytes());
-    }
-    pb_write_field_varint(&mut auth_pb, 5, 1); // opus = true
+    // 2. Send Authenticate (advertising Opus support + optional ACL access tokens)
+    let auth_pb = encode_authenticate_payload(username, password, tokens);
     send_mumble_packet(&mut tls, MSG_AUTHENTICATE, &auth_pb)?;
 
-    let _ = ev_tx.send(VoipEvent::StateChanged(VoipConnectionState::Connected));
+    // Stay in Authenticating until the server confirms with MSG_SERVER_SYNC
+    let _ = ev_tx.send(VoipEvent::StateChanged(VoipConnectionState::Authenticating));
     let _ = ev_tx.send(VoipEvent::Log(format!(
-        "Authenticated to {} as {} (48 kHz Pure-Rust Opus)",
+        "Authenticating to {} as {} (awaiting ServerSync)...",
         host, username
     )));
 
@@ -1254,9 +1448,14 @@ fn run_mumble_session(
         .set_read_timeout(Some(Duration::from_millis(10)))
         .ok();
     let mut last_ping = Instant::now();
+    let auth_started = Instant::now();
+    let mut synced = false;
     let mut self_session: u32 = 0;
 
     loop {
+        if !synced && auth_started.elapsed() > HANDSHAKE_TIMEOUT {
+            return Err("Mumble authentication timed out waiting for ServerSync (30s)".to_string());
+        }
         // Periodic Mumble Ping (every 15s)
         if last_ping.elapsed() >= Duration::from_secs(15) {
             last_ping = Instant::now();
@@ -1422,6 +1621,14 @@ fn run_mumble_session(
                                 self_session = v as u32;
                                 let _ = ev_tx.send(VoipEvent::SelfSession(self_session));
                             }
+                        }
+                        if !synced {
+                            synced = true;
+                            let _ = ev_tx.send(VoipEvent::StateChanged(VoipConnectionState::Connected));
+                            let _ = ev_tx.send(VoipEvent::Log(format!(
+                                "Synced to {} as {} (48 kHz Pure-Rust Opus)",
+                                host, username
+                            )));
                         }
                         // Auto-join requested channel path once synced
                         if !auto_channel.trim().is_empty() {

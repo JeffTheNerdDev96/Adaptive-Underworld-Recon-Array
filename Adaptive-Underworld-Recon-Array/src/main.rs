@@ -7,14 +7,8 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod core;
-mod subsystems;
-mod ui;
-#[cfg(test)]
-mod tests;
-
-use crate::core::version;
-use crate::ui::app::AuraApp;
+use aura_rust::core::{error_handler, paths, version};
+use aura_rust::ui::app::AuraApp;
 
 fn load_app_icon() -> Option<egui::IconData> {
     let bytes = include_bytes!("../assets/brand/app_icon.png");
@@ -28,6 +22,10 @@ fn load_app_icon() -> Option<egui::IconData> {
 }
 
 fn main() -> eframe::Result<()> {
+    // Install pure-Rust crash logger & clean rotated logs older than 3 days.
+    error_handler::install_panic_hook();
+    paths::cleanup_old_logs(3);
+
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(format!("{} — {}", version::APP_NAME, version::APP_FULL_NAME))
         .with_inner_size([1360.0, 840.0])

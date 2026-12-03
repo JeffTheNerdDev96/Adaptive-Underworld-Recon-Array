@@ -58,9 +58,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut CompositionTabState) {
                 state.assessment = evaluate_matchup(&state.friendly_input, &state.hostile_input);
             }
             ui.label(
-                RichText::new(format!("{} hulls", state.assessment.friendly.total_ships))
-                    .color(theme::BONE_MUTED)
-                    .small(),
+                RichText::new(format!(
+                    "{} hulls · {} unmatched",
+                    state.assessment.friendly.total_ships,
+                    state.assessment.friendly.unmatched_lines
+                ))
+                .color(theme::BONE_MUTED)
+                .small(),
             );
         });
 
@@ -90,9 +94,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut CompositionTabState) {
                 state.assessment = evaluate_matchup(&state.friendly_input, &state.hostile_input);
             }
             ui.label(
-                RichText::new(format!("{} hulls", state.assessment.hostile.total_ships))
-                    .color(theme::BONE_MUTED)
-                    .small(),
+                RichText::new(format!(
+                    "{} hulls · {} unmatched",
+                    state.assessment.hostile.total_ships,
+                    state.assessment.hostile.unmatched_lines
+                ))
+                .color(theme::BONE_MUTED)
+                .small(),
             );
         });
     });

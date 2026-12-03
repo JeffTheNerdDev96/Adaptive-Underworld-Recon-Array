@@ -8,15 +8,18 @@
 // Fitting Lab & Full EVE Online Dogma Calculation Engine (Official CCP SDE):
 // - Backed 100% by official CCP Static Data Export (data/eve_dogma.json)
 // - EFT import/export parser ([Ship, Fit Name], Low/Med/High/Rig/Sub/Drone/Cargo)
-// - Full CCP Dogma modifier graph, stacking penalties, skill profiles (All V / IV / 0)
-// - Event-driven closed-form capacitor simulation, DPS/Volley, Tank EHP/s, Mobility & Targeting
-// - Pirate implant sets, Combat boosters, and J-Space Wormhole Weather
+// - Real SDE `CAT_IMPLANT` pirate implant sets & boosters + per-skill overrides
+// - Full 6-phenomenon Wormhole weather (C1-C6) with live capacitor re-simulation
+// - Pre-fit validation: slot limits, turret/launcher hardpoints, rig size,
+//   `maxGroupFitted` limits, and unrecognized module rejection
 
 use crate::core::eve_data::ResistProfile;
 use crate::subsystems::dogma_engine::{
-    dogma_sde, evaluate_dogma_fit, EngineDroneInput, EngineModuleInput, ModState, CAT_DRONE,
-    CAT_MODULE, CAT_SUBSYSTEM,
+    dogma_sde, evaluate_dogma_fit_full, simulate_capacitor, EngineDroneInput, EngineModuleInput,
+    ModState, ModuleDogmaSummary, ATTR_MAX_GROUP_FITTED, ATTR_RIG_SIZE, CAT_DRONE, CAT_MODULE,
+    CAT_SHIP, CAT_SUBSYSTEM,
 };
+use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
 pub struct FittedModule {
@@ -24,6 +27,8 @@ pub struct FittedModule {
     pub charge: Option<String>,
     pub online: bool,
     pub overheated: bool,
+    /// When `true` and `online == true`, active modules are kept online but deactivated (`ModState::Online`).
+    pub inactive_online: bool,
     pub slot_kind: String, // "Low", "Med", "High", "Rig", "Subsystem"
 }
 
@@ -45,7 +50,9 @@ pub struct ShipFit {
     pub drones: Vec<DroneStack>,
     pub cargo: Vec<(String, usize)>,
     pub skill_level: u8, // 5 = All V (default), 4 = All IV, 0 = Base Hull
+    pub skill_overrides: HashMap<String, u8>,
     pub implant_set: String,
+    pub custom_implants: Vec<String>,
     pub booster: String,
     pub weather_effect: String,
     pub weather_class: String,
@@ -64,7 +71,9 @@ impl Default for ShipFit {
             drones: Vec::new(),
             cargo: Vec::new(),
             skill_level: 5,
+            skill_overrides: HashMap::new(),
             implant_set: "None".to_string(),
+            custom_implants: Vec::new(),
             booster: "None".to_string(),
             weather_effect: "None".to_string(),
             weather_class: "C3".to_string(),
@@ -101,6 +110,7 @@ pub struct FitStats {
     pub hull_ehp: f64,
     pub total_ehp: f64,
     pub lowest_ehp: f64,
+    pub passive_shield_hps: f64,
     pub passive_shield_ehps: f64,
     pub active_shield_ehps: f64,
     pub active_armor_ehps: f64,
@@ -118,6 +128,9 @@ pub struct FitStats {
     pub weapon_dps: f64,
     pub drone_dps: f64,
     pub total_dps: f64,
+    pub turret_volley: f64,
+    pub missile_volley: f64,
+    pub drone_volley: f64,
     pub alpha_volley: f64,
     pub active_rep_hps: f64,
     pub active_drones_count: usize,
@@ -135,6 +148,7 @@ pub struct FitStats {
     pub max_locked_targets: usize,
     pub sensor_type: String,
     pub sensor_strength: f64,
+    pub modules: Vec<ModuleDogmaSummary>,
     pub warnings: Vec<String>,
 }
 
@@ -156,6 +170,52 @@ pub fn calculate_layer_ehp(hp: f64, r: &ResistProfile) -> f64 {
         hp * 10000.0
     } else {
         hp / avg_res
+    }
+}
+
+fn avg_resist_multiplier(r: &ResistProfile) -> f64 {
+    let avg_res = ((1.0 - r.em) + (1.0 - r.thermal) + (1.0 - r.kinetic) + (1.0 - r.explosive)) / 4.0;
+    if avg_res <= 0.0001 {
+        10000.0
+    } else {
+        1.0 / avg_res
+    }
+}
+
+fn scale_resist_profile(r: &mut ResistProfile, delta: f64) {
+    // Wormhole resist modifiers adjust damage-taken factor (negative delta = resist penalty)
+    let factor = (1.0 - delta).max(0.05);
+    r.em = (1.0 - (1.0 - r.em) * factor).clamp(0.0, 0.99);
+    r.thermal = (1.0 - (1.0 - r.thermal) * factor).clamp(0.0, 0.99);
+    r.kinetic = (1.0 - (1.0 - r.kinetic) * factor).clamp(0.0, 0.99);
+    r.explosive = (1.0 - (1.0 - r.explosive) * factor).clamp(0.0, 0.99);
+}
+
+/// Expand a High-grade pirate implant set name into its 6 official CCP SDE `CAT_IMPLANT` names.
+fn expand_implant_set(set_name: &str) -> Vec<String> {
+    let base = match set_name {
+        "High-grade Amulet" => "High-grade Amulet",
+        "High-grade Nirvana" => "High-grade Nirvana",
+        "High-grade Crystal" => "High-grade Crystal",
+        "High-grade Asklepian" => "High-grade Asklepian",
+        "High-grade Snake" => "High-grade Snake",
+        "High-grade Nomad" => "High-grade Nomad",
+        _ => return Vec::new(),
+    };
+    ["Alpha", "Beta", "Gamma", "Delta", "Epsilon", "Omega"]
+        .iter()
+        .map(|slot| format!("{} {}", base, slot))
+        .collect()
+}
+
+/// Map UI combat booster preset name to official CCP SDE `CAT_IMPLANT` name.
+fn expand_booster(booster: &str) -> Vec<String> {
+    match booster {
+        "Blue Pill (Improved)" => vec!["Improved Blue Pill Booster".to_string()],
+        "Exile (Improved)" => vec!["Improved Exile Booster".to_string()],
+        "Drop (Improved)" => vec!["Improved Drop Booster".to_string()],
+        "Quafe Zero" => vec!["Quafe Zero Classic".to_string()],
+        _ => Vec::new(),
     }
 }
 
@@ -228,6 +288,15 @@ pub fn parse_eft(raw_text: &str) -> ShipFit {
             }
         }
 
+        // Single-quantity drone without `xN` in drone/cargo sections
+        if section_idx >= 4 && sde.resolve_type(&cleaned_line, Some(CAT_DRONE)).is_some() {
+            fit.drones.push(DroneStack {
+                name: cleaned_line,
+                qty: 1,
+            });
+            continue;
+        }
+
         let (mod_name, charge) = if let Some((m, c)) = cleaned_line.split_once(',') {
             (m.trim().to_string(), Some(c.trim().to_string()))
         } else {
@@ -247,7 +316,11 @@ pub fn parse_eft(raw_text: &str) -> ShipFit {
                 2 => "High",
                 3 => "Rig",
                 4 => "Subsystem",
-                _ => "Rig",
+                _ => {
+                    // Never fall unrecognized cargo/misc lines into rig_slots!
+                    fit.cargo.push((mod_name, 1));
+                    continue;
+                }
             }
         };
 
@@ -256,6 +329,7 @@ pub fn parse_eft(raw_text: &str) -> ShipFit {
             charge,
             online,
             overheated: false,
+            inactive_online: false,
             slot_kind: slot_kind.to_string(),
         };
 
@@ -271,28 +345,35 @@ pub fn parse_eft(raw_text: &str) -> ShipFit {
     fit
 }
 
+/// Export a `ShipFit` to canonical EFT format with `[Empty ... slot]` placeholders
+/// for empty racks so positional EFT blocks stay aligned in external tools.
 pub fn export_eft(fit: &ShipFit) -> String {
     let mut out = format!("[{}, {}]\n\n", fit.hull, fit.fit_name);
-    let push_slot = |out: &mut String, mods: &[FittedModule]| {
-        for m in mods {
-            out.push_str(&m.name);
-            if let Some(ref c) = m.charge {
-                out.push_str(", ");
-                out.push_str(c);
-            }
-            if !m.online {
-                out.push_str(" /OFFLINE");
-            }
+    let push_slot = |out: &mut String, mods: &[FittedModule], empty_label: &str| {
+        if mods.is_empty() {
+            out.push_str(empty_label);
             out.push('\n');
+        } else {
+            for m in mods {
+                out.push_str(&m.name);
+                if let Some(ref c) = m.charge {
+                    out.push_str(", ");
+                    out.push_str(c);
+                }
+                if !m.online {
+                    out.push_str(" /OFFLINE");
+                }
+                out.push('\n');
+            }
         }
         out.push('\n');
     };
-    push_slot(&mut out, &fit.low_slots);
-    push_slot(&mut out, &fit.med_slots);
-    push_slot(&mut out, &fit.high_slots);
-    push_slot(&mut out, &fit.rig_slots);
+    push_slot(&mut out, &fit.low_slots, "[Empty Low slot]");
+    push_slot(&mut out, &fit.med_slots, "[Empty Med slot]");
+    push_slot(&mut out, &fit.high_slots, "[Empty High slot]");
+    push_slot(&mut out, &fit.rig_slots, "[Empty Rig slot]");
     if !fit.sub_slots.is_empty() {
-        push_slot(&mut out, &fit.sub_slots);
+        push_slot(&mut out, &fit.sub_slots, "");
     }
     if !fit.drones.is_empty() {
         for d in &fit.drones {
@@ -322,8 +403,10 @@ pub fn calculate_fit_stats(fit: &ShipFit) -> FitStats {
             Some(ModState::Offline)
         } else if fm.overheated {
             Some(ModState::Overheated)
+        } else if fm.inactive_online {
+            Some(ModState::Online)
         } else {
-            None // Auto: active for active modules, online/passive for passive/online/rig/sub
+            None // Auto: active for active modules, online/passive for passive/rig/sub
         };
         mods_in.push(EngineModuleInput {
             name: fm.name.clone(),
@@ -338,139 +421,189 @@ pub fn calculate_fit_stats(fit: &ShipFit) -> FitStats {
         .map(|d| EngineDroneInput {
             name: d.name.clone(),
             qty: d.qty,
+            active: None,
         })
         .collect();
 
-    let res = evaluate_dogma_fit(&fit.hull, &mods_in, &drones_in, fit.skill_level);
+    // Expand implant sets + custom implants + boosters into real SDE `CAT_IMPLANT` names
+    let mut implants = expand_implant_set(&fit.implant_set);
+    implants.extend(fit.custom_implants.iter().cloned());
+    let boosters = expand_booster(&fit.booster);
+
+    let res = evaluate_dogma_fit_full(
+        &fit.hull,
+        &mods_in,
+        &drones_in,
+        &implants,
+        &boosters,
+        fit.skill_level,
+        &fit.skill_overrides,
+    );
 
     let mut shield_hp = res.shield_hp;
     let mut armor_hp = res.armor_hp;
     let hull_hp = res.hull_hp;
+    let mut shield_resists = res.shield_resists;
+    let mut armor_resists = res.armor_resists;
     let mut max_velocity = res.max_velocity;
     let mut cold_velocity = res.cold_velocity;
     let mut align_time_s = res.align_time_s;
-    let mut active_shield_ehps = res.active_shield_ehps;
-    let mut active_armor_ehps = res.active_armor_ehps;
-    let mut active_rep_hps = res.active_shield_hps + res.active_armor_hps;
+    let mut sig_radius = res.sig_radius;
+    let mut lock_range_km = res.lock_range_km;
+    let mut passive_shield_hps = res.passive_shield_hps;
+    let mut active_shield_hps = res.active_shield_hps;
+    let mut active_armor_hps = res.active_armor_hps;
     let mut turret_dps = res.turret_dps;
     let mut missile_dps = res.missile_dps;
+    let mut drone_dps = res.drone_dps;
+    let mut alpha_volley = res.alpha_volley;
+    let mut cap_capacity = res.cap_capacity;
     let mut cap_recharge_s = res.cap_recharge_s;
-    let mut hp_scaled = false;
+    let mut cap_stable = res.cap_stable;
+    let mut cap_stable_pct = res.cap_stable_pct;
+    let mut cap_lasts_seconds = res.cap_lasts_seconds;
+    let mut hp_or_res_scaled = false;
+    let mut cap_changed = false;
 
-    // Pirate Implant sets (canonical 1-6 High-Grade set multipliers)
-    match fit.implant_set.as_str() {
-        "High-grade Amulet" => {
-            armor_hp *= 1.5393;
-            hp_scaled = true;
-        }
-        "High-grade Nirvana" => {
-            shield_hp *= 1.5393;
-            hp_scaled = true;
-        }
-        "High-grade Crystal" => {
-            active_shield_ehps *= 1.5363;
-            active_rep_hps *= 1.5363;
-        }
-        "High-grade Asklepian" => {
-            active_armor_ehps *= 1.5363;
-            active_rep_hps *= 1.5363;
-        }
-        "High-grade Snake" => {
-            max_velocity *= 1.2473;
-            cold_velocity *= 1.2473;
-        }
-        "High-grade Nomad" => {
-            align_time_s *= 0.779;
-        }
-        _ => {}
-    }
-
-    // Combat Boosters
-    match fit.booster.as_str() {
-        "Blue Pill (Improved)" => {
-            active_shield_ehps *= 1.25;
-            active_rep_hps *= 1.25;
-        }
-        "Exile (Improved)" => {
-            active_armor_ehps *= 1.25;
-            active_rep_hps *= 1.25;
-        }
-        "Drop (Improved)" => {
-            turret_dps *= 1.10;
-        }
-        "Quafe Zero" => {
-            max_velocity *= 1.05;
-            cold_velocity *= 1.05;
-        }
-        _ => {}
-    }
-
-    // J-Space Weather effects
+    // J-Space Wormhole Weather effects (all 6 phenomena across C1–C6)
     if fit.weather_effect != "None" {
         if let Some((_, mods)) = crate::subsystems::wormhole::WormholeChain::weather_effects(
             &fit.weather_effect,
             &fit.weather_class,
         ) {
+            // 1. Hull/Layer HP & Resists (Wolf-Rayet, Pulsar)
             if let Some(&v) = mods.get("armor_hp") {
-                armor_hp *= 1.0 + v;
-                hp_scaled = true;
+                armor_hp *= (1.0 + v).max(0.1);
+                hp_or_res_scaled = true;
             }
             if let Some(&v) = mods.get("shield_hp") {
-                shield_hp *= 1.0 + v;
-                hp_scaled = true;
+                shield_hp *= (1.0 + v).max(0.1);
+                passive_shield_hps *= (1.0 + v).max(0.1);
+                hp_or_res_scaled = true;
+            }
+            if let Some(&v) = mods.get("shield_resist") {
+                scale_resist_profile(&mut shield_resists, v);
+                hp_or_res_scaled = true;
+            }
+            if let Some(&v) = mods.get("armor_resist") {
+                scale_resist_profile(&mut armor_resists, v);
+                hp_or_res_scaled = true;
+            }
+            // 2. Capacitor (Pulsar, Cataclysmic Variable)
+            if let Some(&v) = mods.get("cap_capacity") {
+                cap_capacity *= (1.0 + v).max(0.1);
+                cap_changed = true;
             }
             if let Some(&v) = mods.get("cap_recharge") {
                 cap_recharge_s *= (1.0 - v).max(0.2);
+                cap_changed = true;
             }
+            // 3. Repairs (Cataclysmic Variable)
+            if let Some(&v) = mods.get("local_repair") {
+                let f = (1.0 + v).max(0.1);
+                active_shield_hps *= f;
+                active_armor_hps *= f;
+            }
+            // 4. Offense (Magnetar, Wolf-Rayet, Red Giant)
             if let Some(&v) = mods.get("damage") {
-                turret_dps *= 1.0 + v;
-                missile_dps *= 1.0 + v;
+                let f = (1.0 + v).max(0.1);
+                turret_dps *= f;
+                missile_dps *= f;
+                drone_dps *= f;
+                alpha_volley *= f;
+            }
+            if let Some(&v) = mods.get("small_weapon_dmg").or_else(|| mods.get("small_energy_dmg")) {
+                // Apply to small-hull fits (frigates/destroyers)
+                if sig_radius < 100.0 {
+                    let f = (1.0 + v).max(0.1);
+                    turret_dps *= f;
+                    alpha_volley *= f;
+                }
+            }
+            if let Some(&v) = mods.get("overheat_bonus") {
+                // Boost overheated weapon DPS proportionally
+                let any_oh = fit.high_slots.iter().any(|m| m.overheated);
+                if any_oh {
+                    let f = (1.0 + v * 0.15).max(0.1);
+                    turret_dps *= f;
+                    missile_dps *= f;
+                    alpha_volley *= f;
+                }
+            }
+            // 5. Mobility & Targeting (Black Hole, Wolf-Rayet, Pulsar)
+            if let Some(&v) = mods.get("velocity") {
+                let f = (1.0 + v).max(0.1);
+                max_velocity *= f;
+                cold_velocity *= f;
+            }
+            if let Some(&v) = mods.get("inertia") {
+                align_time_s *= (1.0 + v).max(0.1);
+            }
+            if let Some(&v) = mods.get("sig_radius") {
+                sig_radius *= (1.0 + v).max(0.1);
+            }
+            if let Some(&v) = mods.get("lock_range") {
+                lock_range_km *= (1.0 + v).max(0.1);
             }
         }
     }
 
-    let shield_ehp = if hp_scaled {
-        calculate_layer_ehp(shield_hp, &res.shield_resists)
+    if cap_changed {
+        let (st, pct, lasts) = simulate_capacitor(cap_capacity, cap_recharge_s, &res.cap_events);
+        cap_stable = st;
+        cap_stable_pct = pct;
+        cap_lasts_seconds = lasts;
+    }
+
+    let shield_ehp = if hp_or_res_scaled {
+        calculate_layer_ehp(shield_hp, &shield_resists)
     } else {
         res.shield_ehp
     };
-    let armor_ehp = if hp_scaled {
-        calculate_layer_ehp(armor_hp, &res.armor_resists)
+    let armor_ehp = if hp_or_res_scaled {
+        calculate_layer_ehp(armor_hp, &armor_resists)
     } else {
         res.armor_ehp
     };
     let hull_ehp = res.hull_ehp;
     let total_ehp = shield_ehp + armor_ehp + hull_ehp;
 
-    let lowest_ehp = if hp_scaled {
+    let lowest_ehp = if hp_or_res_scaled {
         let ehp_dt = |rs: f64, ra: f64, rh: f64| {
             shield_hp / (1.0 - rs).max(0.0001)
                 + armor_hp / (1.0 - ra).max(0.0001)
                 + hull_hp / (1.0 - rh).max(0.0001)
         };
-        ehp_dt(res.shield_resists.em, res.armor_resists.em, res.hull_resists.em)
+        ehp_dt(shield_resists.em, armor_resists.em, res.hull_resists.em)
             .min(ehp_dt(
-                res.shield_resists.thermal,
-                res.armor_resists.thermal,
+                shield_resists.thermal,
+                armor_resists.thermal,
                 res.hull_resists.thermal,
             ))
             .min(ehp_dt(
-                res.shield_resists.kinetic,
-                res.armor_resists.kinetic,
+                shield_resists.kinetic,
+                armor_resists.kinetic,
                 res.hull_resists.kinetic,
             ))
             .min(ehp_dt(
-                res.shield_resists.explosive,
-                res.armor_resists.explosive,
+                shield_resists.explosive,
+                armor_resists.explosive,
                 res.hull_resists.explosive,
             ))
     } else {
         res.lowest_ehp
     };
 
+    let shield_mult = avg_resist_multiplier(&shield_resists);
+    let armor_mult = avg_resist_multiplier(&armor_resists);
+    let passive_shield_ehps = passive_shield_hps * shield_mult;
+    let active_shield_ehps = active_shield_hps * shield_mult;
+    let active_armor_ehps = active_armor_hps * armor_mult;
+    let active_rep_hps = active_shield_hps + active_armor_hps;
+
     let weapon_dps = turret_dps + missile_dps;
-    let total_dps = weapon_dps + res.drone_dps;
-    let total_tank_ehps = res.passive_shield_ehps + active_shield_ehps + active_armor_ehps;
+    let total_dps = weapon_dps + drone_dps;
+    let total_tank_ehps = passive_shield_ehps + active_shield_ehps + active_armor_ehps;
 
     let mut warnings = res.warnings;
     if res.hull_found {
@@ -511,36 +644,40 @@ pub fn calculate_fit_stats(fit: &ShipFit) -> FitStats {
         shield_hp,
         armor_hp,
         hull_hp,
-        shield_resists: res.shield_resists,
-        armor_resists: res.armor_resists,
+        shield_resists,
+        armor_resists,
         hull_resists: res.hull_resists,
         shield_ehp,
         armor_ehp,
         hull_ehp,
         total_ehp,
         lowest_ehp,
-        passive_shield_ehps: res.passive_shield_ehps,
+        passive_shield_hps,
+        passive_shield_ehps,
         active_shield_ehps,
         active_armor_ehps,
         total_tank_ehps,
-        cap_capacity: res.cap_capacity,
+        cap_capacity,
         cap_recharge_s,
         cap_peak_gj_s: if cap_recharge_s > 0.0 {
-            2.5 * res.cap_capacity / cap_recharge_s
+            2.5 * cap_capacity / cap_recharge_s
         } else {
             res.cap_peak_gj_s
         },
         cap_drain_gj_s: res.cap_drain_gj_s,
         cap_inject_gj_s: res.cap_inject_gj_s,
-        cap_stable: res.cap_stable,
-        cap_stable_pct: res.cap_stable_pct,
-        cap_lasts_seconds: res.cap_lasts_seconds,
+        cap_stable,
+        cap_stable_pct,
+        cap_lasts_seconds,
         turret_dps,
         missile_dps,
         weapon_dps,
-        drone_dps: res.drone_dps,
+        drone_dps,
         total_dps,
-        alpha_volley: res.alpha_volley,
+        turret_volley: res.turret_volley,
+        missile_volley: res.missile_volley,
+        drone_volley: res.drone_volley,
+        alpha_volley,
         active_rep_hps,
         active_drones_count: res.active_drones_count,
         drone_bw_used: res.drone_bw_used,
@@ -551,21 +688,20 @@ pub fn calculate_fit_stats(fit: &ShipFit) -> FitStats {
         max_velocity,
         align_time_s,
         warp_speed: res.warp_speed,
-        sig_radius: res.sig_radius,
-        lock_range_km: res.lock_range_km,
+        sig_radius,
+        lock_range_km,
         scan_resolution: res.scan_resolution,
         max_locked_targets: res.max_locked_targets,
         sensor_type: res.sensor_type,
         sensor_strength: res.sensor_strength,
+        modules: res.modules,
         warnings,
     }
 }
 
 /// Validates whether `mod_name` can be fitted onto `fit` given its current Dogma-evaluated
-/// `stats` (slot counts and Turret/Launcher hardpoints).
-///
-/// Returns `Ok(slot_kind)` ("High", "Med", "Low", "Rig", or "Subsystem") if allowed,
-/// or `Err(alert_message)` explaining which hull slot or hardpoint limit has been reached.
+/// `stats`: unrecognized module check, rack slot counts, Turret/Launcher hardpoints,
+/// Rig size matching (`ATTR_RIG_SIZE`), and `maxGroupFitted` (`ATTR_MAX_GROUP_FITTED`).
 pub fn validate_module_addition(
     fit: &ShipFit,
     stats: &FitStats,
@@ -576,20 +712,20 @@ pub fn validate_module_addition(
         .resolve_type(mod_name, Some(CAT_MODULE))
         .or_else(|| sde.resolve_type(mod_name, Some(CAT_SUBSYSTEM)));
 
+    // 0. Reject unrecognized modules cleanly
     let slot_kind: &'static str = if let Some(mt) = sde_type {
         sde.slot_type(mt).unwrap_or("Low")
+    } else if let Some((_, m)) = crate::core::eve_data::eve_data().lookup_module(mod_name) {
+        match m.slot.to_lowercase().as_str() {
+            "high" => "High",
+            "med" | "medium" | "mid" => "Med",
+            "low" => "Low",
+            "rig" => "Rig",
+            "subsystem" | "sub" => "Subsystem",
+            _ => "Low",
+        }
     } else {
-        crate::core::eve_data::eve_data()
-            .lookup_module(mod_name)
-            .map(|(_, m)| match m.slot.to_lowercase().as_str() {
-                "high" => "High",
-                "med" | "medium" | "mid" => "Med",
-                "low" => "Low",
-                "rig" => "Rig",
-                "subsystem" | "sub" => "Subsystem",
-                _ => "Low",
-            })
-            .unwrap_or("Low")
+        return Err(format!("Unrecognized EVE Online module: '{}'.", mod_name));
     };
 
     if !stats.hull_found {
@@ -613,10 +749,7 @@ pub fn validate_module_addition(
     };
 
     if max == 0 {
-        return Err(format!(
-            "No {} slots available on {} (0/0).",
-            rack_label, hull
-        ));
+        return Err(format!("No {} slots available on {} (0/0).", rack_label, hull));
     }
     if used >= max {
         return Err(format!(
@@ -625,14 +758,11 @@ pub fn validate_module_addition(
         ));
     }
 
-    // 2. Check Turret / Launcher hardpoint limits
     if let Some(mt) = sde_type {
+        // 2. Check Turret / Launcher hardpoint limits
         if sde.is_turret(mt) {
             if stats.turrets_max == 0 {
-                return Err(format!(
-                    "{} has no Turret hardpoints available (0/0) for {}.",
-                    hull, mod_name
-                ));
+                return Err(format!("{} has no Turret hardpoints available (0/0) for {}.", hull, mod_name));
             }
             if stats.turrets_used >= stats.turrets_max {
                 return Err(format!(
@@ -643,16 +773,65 @@ pub fn validate_module_addition(
         }
         if sde.is_launcher(mt) {
             if stats.launchers_max == 0 {
-                return Err(format!(
-                    "{} has no Launcher hardpoints available (0/0) for {}.",
-                    hull, mod_name
-                ));
+                return Err(format!("{} has no Launcher hardpoints available (0/0) for {}.", hull, mod_name));
             }
             if stats.launchers_used >= stats.launchers_max {
                 return Err(format!(
                     "No more Launcher hardpoints available on {} ({}/{} fitted).",
                     hull, stats.launchers_used, stats.launchers_max
                 ));
+            }
+        }
+
+        // 3. Check Rig Size compatibility (`ATTR_RIG_SIZE` 1547)
+        if slot_kind == "Rig" {
+            if let Some(mod_rig_size) = mt.attrs.get(&ATTR_RIG_SIZE).copied() {
+                if let Some(ship_t) = sde.resolve_type(&fit.hull, Some(CAT_SHIP)) {
+                    if let Some(ship_rig_size) = ship_t.attrs.get(&ATTR_RIG_SIZE).copied() {
+                        if (mod_rig_size - ship_rig_size).abs() > 0.1 {
+                            let sz_label = |v: f64| match v.round() as i32 {
+                                1 => "Small",
+                                2 => "Medium",
+                                3 => "Large",
+                                4 => "Capital",
+                                _ => "Unknown",
+                            };
+                            return Err(format!(
+                                "Rig size mismatch: {} is {} but {} requires {} rigs.",
+                                mod_name,
+                                sz_label(mod_rig_size),
+                                hull,
+                                sz_label(ship_rig_size)
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Check `maxGroupFitted` limits (`ATTR_MAX_GROUP_FITTED` 1544: e.g. 1 Damage Control / Prop Mod / Cloak)
+        if let Some(max_grp) = mt.attrs.get(&ATTR_MAX_GROUP_FITTED).copied() {
+            let max_allowed = max_grp.round() as usize;
+            if max_allowed > 0 {
+                let same_grp_count = fit
+                    .low_slots
+                    .iter()
+                    .chain(fit.med_slots.iter())
+                    .chain(fit.high_slots.iter())
+                    .chain(fit.rig_slots.iter())
+                    .chain(fit.sub_slots.iter())
+                    .filter(|fm| {
+                        sde.resolve_type(&fm.name, Some(CAT_MODULE))
+                            .or_else(|| sde.resolve_type(&fm.name, Some(CAT_SUBSYSTEM)))
+                            .is_some_and(|ft| ft.group_id == mt.group_id)
+                    })
+                    .count();
+                if same_grp_count >= max_allowed {
+                    return Err(format!(
+                        "Module group limit reached: cannot fit more than {} module(s) of this group ({}).",
+                        max_allowed, mod_name
+                    ));
+                }
             }
         }
     }

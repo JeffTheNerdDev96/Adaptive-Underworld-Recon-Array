@@ -45,6 +45,18 @@ impl IncrementalLogDecoder {
         self.encoding
     }
 
+    /// Pre-configure the decoder's encoding (e.g. after inspecting a file's header BOM).
+    pub fn set_encoding(&mut self, encoding: LogEncoding) {
+        self.encoding = encoding;
+    }
+
+    /// Reset buffered partial bytes/lines (used on log truncation or rotation).
+    pub fn reset(&mut self) {
+        self.encoding = LogEncoding::Unknown;
+        self.pending_bytes.clear();
+        self.partial_line.clear();
+    }
+
     /// Feed a newly read chunk of bytes and return all complete decoded lines.
     pub fn feed(&mut self, chunk: &[u8]) -> Vec<String> {
         if chunk.is_empty() {
@@ -249,12 +261,85 @@ fn complete_utf8_prefix_len(bytes: &[u8]) -> usize {
     }
 }
 
-/// Reject symlinks and non-regular files before reading EVE log files.
+/// Maximum EVE log file size accepted for passive tailing (256 MiB).
+pub const MAX_SAFE_LOG_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Verify that `path` resolves inside `base_dir` after canonicalization (blocks `..` & symlink escape).
+pub fn is_path_under(path: &std::path::Path, base_dir: &std::path::Path) -> bool {
+    let Ok(canon_base) = std::fs::canonicalize(base_dir) else {
+        return false;
+    };
+    let Ok(canon_path) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    canon_path.starts_with(&canon_base)
+}
+
+/// Reject symlinks, non-regular files, and oversized files before reading EVE log files.
 pub fn is_safe_log_file(path: &std::path::Path) -> bool {
     match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta.is_file() && !meta.file_type().is_symlink(),
+        Ok(meta) => {
+            meta.is_file()
+                && !meta.file_type().is_symlink()
+                && meta.len() <= MAX_SAFE_LOG_BYTES
+        }
         Err(_) => false,
     }
+}
+
+/// Reject symlinks, non-regular files, oversized files, and paths outside `allowed_root`.
+pub fn is_safe_log_file_under(path: &std::path::Path, allowed_root: &std::path::Path) -> bool {
+    is_safe_log_file(path) && is_path_under(path, allowed_root)
+}
+
+/// Inspect the beginning of an open EVE log file to detect its encoding (UTF-16LE/BE or UTF-8)
+/// and align a desired seek offset to an even byte boundary when the file is UTF-16.
+pub fn detect_file_encoding_and_align(
+    file: &mut std::fs::File,
+    target_offset: u64,
+) -> (LogEncoding, u64) {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut hdr = [0u8; 64];
+    let _ = file.seek(SeekFrom::Start(0));
+    let n = file.read(&mut hdr).unwrap_or(0);
+    let slice = &hdr[..n];
+
+    let enc = if slice.len() >= 2 && slice[0] == 0xFF && slice[1] == 0xFE {
+        LogEncoding::Utf16Le
+    } else if slice.len() >= 2 && slice[0] == 0xFE && slice[1] == 0xFF {
+        LogEncoding::Utf16Be
+    } else if slice.len() >= 3 && slice[0] == 0xEF && slice[1] == 0xBB && slice[2] == 0xBF {
+        LogEncoding::Utf8
+    } else if slice.len() >= 4 {
+        let odd_nulls = slice.iter().skip(1).step_by(2).filter(|&&b| b == 0).count();
+        let even_nulls = slice.iter().step_by(2).filter(|&&b| b == 0).count();
+        let pairs = slice.len() / 2;
+        if pairs > 0 && odd_nulls * 2 >= pairs && even_nulls == 0 {
+            LogEncoding::Utf16Le
+        } else if pairs > 0 && even_nulls * 2 >= pairs && odd_nulls == 0 {
+            LogEncoding::Utf16Be
+        } else {
+            LogEncoding::Utf8
+        }
+    } else {
+        LogEncoding::Unknown
+    };
+
+    let aligned = match enc {
+        LogEncoding::Utf16Le | LogEncoding::Utf16Be => {
+            // Preserve 2-byte UTF-16 code-unit alignment; skip 2-byte BOM if offset == 0
+            let even = target_offset & !1;
+            if even < 2 && slice.len() >= 2 && (slice[0] == 0xFF || slice[0] == 0xFE) {
+                2
+            } else {
+                even
+            }
+        }
+        LogEncoding::Utf8 | LogEncoding::Unknown => target_offset,
+    };
+
+    (enc, aligned)
 }
 
 pub fn parse_u64_safe(raw: &str) -> Option<u64> {

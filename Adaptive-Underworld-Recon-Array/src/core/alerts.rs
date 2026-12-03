@@ -52,12 +52,15 @@ impl AlertManager {
     }
 
     /// Returns `true` if `key` is outside its debounce cooldown window and records the firing time.
+    /// When `debounce_sec == 0`, debouncing is disabled and alerts always fire immediately.
     pub fn should_fire(&mut self, key: &str, debounce_sec: u64) -> bool {
         let now = Instant::now();
-        let cooldown = Duration::from_secs(debounce_sec.max(1));
-        if let Some(&prev) = self.last_fired.get(key) {
-            if now.duration_since(prev) < cooldown {
-                return false;
+        if debounce_sec > 0 {
+            let cooldown = Duration::from_secs(debounce_sec);
+            if let Some(&prev) = self.last_fired.get(key) {
+                if now.duration_since(prev) < cooldown {
+                    return false;
+                }
             }
         }
         self.last_fired.insert(key.to_string(), now);
@@ -202,35 +205,190 @@ pub fn play_alert_tone(tone: AlertTone, volume_pct: u32) {
     });
 }
 
-/// Dispatch a non-blocking Windows desktop notification without freezing the UI.
+/// Dispatch a non-blocking Windows desktop balloon notification using 100% pure-Rust
+/// Win32 FFI (`Shell_NotifyIconW` in `shell32.dll` + message-only window in `user32.dll`).
+/// Zero PowerShell, zero external subprocesses, zero extra crates.
 #[cfg(target_os = "windows")]
 fn dispatch_os_notification(title: &str, body: &str) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
-    let safe_title = title.replace('\'', "''").chars().take(100).collect::<String>();
-    let safe_body = body.replace('\'', "''").replace(['\r', '\n'], " ").chars().take(220).collect::<String>();
-    let script = format!(
-        "Add-Type -AssemblyName System.Windows.Forms; \
-         $n = New-Object System.Windows.Forms.NotifyIcon; \
-         $n.Icon = [System.Drawing.SystemIcons]::Warning; \
-         $n.Visible = $true; \
-         $n.ShowBalloonTip(6000, '{}', '{}', [System.Windows.Forms.ToolTipIcon]::Warning); \
-         Start-Sleep -Seconds 7; \
-         $n.Dispose()",
-        safe_title, safe_body
-    );
+    static NEXT_ICON_ID: AtomicU32 = AtomicU32::new(1);
+
+    #[repr(C)]
+    struct NotifyIconDataW {
+        cb_size: u32,
+        h_wnd: isize,
+        u_id: u32,
+        u_flags: u32,
+        u_callback_message: u32,
+        h_icon: isize,
+        sz_tip: [u16; 128],
+        dw_state: u32,
+        dw_state_mask: u32,
+        sz_info: [u16; 256],
+        u_timeout_or_version: u32,
+        sz_info_title: [u16; 64],
+        dw_info_flags: u32,
+        guid_item: [u8; 16],
+        h_balloon_icon: isize,
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn CreateWindowExW(
+            ex_style: u32,
+            class_name: *const u16,
+            window_name: *const u16,
+            style: u32,
+            x: i32,
+            y: i32,
+            w: i32,
+            h: i32,
+            parent: isize,
+            menu: isize,
+            instance: isize,
+            param: *mut core::ffi::c_void,
+        ) -> isize;
+        fn DestroyWindow(h_wnd: isize) -> i32;
+        fn LoadIconW(instance: isize, icon_name: *const u16) -> isize;
+    }
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn Shell_NotifyIconW(dw_message: u32, lp_data: *const NotifyIconDataW) -> i32;
+    }
+
+    fn encode_wide_fixed<const N: usize>(text: &str) -> [u16; N] {
+        let mut buf = [0u16; N];
+        for (i, u) in text.encode_utf16().take(N.saturating_sub(1)).enumerate() {
+            buf[i] = u;
+        }
+        buf
+    }
+
+    let title_owned = title.replace(['\r', '\n'], " ");
+    let body_owned = body.replace(['\r', '\n'], " ");
+    let icon_id = NEXT_ICON_ID.fetch_add(1, Ordering::Relaxed);
 
     thread::spawn(move || {
-        let _ = std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
+        const HWND_MESSAGE: isize = -3;
+        const NIM_ADD: u32 = 0x0000_0000;
+        const NIM_DELETE: u32 = 0x0000_0002;
+        const NIF_ICON: u32 = 0x0000_0002;
+        const NIF_TIP: u32 = 0x0000_0004;
+        const NIF_INFO: u32 = 0x0000_0010;
+        const NIIF_WARNING: u32 = 0x0000_0002;
+        const IDI_WARNING: *const u16 = 32515 as *const u16;
+
+        let class_static: [u16; 7] = [b'S' as u16, b'T' as u16, b'A' as u16, b'T' as u16, b'I' as u16, b'C' as u16, 0];
+        let win_name: [u16; 5] = [b'A' as u16, b'U' as u16, b'R' as u16, b'A' as u16, 0];
+
+        unsafe {
+            let hwnd = CreateWindowExW(
+                0,
+                class_static.as_ptr(),
+                win_name.as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                0,
+                0,
+                core::ptr::null_mut(),
+            );
+            if hwnd == 0 {
+                return;
+            }
+            let hicon = LoadIconW(0, IDI_WARNING);
+            let nid = NotifyIconDataW {
+                cb_size: core::mem::size_of::<NotifyIconDataW>() as u32,
+                h_wnd: hwnd,
+                u_id: icon_id,
+                u_flags: NIF_ICON | NIF_TIP | NIF_INFO,
+                u_callback_message: 0,
+                h_icon: hicon,
+                sz_tip: encode_wide_fixed::<128>("A.U.R.A. Tactical Alert"),
+                dw_state: 0,
+                dw_state_mask: 0,
+                sz_info: encode_wide_fixed::<256>(&body_owned),
+                u_timeout_or_version: 6000,
+                sz_info_title: encode_wide_fixed::<64>(&title_owned),
+                dw_info_flags: NIIF_WARNING,
+                guid_item: [0u8; 16],
+                h_balloon_icon: 0,
+            };
+            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+            thread::sleep(Duration::from_secs(6));
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            let _ = DestroyWindow(hwnd);
+        }
     });
 }
 
 #[cfg(not(target_os = "windows"))]
-fn dispatch_os_notification(_title: &str, _body: &str) {}
+fn dispatch_os_notification(_title: &str, _body: &str) {
+    // Non-Windows platforms rely on pure-Rust in-app toast overlay, `cpal` synth
+    // chimes, and `egui::ViewportCommand::RequestUserAttention` (no shell-outs).
+}
+
+// ============================================================================
+// Pure-Rust System Clipboard Reader (Windows Win32 CF_UNICODETEXT)
+// ============================================================================
+
+/// Read UTF-8 text from the OS clipboard using 100% pure-Rust Win32 FFI.
+/// Returns `None` if the clipboard is empty, locked, non-text, or on non-Windows.
+pub fn read_system_clipboard_text() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        const CF_UNICODETEXT: u32 = 13;
+
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn OpenClipboard(h_wnd_new_owner: isize) -> i32;
+            fn CloseClipboard() -> i32;
+            fn GetClipboardData(u_format: u32) -> isize;
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GlobalLock(h_mem: isize) -> *const u16;
+            fn GlobalUnlock(h_mem: isize) -> i32;
+        }
+
+        unsafe {
+            if OpenClipboard(0) == 0 {
+                return None;
+            }
+            let result = (|| {
+                let handle = GetClipboardData(CF_UNICODETEXT);
+                if handle == 0 {
+                    return None;
+                }
+                let ptr = GlobalLock(handle);
+                if ptr.is_null() {
+                    return None;
+                }
+                // Scan until NUL terminator (capped at 4M UTF-16 code units for safety)
+                let mut len = 0usize;
+                while len < 4_000_000 && *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                let slice = core::slice::from_raw_parts(ptr, len);
+                let text = String::from_utf16_lossy(slice);
+                let _ = GlobalUnlock(handle);
+                Some(text)
+            })();
+            let _ = CloseClipboard();
+            result
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
 
 // ============================================================================
 // Global Push-to-Talk Key Polling (Windows Win32 GetAsyncKeyState)

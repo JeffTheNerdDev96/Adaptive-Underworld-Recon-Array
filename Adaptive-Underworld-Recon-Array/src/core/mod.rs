@@ -7,7 +7,10 @@
 
 pub mod alerts;
 pub mod config;
+pub mod error_handler;
 pub mod eve_data;
 pub mod events;
 pub mod input_safety;
+pub mod paths;
 pub mod version;
+pub mod xml_parser;

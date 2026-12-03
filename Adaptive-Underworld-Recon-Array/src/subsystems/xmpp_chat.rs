@@ -100,6 +100,7 @@ pub struct XmppMucRoom {
 pub enum XmppConnectionState {
     Disconnected,
     Connecting,
+    Authenticating,
     Connected,
     Error(String),
 }
@@ -214,12 +215,32 @@ pub fn parse_broadcast_ping(body: &str) -> Option<BroadcastPing> {
         .map(|tok| tok.trim_matches(|c| matches!(c, '(' | ')' | ',' | '.')).to_ascii_uppercase())
         .unwrap_or_default();
 
-    let doctrine = re
+    let raw_doctrine = re
         .doctrine
         .captures(body)
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().trim().to_string())
         .unwrap_or_default();
+    // Normalize known EVE hull names inside the doctrine string via offline SDE
+    let doctrine = if raw_doctrine.is_empty() {
+        raw_doctrine
+    } else {
+        let data = crate::core::eve_data::eve_data();
+        let mut normalized_hulls: Vec<String> = Vec::new();
+        for part in raw_doctrine.split(['/', ',', '+', '&']) {
+            let p = part.trim();
+            if let Some((canon, _)) = data.lookup_ship(p) {
+                normalized_hulls.push(canon.to_string());
+            } else if !p.is_empty() {
+                normalized_hulls.push(p.to_string());
+            }
+        }
+        if normalized_hulls.is_empty() {
+            raw_doctrine
+        } else {
+            normalized_hulls.join(" / ")
+        }
+    };
 
     let mumble_channel = re
         .mumble
@@ -254,11 +275,7 @@ fn xml_escape(s: &str) -> String {
 }
 
 fn xml_unescape(s: &str) -> String {
-    s.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
+    crate::core::xml_parser::unescape_xml(s)
 }
 
 fn extract_xml_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
@@ -724,6 +741,9 @@ impl XmppService {
                 }
                 XmppEvent::DirectoryDiscovered(rooms) => {
                     for r in rooms {
+                        if self.directory_rooms.len() >= 500 && !self.directory_rooms.contains_key(&r.jid) {
+                            break;
+                        }
                         self.directory_rooms.insert(r.jid.clone(), r);
                     }
                 }
@@ -885,6 +905,7 @@ fn run_xmpp_single_session(
     };
 
     // 3. Re-open stream over TLS & SASL PLAIN auth (only ever over active TLS stream)
+    let _ = ev_tx.send(XmppEvent::StateChanged(XmppConnectionState::Authenticating));
     if let Err(e) = tls.write_all(stream_open.as_bytes()) {
         return SessionOutcome::TransientError(e.to_string());
     }

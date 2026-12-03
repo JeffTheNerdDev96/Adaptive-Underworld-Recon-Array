@@ -38,6 +38,18 @@ pub enum AppEvent {
         sender: String,
         body: String,
     },
+    FittingCalculated {
+        ship_name: String,
+        fit_name: String,
+        omni_ehp: f64,
+        total_dps: f64,
+        cap_stable: bool,
+        cpu_pct: f64,
+        pg_pct: f64,
+    },
+    IntelStaleExpired {
+        system_name: String,
+    },
     StatusMessage(String),
 }
 

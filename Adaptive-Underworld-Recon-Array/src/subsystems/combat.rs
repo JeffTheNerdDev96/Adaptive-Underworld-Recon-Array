@@ -5,19 +5,25 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // ==============================================================================
 //
-// Combat & Threat HUD Subsystem:
-// - UTF-16/UTF-8 safe Gamelog tailer
-// - Hyphen-safe pilot & weapon parsing
-// - Incoming vs outgoing EWAR differentiation
-// - Multi-word ore & ship destruction parsing
-// - Rolling 10s / 30s / 60s incoming & outgoing DPS windows
-// - 4-tier damage profile (EM, Thermal, Kinetic, Explosive)
+// Combat & Threat HUD Subsystem (100% Pure Rust):
+// - UTF-16/UTF-8 safe Gamelog tailer with truncation recovery & stale pruning
+// - Damage evaluated BEFORE EWAR (prevents EWAR-named NPCs from hijacking DPS)
+// - Incoming `"X to You - Attacker [Hull] - Weapon - Type - Quality"` support
+// - Explicit damage-type parsing (`EM`/`Thermal`/`Kinetic`/`Explosive`) + keywords
+// - 6-pattern EWAR actor/ship/target/intensity extraction + GJ neut dual-routing
+// - 15s deduplicated Active EWAR table, Peak DPS, lifetime totals, outgoing profile
+// - EVE UTC timestamp rolling 10s/30s/60s DPS windows & 2,000-entry volley dedup
+// - Structured 7-column color-coded event stream + Mining Ledger & CSV export
 
 use crate::core::eve_data::eve_data;
-use crate::core::input_safety::{is_safe_log_file, parse_float_safe, parse_int_eu_safe, IncrementalLogDecoder};
+use crate::core::input_safety::{
+    detect_file_encoding_and_align, is_safe_log_file_under, parse_float_safe, parse_int_eu_safe,
+    IncrementalLogDecoder,
+};
 use crate::subsystems::intel::read_listener_from_log_header;
+use chrono::{NaiveDateTime, Utc};
 use regex::Regex;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -41,11 +47,23 @@ impl DamageType {
             DamageType::Explosive => "Explosive",
         }
     }
+
+    pub fn from_explicit_token(tok: &str) -> Option<Self> {
+        match tok.trim().to_ascii_lowercase().as_str() {
+            "em" | "electromagnetic" => Some(Self::Em),
+            "thermal" | "therm" => Some(Self::Thermal),
+            "kinetic" | "kin" => Some(Self::Kinetic),
+            "explosive" | "exp" => Some(Self::Explosive),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct DamageVolley {
     pub recorded_at: Instant,
+    /// Parsed EVE UTC epoch seconds (falls back to `Utc::now()` if unparseable).
+    pub event_ts_secs: f64,
     pub time_str: String,
     pub amount: u64,
     pub is_incoming: bool,
@@ -60,12 +78,24 @@ pub struct DamageVolley {
 #[derive(Debug, Clone)]
 pub struct EwarAction {
     pub recorded_at: Instant,
+    pub event_ts_secs: f64,
     pub time_str: String,
     pub ewar_type: String,
     pub attacker: String,
+    pub attacker_ship: String,
     pub target: String,
+    pub intensity: String,
     pub is_incoming: bool,
     pub detail: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveEwarRow {
+    pub attacker: String,
+    pub ship: String,
+    pub ewar_type: String,
+    pub intensity: String,
+    pub age_secs: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -89,6 +119,7 @@ pub struct MiningCycle {
 #[derive(Debug, Clone)]
 pub struct RepairEvent {
     pub recorded_at: Instant,
+    pub event_ts_secs: f64,
     pub time_str: String,
     pub amount_hp: u64,
     pub layer: String,
@@ -99,11 +130,27 @@ pub struct RepairEvent {
 #[derive(Debug, Clone)]
 pub struct CapEvent {
     pub recorded_at: Instant,
+    pub event_ts_secs: f64,
     pub time_str: String,
     pub amount_gj: u64,
     pub kind: String,
     pub is_incoming: bool,
     pub actor: String,
+    pub actor_ship: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CombatFeedRow {
+    pub time_str: String,
+    pub direction: String,
+    pub amount: String,
+    pub source: String,
+    pub weapon: String,
+    pub kind: String,
+    pub quality: String,
+    pub is_incoming: bool,
+    pub is_ewar: bool,
+    pub is_repair: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -130,6 +177,12 @@ struct CombatRegexes {
     mined_2: Regex,
     repair: Regex,
     cap_gj: Regex,
+    ewar_from_by: Regex,
+    ewar_by_from: Regex,
+    ewar_from_to: Regex,
+    ewar_to_from: Regex,
+    ewar_attempts: Regex,
+    ewar_fallback_from: Regex,
 }
 
 static COMBAT_RE: OnceLock<CombatRegexes> = OnceLock::new();
@@ -137,24 +190,53 @@ static COMBAT_RE: OnceLock<CombatRegexes> = OnceLock::new();
 fn re() -> &'static CombatRegexes {
     COMBAT_RE.get_or_init(|| CombatRegexes {
         html: Regex::new(r"<[^>]+>").unwrap(),
-        ts: Regex::new(r"^\[\s*(\d{4}\.\d{2}\.\d{2}\s+\d{2}:\d{2}:\d{2})\s*\]\s*(?:\(([^)]+)\)\s*)?(.*)$").unwrap(),
+        ts: Regex::new(
+            r"^\[\s*(\d{4}\.\d{2}\.\d{2}\s+\d{2}:\d{2}:\d{2})\s*\]\s*(?:\(([^)]+)\)\s*)?(.*)$",
+        )
+        .unwrap(),
         dmg_to: Regex::new(r"^([\d,.\s\u{00a0}\u{202f}]+?)\s+to\s+(.+)$").unwrap(),
-        dmg_from: Regex::new(r"([\d,.\s\u{00a0}\u{202f}]+?)\s+(?:damage\s+)?from\s+(.+)").unwrap(),
+        dmg_from: Regex::new(r"^([\d,.\s\u{00a0}\u{202f}]+?)\s+(?:damage\s+)?from\s+(.+)$").unwrap(),
         dmg_split: Regex::new(r"\s+-\s+").unwrap(),
         actor_ship: Regex::new(r"^([^\[]+)(?:\[([^\]]+)\])?").unwrap(),
         destroy_self: Regex::new(r"(?i)your\s+(.+?)\s+(?:was\s+)?destroyed").unwrap(),
-        destroy_belong: Regex::new(r"(?i)(.+?)\s+belonging\s+to\s+(.+?)\s+(?:was\s+)?destroyed").unwrap(),
+        destroy_belong: Regex::new(r"(?i)(.+?)\s+belonging\s+to\s+(.+?)\s+(?:was\s+)?destroyed")
+            .unwrap(),
         destroy_poss: Regex::new(r"(?i)(?:^|\s)(.+?)'s\s+(.+?)\s+(?:was\s+)?destroyed").unwrap(),
-        mined_1: Regex::new(r"(?i)mined\s+([\d,.\s\u{00a0}\u{202f}]+?)\s+units\s+of\s+(.+?)(?:\s+from|[.!]\s*|\s*$)").unwrap(),
-        mined_2: Regex::new(r"(?i)([\d,.\s\u{00a0}\u{202f}]+?)\s+units\s+of\s+(.+?)\s+mined(?:\s+from|[.!]\s*|\s*$)").unwrap(),
-        repair: Regex::new(r"(?i)([\d,.\s\u{00a0}\u{202f}]+?)\s+(?:remote\s+)?(shield|armor|hull)\s+(?:boosted|repaired)\s+(?:to|by|from)\s+(.+?)(?:\s+-\s+|$)").unwrap(),
-        cap_gj: Regex::new(r"(?i)([\d,.\s\u{00a0}\u{202f}]+?)\s*GJ\s+energy\s+(neutralized|drained|transmitted)\s+(.+?)(?:\s+-\s+|$)").unwrap(),
+        mined_1: Regex::new(
+            r"(?i)mined\s+([\d,.\s\u{00a0}\u{202f}]+?)\s+units\s+of\s+(.+?)(?:\s+from|[.!]\s*|\s*$)",
+        )
+        .unwrap(),
+        mined_2: Regex::new(
+            r"(?i)([\d,.\s\u{00a0}\u{202f}]+?)\s+units\s+of\s+(.+?)\s+mined(?:\s+from|[.!]\s*|\s*$)",
+        )
+        .unwrap(),
+        repair: Regex::new(
+            r"(?i)([\d,.\s\u{00a0}\u{202f}]+?)\s+(?:remote\s+)?(shield|armor|hull)\s+(?:boosted|repaired)\s+(?:to|by|from)\s+(.+?)(?:\s+-\s+|$)",
+        )
+        .unwrap(),
+        cap_gj: Regex::new(
+            r"(?i)([\d,.\s\u{00a0}\u{202f}]+?)\s*GJ\s+energy\s+(neutralized|drained|transmitted)\s+(.+?)(?:\s+-\s+|$)",
+        )
+        .unwrap(),
+        // 6 ordered EWAR actor-extraction patterns matching Python `subsystems/combat/parser.py`
+        ewar_from_by: Regex::new(r"(?i)\bfrom\s+(.+?)\s+by\s+(.+?)(?:\s+-\s+|\s*$)").unwrap(),
+        ewar_by_from: Regex::new(r"(?i)\bby\s+(.+?)\s+from\s+(.+?)(?:\s+-\s+|\s*$)").unwrap(),
+        ewar_from_to: Regex::new(r"(?i)\b(?:from|by)\s+(.+?)\s+(?:to|on)\s+(.+?)(?:\s+-\s+|\s*$)")
+            .unwrap(),
+        ewar_to_from: Regex::new(r"(?i)\b(?:to|on)\s+(.+?)\s+(?:from|by)\s+(.+?)(?:\s+-\s+|\s*$)")
+            .unwrap(),
+        ewar_attempts: Regex::new(
+            r"(?i)^(.+?)\s+(?:attempts?\s+to|tries?\s+to)\s+.+?(?:to|on)\s+(.+?)(?:\s+-\s+|\s*$)",
+        )
+        .unwrap(),
+        ewar_fallback_from: Regex::new(r"(?i)\b(?:from|by)\s+(.+?)(?:\s+-\s+|\s*$)").unwrap(),
     })
 }
 
 const EM_KW: &[&str] = &[
-    "laser", "pulse", "beam", "conflagration", "scorch", "radio", "gamma", "xray", "ultraviolet",
-    "mjolnir", "curie", "tesla",
+    "laser", "pulse", "beam", "conflagration", "scorch", "multifrequency", "microwave",
+    "infrared", "radio", "gamma", "xray", "x-ray", "ultraviolet", "aurora", "gleam",
+    "mjolnir", "curie", "tesla", "standard", "crystals", "emp",
 ];
 const THERMAL_KW: &[&str] = &[
     "blaster", "neutron", "ion", "electron", "void", "null", "antimatter", "plutonium", "uranium",
@@ -194,7 +276,30 @@ fn ore_unit_volume(name: &str) -> f64 {
             return v;
         }
     }
-    1.0
+    0.1
+}
+
+/// Parse an EVE UTC timestamp `YYYY.MM.DD HH:MM:SS` into UNIX epoch seconds.
+fn parse_eve_ts_secs(ts: &str) -> f64 {
+    if let Ok(ndt) = NaiveDateTime::parse_from_str(ts.trim(), "%Y.%m.%d %H:%M:%S") {
+        ndt.and_utc().timestamp() as f64
+    } else {
+        Utc::now().timestamp() as f64
+    }
+}
+
+fn split_actor_ship(raw: &str) -> (String, String) {
+    let cleaned = raw.trim().trim_end_matches(['.', '!']);
+    if let Some(ac) = re().actor_ship.captures(cleaned) {
+        (
+            ac[1].trim().to_string(),
+            ac.get(2)
+                .map(|x| x.as_str().trim().to_string())
+                .unwrap_or_default(),
+        )
+    } else {
+        (cleaned.to_string(), String::new())
+    }
 }
 
 pub fn infer_damage_type(weapon: &str) -> DamageType {
@@ -212,6 +317,35 @@ pub fn infer_damage_type(weapon: &str) -> DamageType {
     }
 }
 
+/// Extract `(weapon, damage_type, quality)` from trailing `-`-delimited damage segments.
+fn extract_weapon_type_quality(segments: &[&str]) -> (String, DamageType, String) {
+    let weapon = segments
+        .first()
+        .copied()
+        .unwrap_or("Unknown")
+        .trim()
+        .to_string();
+    let mut explicit_type: Option<DamageType> = None;
+    let mut quality = "Hits".to_string();
+
+    for &seg in segments.iter().skip(1) {
+        let s = seg.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if let Some(dt) = DamageType::from_explicit_token(s) {
+            explicit_type = Some(dt);
+        } else {
+            quality = s.to_string();
+        }
+    }
+    let damage_type = explicit_type.unwrap_or_else(|| infer_damage_type(&weapon));
+    (weapon, damage_type, quality)
+}
+
+/// Parse a single EVE Gamelog line into a typed `CombatEvent`.
+/// Order is strictly: Mining -> Destruction -> Repair -> Cap GJ -> Damage -> EWAR
+/// so EWAR-named NPCs (e.g. `Sansha's Neutralizer Sentry`) are never hijacked from DPS.
 pub fn parse_combat_line(raw_line: &str) -> Option<CombatEvent> {
     let clean_raw = raw_line.replace(['\0', '\u{feff}'], "");
     if !clean_raw.contains('[') {
@@ -220,15 +354,23 @@ pub fn parse_combat_line(raw_line: &str) -> Option<CombatEvent> {
     let rx = re();
     let cap = rx.ts.captures(clean_raw.trim())?;
     let time_str = cap[1].trim().to_string();
-    let channel = cap.get(2).map(|m| m.as_str().to_lowercase()).unwrap_or_default();
+    let event_ts_secs = parse_eve_ts_secs(&time_str);
+    let channel = cap
+        .get(2)
+        .map(|m| m.as_str().to_lowercase())
+        .unwrap_or_default();
     let body = rx.html.replace_all(&cap[3], "").trim().to_string();
     let body_low = body.to_lowercase();
     let now = Instant::now();
 
     // 1. Mining lines
     if channel == "mining" || body_low.contains("mined") {
-        if let Some(m) = rx.mined_1.captures(&body).or_else(|| rx.mined_2.captures(&body)) {
-            let units = parse_int_eu_safe(&m[1]).unwrap_or(0);
+        if let Some(m) = rx
+            .mined_1
+            .captures(&body)
+            .or_else(|| rx.mined_2.captures(&body))
+        {
+            let units = parse_int_eu_safe(&m[1]).unwrap_or(0).max(1);
             let ore_name = m[2].trim().to_string();
             let vol = units as f64 * ore_unit_volume(&ore_name);
             return Some(CombatEvent::Mining(MiningCycle {
@@ -272,7 +414,7 @@ pub fn parse_combat_line(raw_line: &str) -> Option<CombatEvent> {
         }
     }
 
-    // 2b. Repair events (local & remote shield/armor/hull)
+    // 3. Repair events (local & remote shield/armor/hull)
     if body_low.contains("repaired") || body_low.contains("boosted") {
         if let Some(m) = rx.repair.captures(&body) {
             let amount_hp = parse_int_eu_safe(&m[1]).unwrap_or(0);
@@ -284,6 +426,7 @@ pub fn parse_combat_line(raw_line: &str) -> Option<CombatEvent> {
             if amount_hp > 0 {
                 return Some(CombatEvent::Repair(RepairEvent {
                     recorded_at: now,
+                    event_ts_secs,
                     time_str,
                     amount_hp,
                     layer,
@@ -294,83 +437,96 @@ pub fn parse_combat_line(raw_line: &str) -> Option<CombatEvent> {
         }
     }
 
-    // 2c. Capacitor warfare (GJ energy neutralized / drained / transmitted)
-    if body_low.contains("gj") && (body_low.contains("neutralized") || body_low.contains("drained") || body_low.contains("transmitted")) {
+    // 4. Capacitor warfare (GJ energy neutralized / drained / transmitted)
+    if body_low.contains("gj")
+        && (body_low.contains("neutralized")
+            || body_low.contains("drained")
+            || body_low.contains("transmitted"))
+    {
         if let Some(m) = rx.cap_gj.captures(&body) {
             let amount_gj = parse_int_eu_safe(&m[1]).unwrap_or(0);
             let kind = m[2].trim().to_uppercase();
-            let actor = m[3].trim().to_string();
-            let is_incoming = body_low.contains(" from ") && !body_low.contains(" to ");
+            let rest = m[3].trim();
+            // Extract real actor from `"from You by Hostile [Ship]"` or `"from Hostile [Ship]"`
+            let (actor_raw, is_incoming) = if let Some(c) = rx.ewar_from_by.captures(&body) {
+                (c[2].trim().to_string(), c[1].trim().eq_ignore_ascii_case("you"))
+            } else if let Some(c) = rx.ewar_to_from.captures(&body) {
+                (c[2].trim().to_string(), c[1].trim().eq_ignore_ascii_case("you"))
+            } else {
+                let inc = ((body_low.contains(" from ") || body_low.contains(" by "))
+                    && !body_low.contains(" to "))
+                    || body_low.contains("from you");
+                let cleaned = rest
+                    .strip_prefix("from ")
+                    .or_else(|| rest.strip_prefix("to "))
+                    .or_else(|| rest.strip_prefix("by "))
+                    .unwrap_or(rest);
+                (cleaned.to_string(), inc)
+            };
+            let (actor, actor_ship) = split_actor_ship(&actor_raw);
             if amount_gj > 0 {
                 return Some(CombatEvent::Cap(CapEvent {
                     recorded_at: now,
+                    event_ts_secs,
                     time_str,
                     amount_gj,
                     kind,
                     is_incoming,
                     actor,
+                    actor_ship,
                 }));
             }
         }
     }
 
-    // 3. EWAR events (distinguish incoming "to you" vs outgoing "from you")
-    let ewar_kind = if body_low.contains("warp scramble") {
-        Some("SCRAMBLE")
-    } else if body_low.contains("warp disrupt") {
-        Some("DISRUPT")
-    } else if body_low.contains("webif") || body_low.contains("stasis web") {
-        Some("WEB")
-    } else if body_low.contains("energy neutraliz") || body_low.contains("neutralized") {
-        Some("NEUT")
-    } else if body_low.contains("nosferatu") || body_low.contains("drained") {
-        Some("NOS")
-    } else if body_low.contains("target paint") {
-        Some("PAINT")
-    } else if body_low.contains("sensor damp") {
-        Some("DAMP")
-    } else if body_low.contains("ecm") || body_low.contains("jam") {
-        Some("ECM")
-    } else {
-        None
-    };
-
-    if let Some(kind) = ewar_kind {
-        let is_incoming = body_low.contains("to you")
-            || body_low.contains("on you")
-            || body_low.contains("your ship")
-            || (body_low.contains("from ") && !body_low.contains("from you"));
-        let (attacker, target) = if is_incoming {
-            ("Hostile".to_string(), "You".to_string())
-        } else {
-            ("You".to_string(), "Target".to_string())
-        };
-        return Some(CombatEvent::Ewar(EwarAction {
-            recorded_at: now,
-            time_str,
-            ewar_type: kind.to_string(),
-            attacker,
-            target,
-            is_incoming,
-            detail: body,
-        }));
-    }
-
-    // 4. Damage volleys (outgoing "X to Y - Weapon - Quality" or incoming "X from Y - Weapon - Quality")
+    // 5. Damage volleys — evaluated BEFORE EWAR to prevent EWAR-named NPCs from being hijacked
     if channel == "combat" || body_low.contains(" from ") || body_low.contains(" to ") {
         if let Some(m) = rx.dmg_to.captures(&body) {
             let amount = parse_float_safe(&m[1]).unwrap_or(0.0).round() as u64;
             let parts: Vec<&str> = rx.dmg_split.split(&m[2]).collect();
-            let target_raw = parts.first().copied().unwrap_or("Unknown").trim();
-            let weapon = parts.get(1).copied().unwrap_or("Unknown").trim().to_string();
-            let quality = parts.get(2).copied().unwrap_or("Hits").trim().to_string();
-            let damage_type = infer_damage_type(&weapon);
+            let first = parts.first().copied().unwrap_or("Unknown").trim();
+            let first_low = first.to_ascii_lowercase();
+
+            // Check for incoming `"<dmg> to You - Attacker [Ship] - Weapon - Type - Quality"`
+            // or `"<dmg> to You from Attacker [Ship] - Weapon - Quality"`
+            if first_low == "you" || first_low.starts_with("you from ") {
+                let (attacker_raw, trail_start) = if let Some(rest) = first_low
+                    .strip_prefix("you from ")
+                    .map(|_| &first["you from ".len()..])
+                {
+                    (rest.trim(), 1usize)
+                } else if parts.len() >= 3 {
+                    (parts[1].trim(), 2usize)
+                } else {
+                    ("Hostile", 1usize)
+                };
+                let (attacker, attacker_ship) = split_actor_ship(attacker_raw);
+                let (weapon, damage_type, quality) =
+                    extract_weapon_type_quality(parts.get(trail_start..).unwrap_or(&[]));
+                return Some(CombatEvent::Damage(DamageVolley {
+                    recorded_at: now,
+                    event_ts_secs,
+                    time_str,
+                    amount,
+                    is_incoming: true,
+                    target: "You".to_string(),
+                    attacker,
+                    attacker_ship,
+                    weapon,
+                    damage_type,
+                    quality,
+                }));
+            }
+
+            let (weapon, damage_type, quality) =
+                extract_weapon_type_quality(parts.get(1..).unwrap_or(&[]));
             return Some(CombatEvent::Damage(DamageVolley {
                 recorded_at: now,
+                event_ts_secs,
                 time_str,
                 amount,
                 is_incoming: false,
-                target: target_raw.to_string(),
+                target: first.to_string(),
                 attacker: "You".to_string(),
                 attacker_ship: String::new(),
                 weapon,
@@ -382,19 +538,12 @@ pub fn parse_combat_line(raw_line: &str) -> Option<CombatEvent> {
             let amount = parse_float_safe(&m[1]).unwrap_or(0.0).round() as u64;
             let parts: Vec<&str> = rx.dmg_split.split(&m[2]).collect();
             let actor_raw = parts.first().copied().unwrap_or("Unknown").trim();
-            let (attacker, attacker_ship) = if let Some(ac) = rx.actor_ship.captures(actor_raw) {
-                (
-                    ac[1].trim().to_string(),
-                    ac.get(2).map(|x| x.as_str().trim().to_string()).unwrap_or_default(),
-                )
-            } else {
-                (actor_raw.to_string(), String::new())
-            };
-            let weapon = parts.get(1).copied().unwrap_or("Unknown").trim().to_string();
-            let quality = parts.get(2).copied().unwrap_or("Hits").trim().to_string();
-            let damage_type = infer_damage_type(&weapon);
+            let (attacker, attacker_ship) = split_actor_ship(actor_raw);
+            let (weapon, damage_type, quality) =
+                extract_weapon_type_quality(parts.get(1..).unwrap_or(&[]));
             return Some(CombatEvent::Damage(DamageVolley {
                 recorded_at: now,
+                event_ts_secs,
                 time_str,
                 amount,
                 is_incoming: true,
@@ -406,6 +555,75 @@ pub fn parse_combat_line(raw_line: &str) -> Option<CombatEvent> {
                 quality,
             }));
         }
+    }
+
+    // 6. EWAR events with 6-pattern actor/ship/target/intensity extraction
+    let (ewar_kind, default_intensity) = if body_low.contains("warp scramble") {
+        (Some("SCRAMBLE"), "Scram (-2/+)")
+    } else if body_low.contains("warp disrupt") {
+        (Some("DISRUPT"), "Point")
+    } else if body_low.contains("webif") || body_low.contains("stasis web") {
+        (Some("WEB"), "-60% Speed")
+    } else if body_low.contains("energy neutraliz") || body_low.contains("neutralized") {
+        (Some("NEUT"), "Cap Neut")
+    } else if body_low.contains("nosferatu") || body_low.contains("drained") {
+        (Some("NOS"), "Cap Drain")
+    } else if body_low.contains("target paint") {
+        (Some("PAINT"), "+Sig Radius")
+    } else if body_low.contains("sensor damp") {
+        (Some("DAMP"), "-Lock/Scan")
+    } else if body_low.contains("ecm") || body_low.contains("jam") {
+        (Some("ECM"), "Target Lock Lost")
+    } else {
+        (None, "")
+    };
+
+    if let Some(kind) = ewar_kind {
+        let (raw_attacker, raw_target) = if let Some(c) = rx.ewar_from_by.captures(&body) {
+            (c[2].trim().to_string(), c[1].trim().to_string())
+        } else if let Some(c) = rx.ewar_by_from.captures(&body) {
+            (c[1].trim().to_string(), c[2].trim().to_string())
+        } else if let Some(c) = rx.ewar_from_to.captures(&body) {
+            (c[1].trim().to_string(), c[2].trim().to_string())
+        } else if let Some(c) = rx.ewar_to_from.captures(&body) {
+            (c[2].trim().to_string(), c[1].trim().to_string())
+        } else if let Some(c) = rx.ewar_attempts.captures(&body) {
+            (c[1].trim().to_string(), c[2].trim().to_string())
+        } else if let Some(c) = rx.ewar_fallback_from.captures(&body) {
+            (c[1].trim().to_string(), "You".to_string())
+        } else {
+            ("Hostile".to_string(), "You".to_string())
+        };
+
+        let is_incoming = raw_target.eq_ignore_ascii_case("you")
+            || raw_target.to_ascii_lowercase().contains("your ship")
+            || body_low.contains("to you")
+            || body_low.contains("on you")
+            || (body_low.contains("from ") && !body_low.contains("from you"));
+
+        let (attacker, attacker_ship) = if is_incoming {
+            split_actor_ship(&raw_attacker)
+        } else {
+            ("You".to_string(), String::new())
+        };
+        let target = if is_incoming {
+            "You".to_string()
+        } else {
+            split_actor_ship(&raw_target).0
+        };
+
+        return Some(CombatEvent::Ewar(EwarAction {
+            recorded_at: now,
+            event_ts_secs,
+            time_str,
+            ewar_type: kind.to_string(),
+            attacker,
+            attacker_ship,
+            target,
+            intensity: default_intensity.to_string(),
+            is_incoming,
+            detail: body,
+        }));
     }
 
     None
@@ -428,7 +646,8 @@ pub struct MiningLedgerSummary {
     pub m3_per_hour: f64,
     pub isk_per_hour: f64,
     pub elapsed_minutes: f64,
-    pub by_ore: Vec<(String, u64, f64, f64)>, // (ore, units, m3, isk)
+    /// `(ore, units, m3, isk, cycles)`
+    pub by_ore: Vec<(String, u64, f64, f64, usize)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -439,6 +658,9 @@ pub struct CombatMetrics {
     pub out_dps_10s: f64,
     pub out_dps_30s: f64,
     pub out_dps_60s: f64,
+    pub peak_in_dps: f64,
+    pub peak_out_dps: f64,
+    pub is_engaged: bool,
     pub in_rep_10s: f64,
     pub out_rep_10s: f64,
     pub in_neut_10s: f64,
@@ -449,7 +671,12 @@ pub struct CombatMetrics {
     pub thermal_pct: f32,
     pub kinetic_pct: f32,
     pub explosive_pct: f32,
+    pub out_em_pct: f32,
+    pub out_thermal_pct: f32,
+    pub out_kinetic_pct: f32,
+    pub out_explosive_pct: f32,
     pub active_incoming_ewar: Vec<String>,
+    pub active_ewar_rows: Vec<ActiveEwarRow>,
     pub dps_series_in: Vec<f32>,
     pub dps_series_out: Vec<f32>,
     pub top_attackers: Vec<AttackerThreat>,
@@ -457,10 +684,14 @@ pub struct CombatMetrics {
 
 struct TailedGamelog {
     path: PathBuf,
+    root_dir: PathBuf,
     listener: Option<String>,
     offset: u64,
+    last_activity: Instant,
     decoder: IncrementalLogDecoder,
 }
+
+type VolleyDedupKey = (String, u64, String, String, String, DamageType, String, bool);
 
 pub struct CombatService {
     pub volleys: VecDeque<DamageVolley>,
@@ -470,8 +701,19 @@ pub struct CombatService {
     pub destructions: VecDeque<ShipDestruction>,
     pub mining_cycles: VecDeque<MiningCycle>,
     pub event_feed: VecDeque<String>,
+    pub structured_feed: VecDeque<CombatFeedRow>,
     pub monitoring_active: bool,
     pub discovered_characters: Vec<String>,
+    /// Deduplicated active incoming EWAR keyed by `(attacker, ewar_type)` (15s TTL).
+    active_ewar_map: HashMap<(String, String), EwarAction>,
+    /// Sliding 2,000-entry volley deduplication cache.
+    volley_dedup_set: HashSet<VolleyDedupKey>,
+    volley_dedup_order: VecDeque<VolleyDedupKey>,
+    /// Lifetime cumulative damage totals & peak 10s DPS surviving ring-buffer eviction.
+    lifetime_in_dmg: u64,
+    lifetime_out_dmg: u64,
+    peak_in_dps: f64,
+    peak_out_dps: f64,
     tailed_gamelogs: HashMap<PathBuf, TailedGamelog>,
     last_scan: Instant,
 }
@@ -489,11 +731,19 @@ impl CombatService {
             ewar_log: VecDeque::with_capacity(200),
             repair_log: VecDeque::with_capacity(400),
             cap_log: VecDeque::with_capacity(400),
-            destructions: VecDeque::with_capacity(100),
+            destructions: VecDeque::with_capacity(50),
             mining_cycles: VecDeque::with_capacity(200),
             event_feed: VecDeque::with_capacity(300),
+            structured_feed: VecDeque::with_capacity(300),
             monitoring_active: false,
             discovered_characters: Vec::new(),
+            active_ewar_map: HashMap::new(),
+            volley_dedup_set: HashSet::new(),
+            volley_dedup_order: VecDeque::with_capacity(2000),
+            lifetime_in_dmg: 0,
+            lifetime_out_dmg: 0,
+            peak_in_dps: 0.0,
+            peak_out_dps: 0.0,
             tailed_gamelogs: HashMap::new(),
             last_scan: Instant::now() - Duration::from_secs(60),
         }
@@ -506,6 +756,14 @@ impl CombatService {
         self.cap_log.clear();
         self.destructions.clear();
         self.event_feed.clear();
+        self.structured_feed.clear();
+        self.active_ewar_map.clear();
+        self.volley_dedup_set.clear();
+        self.volley_dedup_order.clear();
+        self.lifetime_in_dmg = 0;
+        self.lifetime_out_dmg = 0;
+        self.peak_in_dps = 0.0;
+        self.peak_out_dps = 0.0;
     }
 
     pub fn clear_mining_ledger(&mut self) {
@@ -518,7 +776,7 @@ impl CombatService {
             return summary;
         }
         let data = eve_data();
-        let mut by_ore: BTreeMap<String, (u64, f64, f64)> = BTreeMap::new();
+        let mut by_ore: BTreeMap<String, (u64, f64, f64, usize)> = BTreeMap::new();
         let mut earliest = Instant::now();
 
         for cycle in &self.mining_cycles {
@@ -533,10 +791,13 @@ impl CombatService {
             summary.total_units += cycle.units;
             summary.total_m3 += cycle.volume_m3;
             summary.total_isk += isk;
-            let entry = by_ore.entry(cycle.ore_name.clone()).or_insert((0, 0.0, 0.0));
+            let entry = by_ore
+                .entry(cycle.ore_name.clone())
+                .or_insert((0, 0.0, 0.0, 0));
             entry.0 += cycle.units;
             entry.1 += cycle.volume_m3;
             entry.2 += isk;
+            entry.3 += 1;
         }
 
         let elapsed_secs = earliest.elapsed().as_secs_f64().max(60.0);
@@ -545,9 +806,11 @@ impl CombatService {
         summary.isk_per_hour = summary.total_isk / (elapsed_secs / 3600.0);
         summary.by_ore = by_ore
             .into_iter()
-            .map(|(ore, (u, m3, isk))| (ore, u, m3, isk))
+            .map(|(ore, (u, m3, isk, cycles))| (ore, u, m3, isk, cycles))
             .collect();
-        summary.by_ore.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal));
+        summary
+            .by_ore
+            .sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal));
         summary
     }
 
@@ -574,56 +837,263 @@ impl CombatService {
     pub fn ingest_event(&mut self, ev: CombatEvent) {
         match ev {
             CombatEvent::Damage(v) => {
-                let dir = if v.is_incoming { "IN " } else { "OUT" };
-                let actor = if v.is_incoming { &v.attacker } else { &v.target };
-                self.push_feed(format!(
-                    "[{}] {} {:>5} ({}) {} — {} ({})",
-                    v.time_str,
-                    dir,
+                // Volley deduplication (2,000-entry sliding window)
+                let key: VolleyDedupKey = (
+                    v.time_str.clone(),
                     v.amount,
-                    v.damage_type.as_str(),
-                    actor,
-                    v.weapon,
-                    v.quality
-                ));
+                    v.attacker.clone(),
+                    v.target.clone(),
+                    v.weapon.clone(),
+                    v.damage_type,
+                    v.quality.clone(),
+                    v.is_incoming,
+                );
+                if !self.volley_dedup_set.insert(key.clone()) {
+                    return;
+                }
+                self.volley_dedup_order.push_back(key);
+                while self.volley_dedup_order.len() > 2000 {
+                    if let Some(old) = self.volley_dedup_order.pop_front() {
+                        self.volley_dedup_set.remove(&old);
+                    }
+                }
+
+                if v.is_incoming {
+                    self.lifetime_in_dmg = self.lifetime_in_dmg.saturating_add(v.amount);
+                } else {
+                    self.lifetime_out_dmg = self.lifetime_out_dmg.saturating_add(v.amount);
+                }
+
+                let dir = if v.is_incoming { "IN" } else { "OUT" };
+                let actor = if v.is_incoming { &v.attacker } else { &v.target };
+                let time_short = v
+                    .time_str
+                    .split_whitespace()
+                    .last()
+                    .unwrap_or(&v.time_str)
+                    .to_string();
+                self.push_feed(
+                    format!(
+                        "[{}] {:3} {:>5} ({}) {} — {} ({})",
+                        v.time_str,
+                        dir,
+                        v.amount,
+                        v.damage_type.as_str(),
+                        actor,
+                        v.weapon,
+                        v.quality
+                    ),
+                    CombatFeedRow {
+                        time_str: time_short,
+                        direction: dir.to_string(),
+                        amount: v.amount.to_string(),
+                        source: if v.attacker_ship.is_empty() {
+                            actor.clone()
+                        } else {
+                            format!("{} [{}]", actor, v.attacker_ship)
+                        },
+                        weapon: v.weapon.clone(),
+                        kind: v.damage_type.as_str().to_string(),
+                        quality: v.quality.clone(),
+                        is_incoming: v.is_incoming,
+                        is_ewar: false,
+                        is_repair: false,
+                    },
+                );
                 self.volleys.push_back(v);
                 while self.volleys.len() > 2000 {
                     self.volleys.pop_front();
                 }
+
+                // Update Peak 10s DPS snapshot
+                let m = self.metrics();
+                if m.in_dps_10s > self.peak_in_dps {
+                    self.peak_in_dps = m.in_dps_10s;
+                }
+                if m.out_dps_10s > self.peak_out_dps {
+                    self.peak_out_dps = m.out_dps_10s;
+                }
             }
             CombatEvent::Ewar(e) => {
-                let dir = if e.is_incoming { "INCOMING EWAR" } else { "OUTGOING EWAR" };
-                self.push_feed(format!("[{}] {} [{}]: {}", e.time_str, dir, e.ewar_type, e.detail));
+                let dir = if e.is_incoming { "EWAR IN" } else { "EWAR OUT" };
+                let time_short = e
+                    .time_str
+                    .split_whitespace()
+                    .last()
+                    .unwrap_or(&e.time_str)
+                    .to_string();
+                self.push_feed(
+                    format!("[{}] {} [{}]: {}", e.time_str, dir, e.ewar_type, e.detail),
+                    CombatFeedRow {
+                        time_str: time_short,
+                        direction: dir.to_string(),
+                        amount: e.intensity.clone(),
+                        source: if e.attacker_ship.is_empty() {
+                            e.attacker.clone()
+                        } else {
+                            format!("{} [{}]", e.attacker, e.attacker_ship)
+                        },
+                        weapon: e.ewar_type.clone(),
+                        kind: "EWAR".to_string(),
+                        quality: e.target.clone(),
+                        is_incoming: e.is_incoming,
+                        is_ewar: true,
+                        is_repair: false,
+                    },
+                );
+                if e.is_incoming {
+                    self.active_ewar_map
+                        .insert((e.attacker.clone(), e.ewar_type.clone()), e.clone());
+                }
                 self.ewar_log.push_back(e);
                 while self.ewar_log.len() > 200 {
                     self.ewar_log.pop_front();
                 }
             }
             CombatEvent::Repair(r) => {
-                let dir = if r.is_incoming { "REP IN " } else { "REP OUT" };
-                self.push_feed(format!("[{}] {} +{} {} ({})", r.time_str, dir, r.amount_hp, r.layer, r.actor));
+                let dir = if r.is_incoming { "REP IN" } else { "REP OUT" };
+                let time_short = r
+                    .time_str
+                    .split_whitespace()
+                    .last()
+                    .unwrap_or(&r.time_str)
+                    .to_string();
+                self.push_feed(
+                    format!(
+                        "[{}] {} +{} {} ({})",
+                        r.time_str, dir, r.amount_hp, r.layer, r.actor
+                    ),
+                    CombatFeedRow {
+                        time_str: time_short,
+                        direction: dir.to_string(),
+                        amount: format!("+{}", r.amount_hp),
+                        source: r.actor.clone(),
+                        weapon: r.layer.clone(),
+                        kind: "REP".to_string(),
+                        quality: "Boost".to_string(),
+                        is_incoming: r.is_incoming,
+                        is_ewar: false,
+                        is_repair: true,
+                    },
+                );
                 self.repair_log.push_back(r);
                 while self.repair_log.len() > 600 {
                     self.repair_log.pop_front();
                 }
             }
             CombatEvent::Cap(c) => {
-                let dir = if c.is_incoming { "CAP IN " } else { "CAP OUT" };
-                self.push_feed(format!("[{}] {} {} GJ {} ({})", c.time_str, dir, c.amount_gj, c.kind, c.actor));
+                let dir = if c.is_incoming { "CAP IN" } else { "CAP OUT" };
+                let time_short = c
+                    .time_str
+                    .split_whitespace()
+                    .last()
+                    .unwrap_or(&c.time_str)
+                    .to_string();
+                self.push_feed(
+                    format!(
+                        "[{}] {} {} GJ {} ({})",
+                        c.time_str, dir, c.amount_gj, c.kind, c.actor
+                    ),
+                    CombatFeedRow {
+                        time_str: time_short,
+                        direction: dir.to_string(),
+                        amount: format!("{} GJ", c.amount_gj),
+                        source: if c.actor_ship.is_empty() {
+                            c.actor.clone()
+                        } else {
+                            format!("{} [{}]", c.actor, c.actor_ship)
+                        },
+                        weapon: c.kind.clone(),
+                        kind: "CAP".to_string(),
+                        quality: if c.is_incoming { "Hostile" } else { "Outgoing" }.to_string(),
+                        is_incoming: c.is_incoming,
+                        is_ewar: c.is_incoming,
+                        is_repair: false,
+                    },
+                );
+                // Dual-route incoming GJ neut/drain into Active EWAR table as well
+                if c.is_incoming && (c.kind == "NEUTRALIZED" || c.kind == "DRAINED") {
+                    let ewar_type = if c.kind == "NEUTRALIZED" {
+                        "NEUT".to_string()
+                    } else {
+                        "NOS".to_string()
+                    };
+                    let ewar_ev = EwarAction {
+                        recorded_at: c.recorded_at,
+                        event_ts_secs: c.event_ts_secs,
+                        time_str: c.time_str.clone(),
+                        ewar_type: ewar_type.clone(),
+                        attacker: c.actor.clone(),
+                        attacker_ship: c.actor_ship.clone(),
+                        target: "You".to_string(),
+                        intensity: format!("{} GJ", c.amount_gj),
+                        is_incoming: true,
+                        detail: format!("{} GJ {} from {}", c.amount_gj, c.kind, c.actor),
+                    };
+                    self.active_ewar_map
+                        .insert((c.actor.clone(), ewar_type), ewar_ev.clone());
+                    self.ewar_log.push_back(ewar_ev);
+                    while self.ewar_log.len() > 200 {
+                        self.ewar_log.pop_front();
+                    }
+                }
                 self.cap_log.push_back(c);
                 while self.cap_log.len() > 600 {
                     self.cap_log.pop_front();
                 }
             }
             CombatEvent::Destruction(d) => {
-                self.push_feed(format!("[{}] DESTROYED: {}'s {}", d.time_str, d.victim, d.ship));
+                let time_short = d
+                    .time_str
+                    .split_whitespace()
+                    .last()
+                    .unwrap_or(&d.time_str)
+                    .to_string();
+                self.push_feed(
+                    format!("[{}] DESTROYED: {}'s {}", d.time_str, d.victim, d.ship),
+                    CombatFeedRow {
+                        time_str: time_short,
+                        direction: if d.is_self { "LOSS" } else { "KILL" }.to_string(),
+                        amount: "DESTROYED".to_string(),
+                        source: d.victim.clone(),
+                        weapon: d.ship.clone(),
+                        kind: "KILL".to_string(),
+                        quality: "-".to_string(),
+                        is_incoming: d.is_self,
+                        is_ewar: false,
+                        is_repair: false,
+                    },
+                );
                 self.destructions.push_back(d);
+                while self.destructions.len() > 50 {
+                    self.destructions.pop_front();
+                }
             }
             CombatEvent::Mining(m) => {
-                self.push_feed(format!(
-                    "[{}] MINED: {} units {} ({:.1} m³)",
-                    m.time_str, m.units, m.ore_name, m.volume_m3
-                ));
+                let time_short = m
+                    .time_str
+                    .split_whitespace()
+                    .last()
+                    .unwrap_or(&m.time_str)
+                    .to_string();
+                self.push_feed(
+                    format!(
+                        "[{}] MINED: {} units {} ({:.1} m³)",
+                        m.time_str, m.units, m.ore_name, m.volume_m3
+                    ),
+                    CombatFeedRow {
+                        time_str: time_short,
+                        direction: "MINE".to_string(),
+                        amount: format!("{}", m.units),
+                        source: m.ore_name.clone(),
+                        weapon: format!("{:.1} m³", m.volume_m3),
+                        kind: "ORE".to_string(),
+                        quality: "-".to_string(),
+                        is_incoming: false,
+                        is_ewar: false,
+                        is_repair: true,
+                    },
+                );
                 self.mining_cycles.push_back(m);
                 while self.mining_cycles.len() > 1000 {
                     self.mining_cycles.pop_front();
@@ -632,10 +1102,14 @@ impl CombatService {
         }
     }
 
-    fn push_feed(&mut self, msg: String) {
+    fn push_feed(&mut self, msg: String, row: CombatFeedRow) {
         self.event_feed.push_front(msg);
         while self.event_feed.len() > 250 {
             self.event_feed.pop_back();
+        }
+        self.structured_feed.push_front(row);
+        while self.structured_feed.len() > 250 {
+            self.structured_feed.pop_back();
         }
     }
 
@@ -650,26 +1124,44 @@ impl CombatService {
         count
     }
 
+    /// Compute rolling DPS, Peak DPS, lifetime totals, damage profiles, Top Attackers,
+    /// and live 15s Active EWAR rows using EVE UTC timestamps for accurate windowing.
     pub fn metrics(&self) -> CombatMetrics {
         let now = Instant::now();
         let mut m = CombatMetrics {
             dps_series_in: vec![0.0f32; 30],
             dps_series_out: vec![0.0f32; 30],
+            peak_in_dps: self.peak_in_dps,
+            peak_out_dps: self.peak_out_dps,
+            total_in_dmg: self.lifetime_in_dmg,
+            total_out_dmg: self.lifetime_out_dmg,
             ..Default::default()
         };
-        let mut dmg_by_type: HashMap<DamageType, u64> = HashMap::new();
+
+        // Determine reference clock for EVE UTC timestamps:
+        // If the most recent volley was recorded within the last 60s of wall clock,
+        // anchor to max(latest_event_ts) + wall_elapsed_since_latest so both live
+        // streams AND pasted historical logs compute exact 10s/30s/60s windows!
+        let ref_ts: f64 = self
+            .volleys
+            .back()
+            .map(|last| last.event_ts_secs + now.duration_since(last.recorded_at).as_secs_f64())
+            .unwrap_or_else(|| Utc::now().timestamp() as f64);
+
+        let mut in_by_type: HashMap<DamageType, u64> = HashMap::new();
+        let mut out_by_type: HashMap<DamageType, u64> = HashMap::new();
         let mut total_in_for_profile: u64 = 0;
+        let mut total_out_for_profile: u64 = 0;
         let mut attacker_map: HashMap<String, (String, String, u64, u64)> = HashMap::new();
 
         for v in &self.volleys {
-            let age = now.duration_since(v.recorded_at).as_secs_f64();
+            let age = (ref_ts - v.event_ts_secs).max(0.0);
             let bucket = if age < 60.0 {
                 Some((29usize).saturating_sub((age / 2.0) as usize))
             } else {
                 None
             };
             if v.is_incoming {
-                m.total_in_dmg += v.amount;
                 if age <= 10.0 {
                     m.in_dps_10s += v.amount as f64;
                 }
@@ -678,7 +1170,7 @@ impl CombatService {
                 }
                 if age <= 60.0 {
                     m.in_dps_60s += v.amount as f64;
-                    *dmg_by_type.entry(v.damage_type).or_insert(0) += v.amount;
+                    *in_by_type.entry(v.damage_type).or_insert(0) += v.amount;
                     total_in_for_profile += v.amount;
                 }
                 if let Some(b) = bucket {
@@ -695,7 +1187,6 @@ impl CombatService {
                     entry.3 += v.amount;
                 }
             } else {
-                m.total_out_dmg += v.amount;
                 if age <= 10.0 {
                     m.out_dps_10s += v.amount as f64;
                 }
@@ -704,6 +1195,8 @@ impl CombatService {
                 }
                 if age <= 60.0 {
                     m.out_dps_60s += v.amount as f64;
+                    *out_by_type.entry(v.damage_type).or_insert(0) += v.amount;
+                    total_out_for_profile += v.amount;
                 }
                 if let Some(b) = bucket {
                     m.dps_series_out[b] += (v.amount as f32) / 2.0;
@@ -740,13 +1233,22 @@ impl CombatService {
         m.out_rep_10s /= 10.0;
         m.in_neut_10s /= 10.0;
         m.out_neut_10s /= 10.0;
+        m.peak_in_dps = m.peak_in_dps.max(m.in_dps_10s);
+        m.peak_out_dps = m.peak_out_dps.max(m.out_dps_10s);
 
         if total_in_for_profile > 0 {
             let t = total_in_for_profile as f32;
-            m.em_pct = *dmg_by_type.get(&DamageType::Em).unwrap_or(&0) as f32 / t;
-            m.thermal_pct = *dmg_by_type.get(&DamageType::Thermal).unwrap_or(&0) as f32 / t;
-            m.kinetic_pct = *dmg_by_type.get(&DamageType::Kinetic).unwrap_or(&0) as f32 / t;
-            m.explosive_pct = *dmg_by_type.get(&DamageType::Explosive).unwrap_or(&0) as f32 / t;
+            m.em_pct = *in_by_type.get(&DamageType::Em).unwrap_or(&0) as f32 / t;
+            m.thermal_pct = *in_by_type.get(&DamageType::Thermal).unwrap_or(&0) as f32 / t;
+            m.kinetic_pct = *in_by_type.get(&DamageType::Kinetic).unwrap_or(&0) as f32 / t;
+            m.explosive_pct = *in_by_type.get(&DamageType::Explosive).unwrap_or(&0) as f32 / t;
+        }
+        if total_out_for_profile > 0 {
+            let t = total_out_for_profile as f32;
+            m.out_em_pct = *out_by_type.get(&DamageType::Em).unwrap_or(&0) as f32 / t;
+            m.out_thermal_pct = *out_by_type.get(&DamageType::Thermal).unwrap_or(&0) as f32 / t;
+            m.out_kinetic_pct = *out_by_type.get(&DamageType::Kinetic).unwrap_or(&0) as f32 / t;
+            m.out_explosive_pct = *out_by_type.get(&DamageType::Explosive).unwrap_or(&0) as f32 / t;
         }
 
         let mut attackers: Vec<AttackerThreat> = attacker_map
@@ -763,14 +1265,26 @@ impl CombatService {
         attackers.truncate(12);
         m.top_attackers = attackers;
 
-        // Active incoming EWAR in last 20 seconds
-        for e in self.ewar_log.iter().rev() {
-            if now.duration_since(e.recorded_at) <= Duration::from_secs(20) && e.is_incoming {
+        // Live 15s Active Incoming EWAR rows (deduplicated per attacker + ewar_type)
+        let mut active_rows = Vec::new();
+        for e in self.active_ewar_map.values() {
+            let age = now.duration_since(e.recorded_at);
+            if age <= Duration::from_secs(15) && e.is_incoming {
                 if !m.active_incoming_ewar.contains(&e.ewar_type) {
                     m.active_incoming_ewar.push(e.ewar_type.clone());
                 }
+                active_rows.push(ActiveEwarRow {
+                    attacker: e.attacker.clone(),
+                    ship: e.attacker_ship.clone(),
+                    ewar_type: e.ewar_type.clone(),
+                    intensity: e.intensity.clone(),
+                    age_secs: age.as_secs(),
+                });
             }
         }
+        active_rows.sort_by_key(|r| r.age_secs);
+        m.active_ewar_rows = active_rows;
+        m.is_engaged = m.in_dps_10s > 0.0 || m.out_dps_10s > 0.0 || !m.active_ewar_rows.is_empty();
 
         m
     }
@@ -784,7 +1298,7 @@ impl CombatService {
         if !self.monitoring_active || !gamelogs_dir.is_dir() {
             return;
         }
-        let max_clients = max_multibox_clients.clamp(1, 16);
+        let max_clients = max_multibox_clients.clamp(1, 32);
         let filter_char = monitored_character.trim();
         let restrict_char = !filter_char.is_empty() && !filter_char.eq_ignore_ascii_case("Auto");
 
@@ -816,16 +1330,33 @@ impl CombatService {
                         }
                     }
                     self.tailed_gamelogs.entry(path.clone()).or_insert_with(|| {
-                        let initial_len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                        let mut decoder = IncrementalLogDecoder::new();
+                        let initial_offset = if let Ok(mut file) = File::open(&path) {
+                            let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+                            let (enc, aligned) = detect_file_encoding_and_align(&mut file, len);
+                            decoder.set_encoding(enc);
+                            aligned
+                        } else {
+                            0
+                        };
                         TailedGamelog {
                             path,
+                            root_dir: gamelogs_dir.to_path_buf(),
                             listener,
-                            offset: initial_len,
-                            decoder: IncrementalLogDecoder::new(),
+                            offset: initial_offset,
+                            last_activity: Instant::now(),
+                            decoder,
                         }
                     });
                 }
             }
+            // Prune stale gamelogs untouched for > 2 hours
+            let now = Instant::now();
+            self.tailed_gamelogs
+                .retain(|_, tg| now.duration_since(tg.last_activity) < Duration::from_secs(7200));
+            // Prune expired active EWAR map entries
+            self.active_ewar_map
+                .retain(|_, e| now.duration_since(e.recorded_at) <= Duration::from_secs(20));
         }
 
         let mut new_events = Vec::new();
@@ -837,16 +1368,21 @@ impl CombatService {
                     }
                 }
             }
-            if is_safe_log_file(&tg.path) {
+            if is_safe_log_file_under(&tg.path, &tg.root_dir) {
                 if let Ok(mut file) = File::open(&tg.path) {
                     if let Ok(meta) = file.metadata() {
                         let len = meta.len();
+                        if len < tg.offset {
+                            tg.offset = 0;
+                            tg.decoder.reset();
+                        }
                         if len > tg.offset && file.seek(SeekFrom::Start(tg.offset)).is_ok() {
                             let to_read = (len - tg.offset).min(131_072) as usize;
                             let mut buf = vec![0u8; to_read];
                             if let Ok(n) = file.read(&mut buf) {
                                 buf.truncate(n);
                                 tg.offset += n as u64;
+                                tg.last_activity = Instant::now();
                                 for line in tg.decoder.feed(&buf) {
                                     if let Some(ev) = parse_combat_line(&line) {
                                         new_events.push(ev);

@@ -146,10 +146,15 @@ pub fn show(
 
     // Subheader telemetry: active filter mode, tracked character, alert range
     let active_mode = config.channel_filter_mode.label();
+    let tailed_summary = if intel.active_tailed_channels.is_empty() {
+        String::new()
+    } else {
+        format!("  ·  Tailing: {}", intel.active_tailed_channels.join(", "))
+    };
     ui.label(
         RichText::new(format!(
-            "Channel Filter: {}  ·  Tracker: {}  ·  Multibox Limit: {}",
-            active_mode, config.monitored_character, config.max_multibox_clients
+            "Channel Filter: {}  ·  Tracker: {}  ·  Multibox Limit: {}{}",
+            active_mode, config.monitored_character, config.max_multibox_clients, tailed_summary
         ))
         .color(theme::BONE_MUTED)
         .small(),
@@ -266,8 +271,6 @@ pub fn show(
                                     ui.selectable_value(&mut config.monitored_character, ch.clone(), ch);
                                 }
                             });
-                        ui.label(RichText::new("Multibox:").strong().small());
-                        ui.add(egui::DragValue::new(&mut config.max_multibox_clients).range(1..=16));
                         ui.label(RichText::new("Pilot System:").strong().small());
                         let r_sys = ui.add(
                             egui::TextEdit::singleline(&mut intel.pilot_system)
@@ -276,6 +279,7 @@ pub fn show(
                         );
                         if r_sys.changed() {
                             config.current_system = intel.pilot_system.clone();
+                            intel.pilot_location_known = !intel.pilot_system.trim().is_empty();
                             intel.recompute_hops();
                         }
                     });
@@ -375,15 +379,23 @@ pub fn show(
                         continue;
                     }
                     if config.feed_in_range_only
-                        && rep.hops_from_pilot.is_none_or(|h| h > intel.alert_max_hops)
+                        && intel.pilot_location_known
+                        && rep.hops_from_pilot.is_some_and(|h| h > intel.alert_max_hops)
                     {
                         continue;
                     }
 
-                    let (border_col, bg_col, badge_col) = threat_colors(rep.threat_level);
+                    let out_of_range = intel.pilot_location_known
+                        && rep.hops_from_pilot.is_some_and(|h| h > intel.alert_max_hops);
+                    let (mut border_col, bg_col, mut badge_col) = threat_colors(rep.threat_level);
+                    if out_of_range {
+                        let dim = Color32::from_rgb(0x64, 0x74, 0x8B);
+                        border_col = dim;
+                        badge_col = dim;
+                    }
                     let hop_str = rep
                         .hops_from_pilot
-                        .map(|h| format!("{}j", h))
+                        .map(|h| if h == 0 { "LOCAL".to_string() } else { format!("{}j", h) })
                         .unwrap_or_else(|| "?".to_string());
                     let time_short = rep
                         .timestamp_str
@@ -430,23 +442,21 @@ pub fn show(
                                 );
                             });
 
-                            let mut tags = Vec::new();
-                            if rep.has_cyno {
-                                tags.push("[CYNO LIT]");
-                            }
-                            if rep.has_bubble {
-                                tags.push("[BUBBLE]");
-                            }
+                            let flag_pills: Vec<String> = rep
+                                .status_flags
+                                .iter()
+                                .map(|f| format!("[{}]", f))
+                                .collect();
                             if !rep.ship_classes.is_empty() {
                                 ui.label(
                                     RichText::new(format!(
                                         "  • {} Hostile(s)  [{}] {}",
                                         rep.pilot_count,
                                         rep.ship_classes.join(", "),
-                                        tags.join(" ")
+                                        flag_pills.join(" ")
                                     ))
                                     .monospace()
-                                    .color(theme::BONE_WHITE)
+                                    .color(if out_of_range { badge_col } else { theme::BONE_WHITE })
                                     .small(),
                                 );
                             } else {
@@ -454,10 +464,10 @@ pub fn show(
                                     RichText::new(format!(
                                         "  • {} Hostile(s) {}",
                                         rep.pilot_count,
-                                        tags.join(" ")
+                                        flag_pills.join(" ")
                                     ))
                                     .monospace()
-                                    .color(theme::BONE_WHITE)
+                                    .color(if out_of_range { badge_col } else { theme::BONE_WHITE })
                                     .small(),
                                 );
                             }
@@ -484,9 +494,7 @@ pub fn show(
             )
             .clicked()
         {
-            intel.reports.clear();
-            intel.active_threats.clear();
-            intel.last_alert_banner = None;
+            intel.clear();
         }
         if cols[1]
             .add_sized(
