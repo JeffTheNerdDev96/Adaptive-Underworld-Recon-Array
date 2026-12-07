@@ -85,7 +85,7 @@ The embedded data is a snapshot. It does not update from live market data or pat
 
 ### Build from source
 
-Requires Rust 1.85 or newer (edition 2024).
+Use the current stable Rust toolchain. See [build requirements](DEVELOPER.md#build-requirements) for platform dependencies.
 
 ```bash
 git clone https://github.com/JeffTheNerdDev96/Adaptive-Underworld-Recon-Array.git
@@ -105,8 +105,8 @@ Run these from the repository root. They build from source, so Rust (`cargo`) mu
 | Platform | Command | Options | Installs to |
 | :--- | :--- | :--- | :--- |
 | Windows | `.\installers\install-windows.ps1` | `-DesktopShortcut`, `-SkipBuild`, `-Uninstall` | `%LOCALAPPDATA%\Programs\AURA-Standard` |
-| Linux | `./installers/install-linux.sh` | `--install-deps` (installs system packages with sudo), `--uninstall` | `~/.local/bin`, plus a desktop entry and icon under `~/.local/share` |
-| macOS | `./installers/install-macos.sh` | `--system`, `--uninstall` | `~/Applications/AURA.app`, or `/Applications/AURA.app` with `--system` |
+| Linux | `bash installers/install-linux.sh` | `--install-deps` (installs system packages with sudo), `--uninstall` | `~/.local/bin`, plus a desktop entry and icon under `~/.local/share` |
+| macOS | `bash installers/install-macos.sh` | `--system`, `--uninstall` | `~/Applications/AURA.app`, or `/Applications/AURA.app` with `--system` |
 
 None of the scripts needs administrator rights, except `--install-deps` on Linux and `--system` on macOS if the folder is not writable. The Windows uninstall keeps your settings.
 
@@ -118,18 +118,13 @@ Set `AURA_PORTABLE=1`. Config, data, and logs are then stored in folders next to
 
 ## Tests
 
-Both commands start from the crate folder, `Adaptive-Underworld-Recon-Array/Adaptive-Underworld-Recon-Array`.
+From the repository root, run the unit tests:
 
 ```bash
-# Unit tests (src/tests.rs)
-cargo test
-
-# Integration tests (separate crate in test/)
-cd test
-cargo test
+cargo test --locked --manifest-path Adaptive-Underworld-Recon-Array/Cargo.toml
 ```
 
-`cargo test` in the crate root runs only the unit tests. The integration tests in `test/` run only when you run `cargo test` inside `test/`. Run both before a release.
+The separate integration-test crate is local and is not included in a fresh clone. See [Developer Guide: Tests](DEVELOPER.md#tests).
 
 ---
 

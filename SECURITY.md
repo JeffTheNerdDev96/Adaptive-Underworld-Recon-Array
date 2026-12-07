@@ -14,7 +14,7 @@
 - The Standard Edition works offline.
 - It makes no ESI calls, sends no telemetry, and contains no AI or LLM code.
 - It opens no listening sockets.
-- The only outbound connections are the XMPP and Mumble servers you connect to yourself. Both use TLS.
+- A.U.R.A. connects to XMPP and Mumble servers you choose. XMPP can retry a dropped connection. Both clients use TLS for authentication and messages.
 - It does not inject into the EVE client, read game memory, or send input.
 
 ---
@@ -24,7 +24,7 @@
 Treat these sources as untrusted:
 
 - Text pasted into the app: D-Scan, probe scanner output, killmails, cargo, fittings, and gamelog lines.
-- EVE chat logs and gamelogs. Other players write to these files.
+- EVE chat logs and gamelogs. The game client writes these files, which can include text from other players.
 - XMPP messages and broadcast pings from other users.
 - Mumble voice audio and text chat from other users.
 
@@ -34,14 +34,14 @@ Treat these sources as untrusted:
 
 | Risk | Control |
 | :--- | :--- |
-| XMPP and Mumble credential exposure | Passwords and tokens are held in memory only for the active session. The password fields are emptied when you click Connect. The copy used by the session is overwritten with zeros when the session ends. They are never written to `aura_config.json`, logs, or the registry. JIDs are redacted in diagnostic output. |
-| XMPP interception | Connections require TLS. STARTTLS runs on port 5222, or Direct TLS on port 5223. If the server does not offer STARTTLS, the connection fails and no login is sent. The SASL PLAIN login runs only after TLS is established. Certificates are checked against the operating system trust store. "Allow Self-Signed TLS" is off by default and applies to one session only. |
+| XMPP and Mumble credential exposure | The app does not save passwords or tokens to settings. The connection worker overwrites its password and Mumble token strings when it exits. Diagnostic messages go through a redaction filter. |
+| XMPP interception | The SASL PLAIN login runs only after TLS is established. STARTTLS defaults to port 5222; Direct TLS defaults to port 5223. In STARTTLS mode, the app stops if the server does not offer STARTTLS. |
 | XMPP spoofed roster updates | A roster push is accepted only if its `from` address is empty or is your own address (RFC 6121 §2.1.6). |
 | XML attacks | The XML parser rejects `<!DOCTYPE` and `<!ENTITY` declarations, so external entities and entity expansion are not processed. Incomplete stanzas are capped at 256 KiB. XML nesting is capped at 32 levels. The handshake buffer is capped at 256 KiB, and the session buffer at 1 MiB. |
-| Mumble interception | Connections require TLS through `native-tls`. "Allow Self-Signed TLS" is off by default and must be enabled for each session. |
+| XMPP and Mumble server certificates | Both clients validate certificate trust by default. **Allow Self-Signed TLS** disables certificate trust validation for connections made while the box is checked. The option is not saved to disk. |
 | Mumble frame abuse | Mumble frames are capped at 2 MiB. Per-speaker audio queues are capped at 200 ms. |
 | HTML or script injection | The UI draws all text as plain text. It does not render HTML. |
-| Clickable links | URLs in chat are shown as links. Clicking one opens it in the default browser. The app does not load the URL itself. |
+| Clickable links | XMPP broadcast PAP links and Mumble channel URLs open in the default browser when clicked. |
 | Fake location from chat | Location updates come only from `EVE System` messages and gamelog jump messages. Lines from other players are ignored by `parse_location_line()`. |
 | Negated or hostile intel | Phrases such as "not clear" and "unsafe" cannot produce a CLEAR result. Hostile indicators (ship names, cyno, bubble, counts above 1) take precedence. |
 | Symlink and file-type attacks on logs | Chat logs and gamelogs must be regular files. Symbolic links and other file types are skipped. Files larger than 256 MiB are skipped. |
@@ -67,7 +67,7 @@ The app does the following outside its own files:
 ## Not Covered
 
 - Fake intel in EVE chat, or fake pings in XMPP. Verify standings and orders before you act on them.
-- Copies of a password made while building the login message. Only the main password string is overwritten.
+- Temporary copies made while building login messages are not covered by the worker's credential overwrite.
 - A compromised computer. Any program running as your user can read files and memory.
 - A malicious or compromised XMPP or Mumble server. Only connect to servers you trust.
 - Mistakes in calculations. Fitting, route, and threat results are estimates. See [LEGAL.md](LEGAL.md).

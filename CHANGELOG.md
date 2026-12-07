@@ -7,6 +7,11 @@ This edition is in active development as **`v1.0.0-beta`** for launch alongside 
 
 ## [v1.0.0-beta] — In Development
 
+### 2026-12-07
+
+- Reworked the documentation to use clearer, more direct wording. Updated instructions and added missing details based on the current code.
+- Standardized version references across the application and documentation to `v1.0.0-beta`.
+
 ### 2026-12-02
 
 #### Added

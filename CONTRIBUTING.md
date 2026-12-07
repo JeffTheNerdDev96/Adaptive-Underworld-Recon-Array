@@ -45,17 +45,13 @@ Submit sanitized samples of the following. Remove character names and any person
 ### 3. Code and Documentation
 
 - Keep changes consistent with the existing module structure. See [DEVELOPER.md](DEVELOPER.md).
-- Run both test suites before opening a pull request:
+- Run the unit tests from the repository root before opening a pull request:
 
   ```bash
-  cd Adaptive-Underworld-Recon-Array
-  cargo test
-
-  cd test
-  cargo test
+  cargo test --locked --manifest-path Adaptive-Underworld-Recon-Array/Cargo.toml
   ```
 
-- Both must pass with no failures.
+- If you have the local integration-test crate, also run it as described in [Developer Guide: Tests](DEVELOPER.md#tests).
 - Update the documentation when behavior changes: README, USER_GUIDE, DEVELOPER, SECURITY, and CHANGELOG as applicable.
 
 ---

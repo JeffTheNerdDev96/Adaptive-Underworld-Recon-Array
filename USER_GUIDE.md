@@ -9,7 +9,7 @@ A.U.R.A. reads EVE log files and text you paste. It does not connect to EVE, rea
 ## Requirements
 
 - Windows, Linux, or macOS. Build and install steps are in [README.md](README.md).
-- The EVE client must write chat logs and gamelogs to disk. A.U.R.A. reads:
+- To use log monitoring, enable logging in the EVE client. A.U.R.A. reads:
   - Chat logs: `<EVE Logs Directory>/Chatlogs/`
   - Gamelogs: `<EVE Logs Directory>/Gamelogs/`
 
@@ -17,7 +17,7 @@ A.U.R.A. reads EVE log files and text you paste. It does not connect to EVE, rea
 
 | Feature | Needs |
 | :--- | :--- |
-| **Paste Clipboard** and **Parse Scan** reading the clipboard | One of `wl-paste`, `xclip`, or `xsel` installed. Without one, those buttons do nothing. Pasting into a text box with `Ctrl+V` always works. |
+| **Paste Clipboard** and clipboard fallback for **Parse Scan** | One of `wl-paste`, `xclip`, or `xsel`. You can also paste directly into the input box. |
 | Desktop notifications | `notify-send` |
 | Global push-to-talk key | An X11 session. It may not work on Wayland. `Mouse4` and `Mouse5` are not supported on Linux. |
 | File dialogs (Browse, Save, Load) | `xdg-desktop-portal` |
@@ -28,7 +28,7 @@ macOS uses `pbpaste` and `osascript`, which are built in.
 
 ## First-Time Setup
 
-1. Start `aura.exe`, or run `cargo run --release`.
+1. Launch A.U.R.A. If you built from source, run `cargo run --release` from the crate folder.
 2. Click **Settings** in the top bar.
 3. Check **EVE Logs Directory**. On Windows it defaults to `Documents\EVE\logs`. On Linux it also checks Steam Proton, Flatpak Steam, and Lutris/Wine locations.
 4. Set **Intel TTL (minutes)** and **Alert Hops**, then click **Save Settings**.
@@ -41,7 +41,7 @@ Log monitoring is off when the app starts. Turn it on in the Live Intel Radar ta
 
 ## Settings
 
-Open with **Settings** in the top bar. Changes apply when you click **Save Settings**.
+Open **Settings** in the top bar. Click **Save Settings** to save your changes.
 
 | Setting | Default | Range / Options | Purpose |
 | :--- | :--- | :--- | :--- |
@@ -50,11 +50,11 @@ Open with **Settings** in the top bar. Changes apply when you click **Save Setti
 | Alert Hops | 5 | 1–15 | Jump range for hostile alerts |
 | Multibox Clients | 4 | 1–32 | Maximum number of characters tracked |
 | Channel Filter | Intel Channels | See Radar Options | Which chat channels feed the radar |
-| Character | `Auto` | Character name, or `Auto` | Which character to track. `Auto` tracks all. |
+| Character | `Auto` | Character name, or `Auto` | Which character the radar tracks. `Auto` uses logs from multiple characters, subject to the multibox limit. |
 | Custom Keywords | `imperium, delve, horde, frt, winter, init, brave, snuff, standing, dock, recon, defense, scout, pvp` | Comma-separated | Channel-name keywords |
 | Alert Min Level | ELEVATED | LOW, ELEVATED, HIGH, CRITICAL | Lowest threat level that triggers an alert |
 | Debounce (s) | 20 | 0–120 | Minimum time before the same alert can repeat |
-| In-Range Only | Off | On / Off | Show only reports within Alert Hops |
+| In-Range Only | Off | On / Off | Hide reports known to be beyond Alert Hops |
 | Hide CLR | Off | On / Off | Hide "system clear" reports |
 | Audio Alert Chimes | On | On / Off | Play alert sounds |
 | Alert Volume | 75% | 0–100% | Alert sound volume. **Test Chime** plays a sample. |
@@ -172,12 +172,12 @@ Click the status button (**○ GAMELOGS PAUSED** or **● WATCHING GAMELOGS**) t
 1. In EVE, open the Directional Scanner, then press `Ctrl+A` and `Ctrl+C`.
 2. Paste into the input box, or click **📋 Paste Clipboard**.
 
-The scan is analyzed as you paste or edit. **⚡ Analyze D-Scan** runs the analysis again.
+The scan is analyzed as you paste or edit. **⚡ Analyze D-Scan** analyzes input that has changed.
 
 **Results**
 
 - A verdict: CLEAR, YELLOW (active hostiles), AMBER (EWAR or fleet threat), RED (high combat or tackle threat), or CRITICAL (capital or titan threat).
-- **Total Hostiles**.
+- **Total Hostiles** counts recognized ships in the input. It does not check standings.
 - Range brackets: `Point <=20km`, `Grid` (20–150 km), and `Off-Grid` (over 150 km).
 - The closest ship.
 - Warnings for combat probes, bubbles, cynos, and Upwell structures.
@@ -190,10 +190,7 @@ The scan is analyzed as you paste or edit. **⚡ Analyze D-Scan** runs the analy
 - **Send to Hostile Comp ->**: sends the scan to the Composition tab. It appears when ships were found.
 - **Copy Breakdown**: copies the class table as text, in the form `Class : Count : Ships`.
 
-**Snapshot Diff.** Each new scan is compared with the previous one:
-
-- If you have saved a baseline, the comparison is against the baseline.
-- If not, the comparison is against the previous scan.
+**Snapshot Diff.** Save a baseline, then paste a new scan to compare it. Without a saved baseline, the tab compares changed input with the previous scan if it contained ships.
 
 The result lists **ARRIVED** and **DEPARTED** ships and the time difference.
 
@@ -222,7 +219,7 @@ These are estimates based on hull type. Check the fleet yourself before you act.
 
 - **Go** or Enter: centers the map on the system you type in the search box. Use a system name or ID.
 - **Fit view**: resets the zoom and pan to show the whole graph.
-- **Hops**: how many jumps around the center to draw (1–5). The map shows at most 250 systems.
+- **Hops**: how many jumps around the center to draw (1–5). The local view is capped at 250 systems; route systems can extend it.
 - Drag to pan. Scroll to zoom.
 - Click a system to select it. The **SYSTEM INTEL** card shows its name, security, region, distance from the center, and any active intel.
 
@@ -237,8 +234,10 @@ Clicking a system does not re-center the map. Use **Go** for that. The map also 
 | Avoid | Comma-separated systems to avoid, such as `Tama, Rancer`. Remembered between sessions. |
 | Short | Fewest jumps. |
 | Safer | Allows low-sec and null-sec, but strongly prefers high-sec. |
-| HS | High-sec only. Every system on the route, except the destination, must be 0.5 or higher. It finds no route if none exists. |
-| Avoid active intel hostiles | Also avoids every system that has an active intel report. |
+| HS | Requires high-sec for intermediate systems. The origin and destination can be in low-sec or null-sec. |
+| Avoid active intel hostiles | Adds systems with active threats to the Avoid list for this route. |
+
+The Avoid list does not exclude your origin or destination.
 
 - **Plot Route** calculates the route. The summary shows the jump count, the number of high-sec, low-sec, and null-sec systems, and the lowest and average security.
 - **Clear** removes the route and the destination. It does not clear the Avoid list.
@@ -303,7 +302,7 @@ All prices are baseline values from the built-in data. They are not live market 
 
 The first time you open the tab, it loads the Dogma data. This can take a moment.
 
-The data covers 428 ships, 4,065 modules, rigs, and subsystems, 1,017 charges, 513 skills, 154 drones, and 1,308 implants and boosters.
+The ship picker searches the bundled ship catalog. The module browser has 4,065 entries. The fitting engine uses a separate Dogma dataset; see [Embedded Data](DEVELOPER.md#embedded-data).
 
 **Choosing a ship.** Type in the **SHIP** box, or open the list. The list shows the first 120 matches.
 
@@ -362,12 +361,12 @@ The XMPP tab connects to an alliance XMPP server.
 
 1. Enter your JID (`pilot@example.com`) and password.
 2. Leave **Host** blank to use the domain from your JID. Enter a host only if the server runs on a different address.
-3. Port `5222` uses STARTTLS. Check **Direct TLS** to switch to port `5223`. Port `5223` always uses Direct TLS.
+3. Use the port and TLS mode provided by your server. The defaults are `5222` for STARTTLS and `5223` for Direct TLS. Port `5223` always uses Direct TLS.
 4. Click **Connect**.
 
 The password field is cleared when you click **Connect**. Enter it again to reconnect later.
 
-Connections always use TLS. The login password is not sent unless the connection is encrypted. If the server does not offer STARTTLS, the connection fails. Certificates are checked against the operating system trust store. **Allow Self-Signed TLS** turns off that check for the current session. Use it only for servers you trust.
+The password is sent only after TLS is established. In STARTTLS mode, the connection fails if the server does not offer STARTTLS. **Allow Self-Signed TLS** disables certificate trust validation on connections made while the box is checked. The setting is not saved when you close A.U.R.A.
 
 **Reconnect.** If the connection drops, A.U.R.A. retries after 1, 2, 4, 8, and then every 15 seconds. It does not retry after a TLS failure or a failed login.
 
@@ -387,7 +386,7 @@ Connections always use TLS. The login password is not sent unless the connection
 
 - **FC** and **Doctrine** text.
 - **📍 Staging: system**: opens the system on the Map tab.
-- **🎙 Comms: channel**: joins that channel in the VOIP tab.
+- **🎙 Comms: channel**: opens the VOIP tab and attempts to join that channel if you are already connected to Mumble.
 - **🔗 PAP Link**: opens the link in your browser.
 
 **Other buttons.** **Simulate Ping** adds a sample ping. **Clear View** hides the current messages from the view. They are kept in memory. **Disconnect** ends the session.
@@ -403,7 +402,7 @@ The VOIP tab is a built-in Mumble client.
 1. Enter **Host**, **Port** (default `64738`), and **Pilot** (your username). **Password** is optional.
 2. **Tokens**: optional ACL tokens, separated by commas.
 3. **Channel**: optional channel path to join automatically, such as `Fleet 1 / Alpha`. Leave blank for the root channel.
-4. Check **Allow Self-Signed TLS** only if the server uses a self-signed certificate. It turns off certificate checking for the session.
+4. **Allow Self-Signed TLS** disables certificate trust validation on connections made while the box is checked. The setting is not saved when you close A.U.R.A.
 5. Click **Connect**.
 
 Connections use TLS. The password and tokens are cleared from the fields when you click **Connect**.
@@ -427,13 +426,9 @@ Connections use TLS. The password and tokens are cleared from the fields when yo
 - **Channel Text**: type and press Enter or click **Send** to message your current channel. **Clear View** deletes the messages shown.
 - **Demo Msg** adds a sample message.
 
-Links in channel text are clickable.
-
----
-
 ## Links in Chat
 
-Links in XMPP and VOIP text are clickable. Clicking one opens it in your default browser. Do not open links from people you do not trust.
+In XMPP, **PAP Link** appears for broadcast pings with an HTTP or HTTPS PAP URL. In VOIP, HTTP and HTTPS URLs in channel text are clickable. These links open in your default browser.
 
 ---
 

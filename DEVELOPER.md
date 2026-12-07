@@ -41,7 +41,7 @@ AURA-RUST/                          # Repository root
     │   │   ├── fitting.rs          # EFT parser, fit validation, fit calculations
     │   │   ├── fleet_comp.rs       # Fleet role classification and matchup heuristics
     │   │   ├── intel.rs            # Chatlog tailer, location tracking, threat parser, TTL
-    │   │   ├── map.rs              # Stargate graph, route planner (shortest / safer), layout
+    │   │   ├── map.rs              # Stargate graph, route planning, and layout
     │   │   ├── utilities.rs        # Valuation, reprocessing, survey, killmail, PI
     │   │   ├── voip_mumble.rs      # Mumble client over TLS, Opus audio, audio devices
     │   │   ├── wormhole.rs         # Anokis chain model, mass and lifetime, probe parsing
@@ -50,13 +50,7 @@ AURA-RUST/                          # Repository root
     │       ├── app.rs              # Main window: header, tab bar, settings, credits, toasts
     │       ├── theme.rs            # Colors, button styles, Orbitron font
     │       └── tabs/               # One file per tab (10 tabs)
-    └── test/                       # Integration tests (separate crate: aura-rust-integration-tests)
-        ├── Cargo.toml
-        ├── core_tests.rs
-        ├── intel_combat_tests.rs
-        ├── tactical_tests.rs
-        ├── utilities_fitting_tests.rs
-        └── comms_tests.rs
+    └── test/                       # Local integration-test crate (git-ignored; optional)
 ```
 
 ---
@@ -80,7 +74,7 @@ These datasets are compiled into the binary with `include_str!`. The binary need
 Other deferred work:
 
 - Audio device enumeration runs when the VOIP tab is opened or `connect()` is called.
-- The Map subgraph is built when the Map tab is opened.
+- The Map subgraph is built on demand, including when the Map tab is opened or a detected location update centers it on a system.
 
 ---
 
@@ -124,7 +118,7 @@ On Windows, notifications and clipboard access call Win32 directly and start no 
 
 | Platform | Requirements |
 | :--- | :--- |
-| All | Rust 1.85 or newer (edition 2024) |
+| All | Current stable Rust. The crate uses edition 2024; dependencies can require a newer compiler than the edition minimum. The Windows lockfile includes dependencies that require Rust 1.88 or newer. |
 | Windows | MSVC build tools. TLS uses the Windows SChannel API, so no OpenSSL is needed. |
 | Linux | `pkg-config` and development packages for OpenSSL (`libssl-dev`) and ALSA (`libasound2-dev`). `installers/install-linux.sh --install-deps` installs these on apt, dnf, pacman, and zypper systems. It also installs GTK 3, xkbcommon, Wayland, and XCB headers. |
 | macOS | Xcode command line tools. TLS uses Security.framework. |
@@ -147,19 +141,19 @@ cargo build --release     # Release binary only: target/release/aura(.exe)
 
 ## Tests
 
-```bash
-# Unit tests: src/tests.rs, compiled through lib.rs under cfg(test)
-cd Adaptive-Underworld-Recon-Array
-cargo test
+Run the unit tests from the repository root:
 
-# Integration tests: test/ (separate crate, depends on aura-rust via path)
-cd Adaptive-Underworld-Recon-Array/test
-cargo test
+```bash
+cargo test --locked --manifest-path Adaptive-Underworld-Recon-Array/Cargo.toml
 ```
 
-`cargo test` in the crate root does not run the integration tests in `test/`. Run both before opening a pull request.
+The unit tests are in `Adaptive-Underworld-Recon-Array/src/tests.rs`. If you already have the git-ignored integration-test crate, run it separately from the repository root:
 
-Test coverage by area:
+```bash
+cargo test --locked --manifest-path Adaptive-Underworld-Recon-Array/test/Cargo.toml
+```
+
+Test coverage in the main crate:
 
 - Opus framing and round trips (`rusty-opus`)
 - XMPP stanza parsing, ping classification, and roster handling
