@@ -1,22 +1,491 @@
 # A.U.R.A. — User Guide
 
-This guide covers daily operations for **Adaptive Underworld Recon Array (A.U.R.A.)** — your all-in-one EVE Online tool. This is the **standard edition**: the base native Rust, offline-first tactical companion with zero ESI calls and no extra AI enhancements or local models (the same project as the Python/AI edition at [A.U.R.A-eve-tool](https://github.com/JeffTheNerdDev96/A.U.R.A-eve-tool), in Rust with all AI features removed).
+This guide covers Adaptive Underworld Recon Array (A.U.R.A.) Standard Edition, version 1.0.0-beta.
+
+A.U.R.A. reads EVE log files and text you paste. It does not connect to EVE, read game memory, or send input to the game. The only network connections are the XMPP and Mumble servers you connect to yourself.
+
+---
+
+## Requirements
+
+- Windows, Linux, or macOS. Build and install steps are in [README.md](README.md).
+- The EVE client must write chat logs and gamelogs to disk. A.U.R.A. reads:
+  - Chat logs: `<EVE Logs Directory>/Chatlogs/`
+  - Gamelogs: `<EVE Logs Directory>/Gamelogs/`
+
+**Extra requirements on Linux**
+
+| Feature | Needs |
+| :--- | :--- |
+| **Paste Clipboard** and **Parse Scan** reading the clipboard | One of `wl-paste`, `xclip`, or `xsel` installed. Without one, those buttons do nothing. Pasting into a text box with `Ctrl+V` always works. |
+| Desktop notifications | `notify-send` |
+| Global push-to-talk key | An X11 session. It may not work on Wayland. `Mouse4` and `Mouse5` are not supported on Linux. |
+| File dialogs (Browse, Save, Load) | `xdg-desktop-portal` |
+
+macOS uses `pbpaste` and `osascript`, which are built in.
+
+---
 
 ## First-Time Setup
 
-1. Launch `aura.exe` (or run `cargo run --release`).
-2. Click **⚙ Settings** in the top bar and confirm your **EVE Logs Directory** (auto-detected at `Documents/EVE/logs` on Windows).
-3. Adjust **Intel TTL (minutes)** and **Default Alert Hops**, then click **Save Settings**.
+1. Start `aura.exe`, or run `cargo run --release`.
+2. Click **Settings** in the top bar.
+3. Check **EVE Logs Directory**. On Windows it defaults to `Documents\EVE\logs`. On Linux it also checks Steam Proton, Flatpak Steam, and Lutris/Wine locations.
+4. Set **Intel TTL (minutes)** and **Alert Hops**, then click **Save Settings**.
 
-## Tab Operations
+The bar at the top shows your current system, security status, and region, the hull selected in the Fitting tab, and the app version.
 
-1. **Live Intel Radar**: Click **Start Log Tailing** to monitor your `Chatlogs/` folder. Local channel updates automatically sync your pilot's solar system and hop distances. Click any active threat system name to jump straight to it on the **Map** tab.
-2. **Combat & Threat HUD**: Click **Start Gamelog Tailer** to monitor `Gamelogs/`. View rolling 10s/30s/60s incoming & outgoing DPS, incoming 4-tier damage profile bars, and active incoming EWAR tags. You can also paste raw gamelog lines for offline analysis.
-3. **D-Scan**: Press `Ctrl+A`, `Ctrl+C` in EVE's Directional Scanner and paste into the left pane. Use **Snapshot Diff** to compare consecutive scans and immediately spot newly arrived or departed hulls.
-4. **Composition**: Paste friendly fleet comp / D-Scan on the left and hostile D-Scan on the right to see role breakdowns and local matchup heuristics.
-5. **Map**: Drag to pan, scroll to zoom, and click any solar system node to re-center. Use the left panel for BFS/Dijkstra route planning and system avoidance. Systems with active intel threats are highlighted with a crimson alert ring.
-6. **Anokis**: Track J-Space wormhole chains, static exits, mass/lifetime status, and environmental weather effects. Paste EVE Probe Scanner output to populate cosmic signatures. Save and reload chains as JSON files.
-7. **Utilities**: Switch between *Cargo & Loot*, *Reprocessing*, *Survey & Mining*, *Killmail -> EFT*, *Planetary Industry*, and *Market Index*. Killmails parsed into EFT format can be sent straight to the **Fitting** tab with one click.
-8. **Fitting**: Full official CCP SDE Dogma engine (428 ships, 4,065 modules/rigs/subsystems, 1,017 charges, 513 skills, 154 drones). Import/export EFT fits, select skill profiles (**All V / All IV / All 0**), right-click fitted slots to load charges/ammo or toggle Overheat/Offline, and inspect live CPU/PG/Calibration, Omni & Lowest EHP, Turret/Missile/Drone DPS & Volley, Active/Passive Tank EHP/s, event-driven capacitor simulation, mobility, targeting, pirate implants, combat boosters, and J-Space weather.
-9. **XMPP**: Enter your JID and password (held in volatile RAM only, never saved) to connect via mandatory STARTTLS, join MUC broadcast rooms, and receive urgency-tagged fleet pings.
-10. **VOIP**: Enter your Mumble server details (ephemeral RAM-only credentials), double-click channels to join, use Hold-to-Talk or Mute/Deafen controls, monitor your live mic level meter, and send channel text messages.
+Log monitoring is off when the app starts. Turn it on in the Live Intel Radar tab and the Combat Threat HUD tab each time you start the app.
+
+---
+
+## Settings
+
+Open with **Settings** in the top bar. Changes apply when you click **Save Settings**.
+
+| Setting | Default | Range / Options | Purpose |
+| :--- | :--- | :--- | :--- |
+| EVE Logs Directory | Auto-detected | Any folder | Folder that contains `Chatlogs/` and `Gamelogs/` |
+| Intel TTL (minutes) | 15 | 1–120 | How long an intel report stays active |
+| Alert Hops | 5 | 1–15 | Jump range for hostile alerts |
+| Multibox Clients | 4 | 1–32 | Maximum number of characters tracked |
+| Channel Filter | Intel Channels | See Radar Options | Which chat channels feed the radar |
+| Character | `Auto` | Character name, or `Auto` | Which character to track. `Auto` tracks all. |
+| Custom Keywords | `imperium, delve, horde, frt, winter, init, brave, snuff, standing, dock, recon, defense, scout, pvp` | Comma-separated | Channel-name keywords |
+| Alert Min Level | ELEVATED | LOW, ELEVATED, HIGH, CRITICAL | Lowest threat level that triggers an alert |
+| Debounce (s) | 20 | 0–120 | Minimum time before the same alert can repeat |
+| In-Range Only | Off | On / Off | Show only reports within Alert Hops |
+| Hide CLR | Off | On / Off | Hide "system clear" reports |
+| Audio Alert Chimes | On | On / Off | Play alert sounds |
+| Alert Volume | 75% | 0–100% | Alert sound volume. **Test Chime** plays a sample. |
+| Desktop Notifications | On | On / Off | Show operating system notifications |
+| UI Scale | 1.0 | 0.75–1.75 | Interface size |
+| Global VOIP PTT Key | RightCtrl | See [VOIP](#voip) | Hotkey for push-to-talk |
+
+Some settings are saved as soon as you change them: Ansiblex bridges, and the VOIP transmit mode, VAD threshold, volume sliders, and PTT key. Radar Options are saved when you click **Done**. The Map **Avoid** list is stored when you plot a route and is written to disk the next time settings are saved or the app closes.
+
+---
+
+## Alerts
+
+An alert plays a chime, shows an operating system notification, and shows a banner in the top-right corner of the app. Chime and notification can be turned off in Settings.
+
+**Intel alerts.** A new intel report triggers an alert when all of these are true:
+
+- The report is not a "clear" report.
+- Its threat level is at or above **Alert Min Level**.
+- Your current system is known, and the report is within **Alert Hops** of it.
+
+**XMPP alerts.** A broadcast ping triggers an alert if it is classified as **CTA**, **STRATOP**, or **FORMUP**. Pings classified as INTEL, NORMAL, or STAND DOWN do not.
+
+**Debounce.** The same alert is not repeated within the **Debounce** time.
+
+---
+
+## Your Current System
+
+A.U.R.A. sets your system from `EVE System` lines in the chat logs (such as "Channel changed to Local") and from jump messages in the gamelogs. Messages from other players cannot change it.
+
+When your system changes:
+
+- The **Map** tab re-centers on the new system.
+- If **Auto-Track Local** is on in the **Anokis** tab, the jump is added to the chain.
+
+To set the system by hand, use **Pilot System** in Radar Options.
+
+---
+
+## Live Intel Radar
+
+Click the status button (**○ LOG WATCHER STANDBY** or **● WATCHING LOGS**) to start or stop monitoring.
+
+When monitoring is on, A.U.R.A.:
+
+- Reads chat logs for the channels allowed by the Channel Filter.
+- Reads gamelogs to track your system and jumps.
+- Classifies each report as CLEAR, LOW, ELEVATED, HIGH, or CRITICAL, based on keywords and counts.
+- Removes reports after the **Intel TTL**.
+
+**Reading the feed.** Each entry shows the time, the system name, the range, the threat level, the channel, the number of hostiles, ship classes, flags, and the original message.
+
+- Range is `LOCAL` (your system), `Nj` (N jumps away), or `?` (distance unknown).
+- Reports outside **Alert Hops** are dimmed.
+- Click a system name to open it on the **Map** tab.
+
+**Top bar controls**
+
+- **Feed Filter**: All Activity, LOW & Above, ELEVATED & Above, HIGH & CRITICAL, or CRITICAL Only.
+- **⚙ Radar Options**: opens the options window.
+
+**Bottom bar controls**
+
+- **Clear Feed**: removes all entries.
+- **Test Threat Ping**: adds a sample report in your current system.
+
+**Radar Options**
+
+- **EVE Logs Directory** and **📁 Browse Folder**.
+- **Channel Filter**: Intel Channels, Custom Channel Keywords, All Channels, Alliance Only, Corp Only, or Local Only.
+- **Custom channel keywords**: a comma-separated list of channel-name keywords.
+- **Multibox Clients**: maximum number of gamelogs tracked at once.
+- **Character Tracker**: **Auto (All)**, or one of the characters found in the logs.
+- **Pilot System**: your current system. Edit it to set your location by hand.
+- **Alert Range (jumps)** (0–20), **Min Alert Level**, **Debounce (s)**, and **Intel TTL (min)**.
+- **Audio alert chimes**, **Desktop threat alerts**, **Show in-range only**, and **Hide System Clear (CLR)**.
+- **Manual Intel Line** and **Ingest**: paste one intel line to add it to the feed.
+- **Done**: saves and closes.
+
+---
+
+## Combat Threat HUD
+
+Click the status button (**○ GAMELOGS PAUSED** or **● WATCHING GAMELOGS**) to start or stop gamelog monitoring.
+
+**Top bar**
+
+- Status: **STATUS: STANDBY** or **STATUS: HOSTILE ENGAGEMENT**.
+- **IN DPS** and **OUT DPS**: damage per second over the last 10 seconds, and the peak.
+- **TOTAL**: total damage dealt and taken.
+- **REP (10s)**: remote repair received and applied, in HP/s.
+- **CAP (10s)**: capacitor drained from you and by you, in GJ/s.
+- A 60-second graph of incoming and outgoing DPS.
+
+**Buttons**
+
+- **RESET**: clears all combat data.
+- **Export CSV**: saves the session to a CSV file.
+- **SIMULATE**: loads sample combat lines.
+
+**Panels**
+
+- **Incoming damage profile (60s)**: percentage of EM, Thermal, Kinetic, and Explosive damage.
+- **Top hostile attackers**: pilot, hull, total damage, and 60-second DPS.
+- **Active incoming EWAR (15s)**: attacker, ship, type, intensity, and age.
+- **Live event stream**: the last 120 events with time, direction, amount, source or target, weapon, type, and quality.
+
+**Parse Line** parses one pasted gamelog line. It works without monitoring.
+
+---
+
+## D-Scan
+
+1. In EVE, open the Directional Scanner, then press `Ctrl+A` and `Ctrl+C`.
+2. Paste into the input box, or click **📋 Paste Clipboard**.
+
+The scan is analyzed as you paste or edit. **⚡ Analyze D-Scan** runs the analysis again.
+
+**Results**
+
+- A verdict: CLEAR, YELLOW (active hostiles), AMBER (EWAR or fleet threat), RED (high combat or tackle threat), or CRITICAL (capital or titan threat).
+- **Total Hostiles**.
+- Range brackets: `Point <=20km`, `Grid` (20–150 km), and `Off-Grid` (over 150 km).
+- The closest ship.
+- Warnings for combat probes, bubbles, cynos, and Upwell structures.
+- A table by ship class with threat, count, closest distance, and ship names with quantities.
+
+**Buttons**
+
+- **Clear**: removes the input and results.
+- **Save Snapshot Baseline**: stores the current scan as the baseline.
+- **Send to Hostile Comp ->**: sends the scan to the Composition tab. It appears when ships were found.
+- **Copy Breakdown**: copies the class table as text, in the form `Class : Count : Ships`.
+
+**Snapshot Diff.** Each new scan is compared with the previous one:
+
+- If you have saved a baseline, the comparison is against the baseline.
+- If not, the comparison is against the previous scan.
+
+The result lists **ARRIVED** and **DEPARTED** ships and the time difference.
+
+---
+
+## Composition
+
+- Paste your fleet into the left box. Use the fleet window, the overview, intel lines, or a plain list.
+- Paste the hostile D-Scan, overview, or intel lines into the right box.
+
+The comparison updates as you type. **Auto-Analyze Matchup** runs it again.
+
+**Results**
+
+- Hull count and unmatched lines for each side, and the detected doctrine, if any.
+- A table with friendly count, enemy count, and difference for each role: Mainline DPS, Logistics, Strategic Cruisers (T3C), Interdictors / Tackle, T2 Recons / EWAR, Covert Ops / Bombers, Capitals / Supers, and Support / Other.
+- A verdict, tactical notes, and a **Recommended Primary Order**.
+
+These are estimates based on hull type. Check the fleet yourself before you act.
+
+---
+
+## Map
+
+**Controls**
+
+- **Go** or Enter: centers the map on the system you type in the search box. Use a system name or ID.
+- **Fit view**: resets the zoom and pan to show the whole graph.
+- **Hops**: how many jumps around the center to draw (1–5). The map shows at most 250 systems.
+- Drag to pan. Scroll to zoom.
+- Click a system to select it. The **SYSTEM INTEL** card shows its name, security, region, distance from the center, and any active intel.
+
+Clicking a system does not re-center the map. Use **Go** for that. The map also re-centers automatically when your system changes.
+
+**Route planner**
+
+| Field | Use |
+| :--- | :--- |
+| Origin | Start system. It is the same as the map center. |
+| Destination | End system. |
+| Avoid | Comma-separated systems to avoid, such as `Tama, Rancer`. Remembered between sessions. |
+| Short | Fewest jumps. |
+| Safer | Allows low-sec and null-sec, but strongly prefers high-sec. |
+| HS | High-sec only. Every system on the route, except the destination, must be 0.5 or higher. It finds no route if none exists. |
+| Avoid active intel hostiles | Also avoids every system that has an active intel report. |
+
+- **Plot Route** calculates the route. The summary shows the jump count, the number of high-sec, low-sec, and null-sec systems, and the lowest and average security.
+- **Clear** removes the route and the destination. It does not clear the Avoid list.
+- Click a system in the hop list to select it.
+
+**Ansiblex Jump Bridges.** Enter **From** and **To**, then click **+**. Click **×** to remove a bridge. Bridges work in both directions in route calculations and are saved.
+
+**Legend.** Gold ring: origin. White ring: destination. Purple: route. Cyan line: Ansiblex bridge. Star: active intel threat, colored by threat level.
+
+---
+
+## Anokis (Wormhole Chains)
+
+Anokis tracks a wormhole chain: systems, links, mass, lifetime, statics, weather, and signatures.
+
+**Top bar**
+
+- **Home** field and class list, then **Set Home**: sets your home system. The existing chain is kept.
+- **Auto-Track Local**: adds systems to the chain when you jump, based on your detected system.
+- **Clear Expired (n)**: removes expired links. It appears only when there are expired links.
+- **Remove Link**: removes the selected system and its link.
+- **Load** and **Save**: read and write the chain as a JSON file. You choose the location.
+- **Reset**: erases the whole chain immediately, with no confirmation. Save first if you need the chain.
+
+**Adding a system.** Select the parent system in the graph. Enter the new system name, the wormhole type (for example `K162`), its class, and a lifetime preset. Then click **+ Add Link**.
+
+**Graph.** Drag to pan. Scroll to zoom. Click a system to select it. **Reset View** resets the pan and zoom. Link colors show mass and lifetime state. The line below the graph shows the number of systems, links, and end-of-life links, and any exits to high-sec, low-sec, or null-sec.
+
+**Selected system.** The right panel shows the class, weather effect, statics, and a link summary: wormhole type, maximum mass, maximum jump mass, mass used, and percent left.
+
+- **Roll: +20M, +100M, +200M, +300M**: logs the mass of a ship that passed through. Hover over a button to see what it stands for. The mass state updates as the total grows.
+- **Reset** (next to the roll buttons): sets the used mass of this link back to zero.
+- Two lists set the **mass state** (Fresh, Reduced, Crit, Verge of Collapse) and the **lifetime state** (Stable, EOL, Critical, No Timer) by hand.
+- A notes field for the system.
+
+**Cosmic signatures**
+
+- **Parse Scan**: reads probe scanner rows from the box. If the box is empty, it reads the clipboard.
+- Manual entry: signature ID, group, and name, then **+**.
+- The filter list shows All, Wormhole, Data, Relic, Gas, or Combat signatures. **×** removes one.
+
+---
+
+## Utilities
+
+Choose a sub-tab at the top.
+
+| Sub-tab | How to use it |
+| :--- | :--- |
+| **Cargo & Loot Valuation** | Paste inventory, cargo, or loot. Results update as you paste. **Appraise Cargo** runs it again. The result shows total ISK, volume, and a recommended hauler. Unknown items show as "Unpriced". **Estimate Unknown Tiers** prices them with a fallback estimate. |
+| **Reprocessing & Refining** | Pick an ore, or type its name (including `Compressed ...` names). Enter units, yield %, and tax %, then click **Calculate**. The result shows the minerals produced, gross value, tax, and net value. It also shows whether refining beats selling the raw ore. |
+| **Survey Scan & Mining Ledger** | Left side: enter m³ per cycle, cycle time, and number of lasers, paste survey results, and click **Analyze Survey**. It shows total volume, m³/hr, time to clear, and cycles per rock. Right side: a live ledger of mining cycles read from your gamelogs. It fills only while gamelog monitoring is on in the Combat tab. **Reset Ledger** clears it. |
+| **Killmail Importer & EFT** | Paste a killmail. It parses as you paste. **Parse Killmail** runs it again. The result shows the victim, ship, system, value, and damage, and an editable EFT fit. **📋 Copy EFT** copies it. **Open in Fitting ->** loads it in the Fitting tab. |
+| **Planetary Industry (PI)** | Pick a commodity and enter daily units and POCO tax %. The result shows output volume, export tax, import tax, and the P0 to P4 inputs required. |
+| **Item & Price Index** | Search the built-in price list. |
+
+All prices are baseline values from the built-in data. They are not live market prices.
+
+---
+
+## Fitting
+
+The first time you open the tab, it loads the Dogma data. This can take a moment.
+
+The data covers 428 ships, 4,065 modules, rigs, and subsystems, 1,017 charges, 513 skills, 154 drones, and 1,308 implants and boosters.
+
+**Choosing a ship.** Type in the **SHIP** box, or open the list. The list shows the first 120 matches.
+
+**Fitting a module**
+
+1. Search the **MARKET / MODULES** list. Use the slot filter to narrow it. The list shows at most 250 entries, or 400 when you search.
+2. Click a module to select it. Hover for details.
+3. Fit it with one of these: double-click it, click **Fit to next empty slot**, or click an empty slot.
+
+If the ship has no room, a "Fitting Limit Reached" window explains why.
+
+**Changing a fitted module**
+
+- **Left-click a fitted module to remove it.**
+- Right-click for a menu: **Load Charge / Ammo**, **Unload Charge**, **Overheat Module** or **Stop Overheat**, **Online (Inactive)** or **Activate Module (Active)**, **Offline Module** or **Online Module**, and **Remove Module**.
+- Hover over a module for its CPU, powergrid, calibration, capacitor, range, and DPS.
+
+**Drones and cargo.** Below the slots, type a name and click **+ Drone** or **+ Cargo**. Add a quantity with ` x`, for example `Valkyrie II x5`. Click **×** to remove an entry.
+
+**Settings for the fit**
+
+- The skills list sets all skills to **All V**, **All IV**, or **All 0**.
+- **Implants**: None, or one of six High-grade sets.
+- **Booster**: None, Blue Pill (Improved), Exile (Improved), Drop (Improved), or Quafe Zero.
+- **Weather**: None, Wolf-Rayet, Pulsar, Magnetar, Black Hole, Cataclysmic Variable, or Red Giant. A second list sets the wormhole class (C1–C6).
+
+**Output**
+
+- CPU, powergrid, and calibration use.
+- Shield, armor, and hull HP, and the resistance table.
+- Omni EHP and lowest-resist EHP.
+- DPS and volley, split into turret, missile, and drone.
+- Tank in EHP/s.
+- Capacitor: stable, or time until empty.
+- Speed, align time, warp speed, signature radius, lock range, and scan resolution.
+- Warnings when the fit breaks a rule. Otherwise "Fit legal" and the free CPU and powergrid.
+- **Est. Cost** from the baseline prices.
+
+**EFT and files**
+
+- **Import**: loads the EFT text in the box (up to 1 MiB).
+- **Export**: writes EFT text to the box and copies it to the clipboard.
+- **Open .txt** and **Save .txt**: read and write a fit file.
+
+**Comparing fits.** **Pin A/B** saves the current fit as the baseline. The tab then shows the change in EHP, DPS, speed, and cost against it. **Clear A/B** removes the baseline.
+
+**Saved fits.** **💾 Save Fit** adds the fit to the library. Click an entry to load it. Click **×** to delete it.
+
+---
+
+## XMPP
+
+The XMPP tab connects to an alliance XMPP server.
+
+**Connect**
+
+1. Enter your JID (`pilot@example.com`) and password.
+2. Leave **Host** blank to use the domain from your JID. Enter a host only if the server runs on a different address.
+3. Port `5222` uses STARTTLS. Check **Direct TLS** to switch to port `5223`. Port `5223` always uses Direct TLS.
+4. Click **Connect**.
+
+The password field is cleared when you click **Connect**. Enter it again to reconnect later.
+
+Connections always use TLS. The login password is not sent unless the connection is encrypted. If the server does not offer STARTTLS, the connection fails. Certificates are checked against the operating system trust store. **Allow Self-Signed TLS** turns off that check for the current session. Use it only for servers you trust.
+
+**Reconnect.** If the connection drops, A.U.R.A. retries after 1, 2, 4, 8, and then every 15 seconds. It does not retry after a TLS failure or a failed login.
+
+**Rooms and contacts**
+
+- Enter a room in the box and click **Join**. A name without `@` is joined as `name@conference.<your JID domain>`.
+- The channel list shows joined rooms with unread counts, bookmarked rooms marked **★ ... (join)**, a **Server Room Directory**, and your contacts with presence. Click an entry to join a room or open a chat.
+- **↻ Directory** refreshes the room list.
+- **×** next to a joined room leaves it.
+- Click a contact to open a direct chat.
+- When a direct message arrives while you view another stream, it appears as a notice with **Open Direct Chat**.
+- The filter box searches rooms and contacts.
+
+**Sending.** Type in the message box and press Enter or click **Send**. In **All Streams**, a message goes to the first room you joined.
+
+**Pings.** Messages are tagged **STAND DOWN**, **CTA**, **STRATOP**, **FORMUP**, **INTEL**, or **NORMAL**. A broadcast ping can show these items:
+
+- **FC** and **Doctrine** text.
+- **📍 Staging: system**: opens the system on the Map tab.
+- **🎙 Comms: channel**: joins that channel in the VOIP tab.
+- **🔗 PAP Link**: opens the link in your browser.
+
+**Other buttons.** **Simulate Ping** adds a sample ping. **Clear View** hides the current messages from the view. They are kept in memory. **Disconnect** ends the session.
+
+---
+
+## VOIP
+
+The VOIP tab is a built-in Mumble client.
+
+**Connect**
+
+1. Enter **Host**, **Port** (default `64738`), and **Pilot** (your username). **Password** is optional.
+2. **Tokens**: optional ACL tokens, separated by commas.
+3. **Channel**: optional channel path to join automatically, such as `Fleet 1 / Alpha`. Leave blank for the root channel.
+4. Check **Allow Self-Signed TLS** only if the server uses a self-signed certificate. It turns off certificate checking for the session.
+5. Click **Connect**.
+
+Connections use TLS. The password and tokens are cleared from the fields when you click **Connect**.
+
+**Channels.** Double-click a channel, or click **Join**, to move to it. Users are listed under their channel and marked **[MUTE]** or **[DEAF]** when they are.
+
+**Transmit modes** (**TX Mode**)
+
+- **Push-to-Talk (PTT)**: transmit while you hold the **🎙 Hold to Talk** button or the PTT key.
+- **Voice Activity (VAD)**: transmit when your microphone level passes the threshold. Set the threshold with the **VAD** slider.
+- **Open Mic**: transmit whenever you are not muted or deafened.
+
+**PTT key.** Choose it in this tab or in Settings: `None (UI Button Only)`, `RightCtrl` (default), `LeftAlt`, `CapsLock`, `V`, `F13`, `Mouse4 (XButton1)`, or `Mouse5 (XButton2)`. The key works while you are on another tab and while EVE has focus. It works only while you are connected and **TX Mode** is PTT. A.U.R.A. checks only the state of the key you chose. On Linux it needs X11 and may not work on Wayland. The mouse buttons are not supported on Linux.
+
+**Other controls**
+
+- **Mute** and **Deafen** apply to your Mumble session.
+- **In** and **Out** sliders set microphone and speaker volume (0–100%).
+- **Mic** and **Spk** bars show the live input and output levels.
+- Two lists choose the input and output audio device. **↻** rescans devices.
+- **Channel Text**: type and press Enter or click **Send** to message your current channel. **Clear View** deletes the messages shown.
+- **Demo Msg** adds a sample message.
+
+Links in channel text are clickable.
+
+---
+
+## Links in Chat
+
+Links in XMPP and VOIP text are clickable. Clicking one opens it in your default browser. Do not open links from people you do not trust.
+
+---
+
+## Data and Files
+
+| File | Location (Windows default) | Contents |
+| :--- | :--- | :--- |
+| `aura_config.json` | `%APPDATA%\JeffTheNerdDev96\AURA\config\` | Settings, Map avoid list, Ansiblex bridges, and VOIP audio settings. No passwords or tokens. |
+| `aura_saved_fits.json` | `%APPDATA%\JeffTheNerdDev96\AURA\config\` | Saved fits from the Fitting tab |
+| `crash.log` | `%LOCALAPPDATA%\JeffTheNerdDev96\AURA\data\logs\` | Diagnostics. Rotates at 5 MiB. |
+| Wormhole chain JSON | Location you choose | Chains saved from Anokis |
+| Combat CSV | Location you choose | Sessions exported from the Combat tab |
+
+On Linux and macOS, the standard folders for each platform are used.
+
+Rotated logs older than 3 days are removed when the app starts. `crash.log` is not removed this way.
+
+**Overrides**
+
+- `AURA_PORTABLE=1`: stores config, data, and logs in `config/`, `data/`, and `logs/` next to the executable.
+- `AURA_CONFIG_DIR`, `AURA_DATA_DIR`, `AURA_LOG_DIR`: set the folder for each file type.
+
+---
+
+## Troubleshooting
+
+**The radar shows no reports.**
+
+- Check that **EVE Logs Directory** contains `Chatlogs/` and `Gamelogs/`.
+- Check that the status button shows **● WATCHING LOGS**.
+- Check the Channel Filter. The default only reads channels whose names match the intel keywords.
+- Check that the log file is a regular file. Symbolic links are skipped.
+- Check that the log file is 256 MiB or smaller. Larger files are skipped.
+- Use **Manual Intel Line** to test the parser.
+
+**Reports show `?` for range, or no alerts fire.**
+
+- Your system is not known yet. Set **Pilot System** in Radar Options, or wait for a Local channel or jump message in the logs.
+
+**Gamelog events do not appear.**
+
+- Check that the status button shows **● WATCHING GAMELOGS**.
+- Paste a line into **Parse Line** to confirm the format is recognized.
+
+**A paste or clipboard button does nothing (Linux).**
+
+- Install `wl-clipboard`, `xclip`, or `xsel`. You can still paste with `Ctrl+V` into a text box.
+
+**The XMPP or VOIP connection fails with a certificate error.**
+
+- Check the server certificate. Use **Allow Self-Signed TLS** only for servers you trust.
+
+**The XMPP connection fails with "Server did not advertise STARTTLS".**
+
+- The server does not support encrypted login on that port. A.U.R.A. will not log in without TLS. Try **Direct TLS** on port `5223`, or ask the server admin.

@@ -44,7 +44,7 @@ if ($Uninstall) {
 Write-Host "=== A.U.R.A. Standard Edition — Windows Installer ===" -ForegroundColor Cyan
 
 # Read version from Cargo.toml
-$Version = "1.0.0"
+$Version = "1.0.0-beta"
 if (Test-Path $CargoToml) {
     $cargoText = Get-Content -Path $CargoToml -Raw
     if ($cargoText -match '(?m)^version\s*=\s*"([^"]+)"') {

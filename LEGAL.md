@@ -1,7 +1,7 @@
 # Legal, Terms of Use, Regulatory Compliance & Operational Disclaimers
 # Adaptive Underworld Recon Array (A.U.R.A.) — Standard Edition
 
-Product Version: `v1.0.0` (Native Rust — Base Standard Edition, Zero AI)  
+Product Version: `v1.0.0-beta` (Native Rust — Base Standard Edition, Zero AI)  
 Lead Architect & Maintainer: **JeffTheNerdDev96**
 
 > **Legal Construction Note:** For the purposes of this document, the title *Adaptive Underworld Recon Array* may and will be abbreviated interchangeably as **A.U.R.A.** throughout all terms, conditions, disclaimers, and operational clauses below. This repository is the **standard edition** (native Rust, zero AI/LLM) of the same A.U.R.A. project as [A.U.R.A-eve-tool](https://github.com/JeffTheNerdDev96/A.U.R.A-eve-tool).
@@ -13,7 +13,7 @@ Lead Architect & Maintainer: **JeffTheNerdDev96**
 A.U.R.A. source code is licensed under the **[GNU Affero General Public License Version 3 (AGPL-3.0)](LICENSE)**. Specific bundled assets and dependencies are governed by their respective independent licenses:
 
 * **Application Core:** Licensed under **GNU AGPLv3**.
-* **Third-Party Rust Crates:** Libraries compiled into this binary (e.g., `eframe`, `egui`, `serde`, `serde_json`, `native-tls`, `cpal`, `crossbeam-channel`, `regex`, `chrono`, `directories`, `rfd`, `image`) are governed by their respective upstream licenses (MIT, Apache-2.0, BSD-3-Clause).
+* **Third-Party Rust Crates:** Libraries compiled into this binary (e.g., `eframe`, `egui`, `egui_extras`, `serde`, `serde_json`, `native-tls`, `cpal`, `rusty-opus`, `crossbeam-channel`, `regex`, `chrono`, `directories`, `rfd`, `image`, `base64`) are governed by their respective upstream licenses. The full list is in `Adaptive-Underworld-Recon-Array/Cargo.toml` and `Cargo.lock`.
 * **Typography Assets:** Typefaces bundled within this application (including the Orbitron Font Family) are distributed under the **SIL Open Font License 1.1 (OFL-1.1)**. The original OFL license text and copyright notices are preserved intact within the repository (`Adaptive-Underworld-Recon-Array/assets/fonts/Orbitron-OFL.txt`).
 * **Zero AI Models or Weights:** The Standard Edition contains **no** machine learning models, neural network weights, LLM runtimes, or OCR binaries.
 

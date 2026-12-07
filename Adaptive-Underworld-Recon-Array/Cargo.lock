@@ -476,7 +476,7 @@ dependencies = [
 
 [[package]]
 name = "aura-rust"
-version = "1.0.0"
+version = "1.0.0-beta"
 dependencies = [
  "base64",
  "chrono",

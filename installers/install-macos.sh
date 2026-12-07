@@ -61,7 +61,7 @@ if ! command -v cargo >/dev/null 2>&1; then
 fi
 
 VERSION="$(grep -E '^version\s*=' "${CRATE_DIR}/Cargo.toml" | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')"
-VERSION="${VERSION:-1.0.0}"
+VERSION="${VERSION:-1.0.0-beta}"
 
 echo "[1/3] Building release binary (cargo build --release)..."
 (cd "${CRATE_DIR}" && cargo build --release)

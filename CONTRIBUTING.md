@@ -1,38 +1,65 @@
 # Contributing to A.U.R.A. (Standard Edition)
 
-Thank you for your interest in **Adaptive Underworld Recon Array (A.U.R.A.)**! We appreciate the community's support for building an all-in-one, offline-first tactical companion for EVE Online.
+Thank you for contributing to Adaptive Underworld Recon Array (A.U.R.A.).
+
+This repository is the Standard Edition: a Rust application with no AI or LLM features. The Python edition with the AI copilot is a separate project: [A.U.R.A-eve-tool](https://github.com/JeffTheNerdDev96/A.U.R.A-eve-tool). Do not send Python edition changes to this repository.
 
 ---
 
-## Project Scope: Standard Edition (Native Rust — Base AI-Free Software)
+## Scope Rules
 
-> [!NOTE]
-> This repository (`Adaptive-Underworld-Recon-Array`) is the **Standard Edition** of A.U.R.A. — built in native Rust (`eframe`/`egui`) as the base offline-first tactical suite with **zero AI / LLM features**.
->
-> Looking to contribute to the Python/PyQt6 edition with the local Microsoft Phi-4 Mini copilot? See [A.U.R.A-eve-tool](https://github.com/JeffTheNerdDev96/A.U.R.A-eve-tool).
+All contributions must follow these rules:
 
----
+- No ESI calls.
+- No AI, LLM, or local model code or dependencies.
+- No telemetry or analytics.
+- No network connections except the XMPP and Mumble clients the user starts. See [DEVELOPER.md](DEVELOPER.md).
+- No credentials written to disk.
 
-## How You Can Help
-
-### 1. Testing & Platform Reports
-Test A.U.R.A. Standard Edition across Windows 10/11, Linux (native or Steam Proton EVE logs), and macOS:
-- Build with `cargo test` and `cargo run --release`
-- Report any UI layout quirks, log parsing edge cases, or audio/TLS issues via [GitHub Issues](https://github.com/JeffTheNerdDev96/Adaptive-Underworld-Recon-Array/issues).
-
-### 2. Edge-Case Data & Parsing Samples
-Help keep our offline parsers bulletproof by submitting:
-- Complex multi-doctrine Directional Scan (D-Scan) text
-- Edge-case EFT ship fittings and faction/deadspace modules
-- Obscure intel channel reporting syntax and alliance shorthand
-- Multi-language or custom-format EVE chat and combat log excerpts
-
-### 3. Code & Documentation Contributions
-- Keep all contributions strictly **No-ESI, No-AI, offline-first** (no external API calls, no telemetry, no LLM/AI integrations).
-- Ensure `cargo test` passes with zero failures before opening a pull request.
+Changes that break a rule will not be merged.
 
 ---
 
-## License Grant
+## Ways to Help
 
-By contributing to **Adaptive Underworld Recon Array (A.U.R.A.)**, you agree that all submitted source code, documentation, heuristics, and assets will be licensed under the terms of the **[GNU Affero General Public License Version 3 (AGPL-3.0)](LICENSE)**.
+### 1. Testing
+
+Test on Windows, Linux, and macOS. Report:
+
+- Build failures, with the command and the full error output.
+- Layout problems, with the tab and window size.
+- Log parsing errors, with a sanitized sample line.
+- Audio or TLS failures, with the server type and error message.
+
+Open reports in [GitHub Issues](https://github.com/JeffTheNerdDev96/Adaptive-Underworld-Recon-Array/issues).
+
+### 2. Parser Samples
+
+Submit sanitized samples of the following. Remove character names and any personal information.
+
+- D-Scan results, including mixed or unusual formats.
+- EFT fittings with faction or deadspace modules.
+- Intel chat lines, including alliance shorthand and unusual channel names.
+- Chat and gamelog excerpts in other languages or custom formats.
+
+### 3. Code and Documentation
+
+- Keep changes consistent with the existing module structure. See [DEVELOPER.md](DEVELOPER.md).
+- Run both test suites before opening a pull request:
+
+  ```bash
+  cd Adaptive-Underworld-Recon-Array
+  cargo test
+
+  cd test
+  cargo test
+  ```
+
+- Both must pass with no failures.
+- Update the documentation when behavior changes: README, USER_GUIDE, DEVELOPER, SECURITY, and CHANGELOG as applicable.
+
+---
+
+## License
+
+By contributing, you agree that your code, documentation, heuristics, and assets are licensed under the [GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later)](LICENSE).

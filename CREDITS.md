@@ -1,7 +1,7 @@
 # Credits & Acknowledgements
 
 **Adaptive Underworld Recon Array (A.U.R.A.) — Standard Edition**  
-Angel Cartel Cybernetics Division | Product Version: `v1.0.0` (Native Rust, AI-Free)  
+Angel Cartel Cybernetics Division | Product Version: `v1.0.0-beta` (Native Rust, AI-Free)  
 Author & Lead Maintainer: **JeffTheNerdDev96**
 
 A.U.R.A. is an unofficial, fan-made tactical companion for EVE Online. This repository is the **base standard edition** (native Rust, zero AI/LLM) of the same A.U.R.A. project as [A.U.R.A-eve-tool](https://github.com/JeffTheNerdDev96/A.U.R.A-eve-tool). It exists thanks to the open-source community, game data contributors, and third-party developer ecosystem listed below.
@@ -62,6 +62,9 @@ A.U.R.A. synthesizes and unifies core concepts from the most trusted tools in th
 | **[serde / serde_json](https://serde.rs)** | Erick Tryzelaar, David Tolnay & contributors | Embedded offline SDE JSON deserialization and local settings/chain persistence |
 | **[native-tls](https://github.com/sfackler/rust-native-tls)** | Steven Fackler & contributors | OS-native TLS (Windows SChannel / macOS Security.framework / OpenSSL) for XMPP and Mumble |
 | **[cpal](https://github.com/RustAudio/cpal)** | RustAudio Contributors | Cross-platform audio device enumeration and live microphone input level monitoring |
+| **[rusty-opus](https://crates.io/crates/rusty-opus)** | rusty-opus Contributors | Pure-Rust Opus encoder and decoder for Mumble voice (VOIP tab) |
+| **[egui_extras](https://crates.io/crates/egui_extras)** | Emil Ernerfeldt & contributors | Image loading support for the egui interface |
+| **[base64](https://crates.io/crates/base64)** | Marshall Pierce & contributors | Encoding support for XMPP SASL PLAIN authentication |
 | **[crossbeam-channel](https://github.com/crossbeam-rs/crossbeam)** | Crossbeam Developers | Lock-free multi-producer channels for background XMPP/Mumble/UI messaging |
 | **[regex](https://github.com/rust-lang/regex)** | BurntSushi & Rust Project | High-speed compiled regex matching for Intel, Combat, D-Scan, and XMPP ping urgency |
 | **[chrono](https://github.com/chronotope/chrono)** | Kang Seonghoon & contributors | UTC timestamp formatting for intel, combat, and comms streams |

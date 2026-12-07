@@ -1177,7 +1177,7 @@ fn run_xmpp_single_session(
                                     let _ = tls.write_all(pong.as_bytes());
                                 } else if elem_has_xmlns(&elem, "jabber:iq:version") {
                                     let ver = format!(
-                                        "<iq{} id='{}' type='result'><query xmlns='jabber:iq:version'><name>A.U.R.A.</name><version>1.0.0</version><os>{}</os></query></iq>",
+                                        "<iq{} id='{}' type='result'><query xmlns='jabber:iq:version'><name>A.U.R.A.</name><version>1.0.0-beta</version><os>{}</os></query></iq>",
                                         to_attr,
                                         xml_escape(iq_id),
                                         xml_escape(std::env::consts::OS)

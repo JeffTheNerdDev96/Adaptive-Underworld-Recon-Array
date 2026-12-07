@@ -1,11 +1,11 @@
 # Changelog — A.U.R.A.
 
 All notable changes to **Adaptive Underworld Recon Array (A.U.R.A.) — Standard Edition** are documented here.
-This edition is in active development as **`v1.0-beta` (`v1.0.0`)** for launch alongside the Python/AI edition ([A.U.R.A-eve-tool](https://github.com/JeffTheNerdDev96/A.U.R.A-eve-tool)).
+This edition is in active development as **`v1.0.0-beta`** for launch alongside the Python/AI edition ([A.U.R.A-eve-tool](https://github.com/JeffTheNerdDev96/A.U.R.A-eve-tool)).
 
 ---
 
-## [v1.0-beta] — In Development (`v1.0.0`)
+## [v1.0.0-beta] — In Development
 
 ### 2026-12-02
 

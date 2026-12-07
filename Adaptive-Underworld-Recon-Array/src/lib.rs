@@ -6,7 +6,7 @@
 // ==============================================================================
 //
 // Library entrypoint exposing `core`, `subsystems`, and `ui` for both the
-// `aura` binary and structured Cargo integration test suites (`tests/*.rs`).
+// `aura` binary and the integration test crate in `test/`.
 
 pub mod core;
 pub mod subsystems;
