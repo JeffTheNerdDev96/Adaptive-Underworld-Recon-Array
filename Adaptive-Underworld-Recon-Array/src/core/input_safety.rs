@@ -8,6 +8,8 @@
 // Input sanitization, safe numeric parsing, and stateful incremental UTF-8 /
 // UTF-16LE / UTF-16BE log stream decoding.
 
+//! Path containment, symlink rejection, bounded numeric parsing, and incremental UTF-16/UTF-8 log decoding.
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogEncoding {
     Unknown,
@@ -66,10 +68,16 @@ impl IncrementalLogDecoder {
 
         // Detect encoding on first non-trivial chunk
         if self.encoding == LogEncoding::Unknown {
-            if self.pending_bytes.len() >= 2 && self.pending_bytes[0] == 0xFF && self.pending_bytes[1] == 0xFE {
+            if self.pending_bytes.len() >= 2
+                && self.pending_bytes[0] == 0xFF
+                && self.pending_bytes[1] == 0xFE
+            {
                 self.encoding = LogEncoding::Utf16Le;
                 self.pending_bytes.drain(0..2);
-            } else if self.pending_bytes.len() >= 2 && self.pending_bytes[0] == 0xFE && self.pending_bytes[1] == 0xFF {
+            } else if self.pending_bytes.len() >= 2
+                && self.pending_bytes[0] == 0xFE
+                && self.pending_bytes[1] == 0xFF
+            {
                 self.encoding = LogEncoding::Utf16Be;
                 self.pending_bytes.drain(0..2);
             } else if self.pending_bytes.len() >= 3
@@ -81,8 +89,19 @@ impl IncrementalLogDecoder {
                 self.pending_bytes.drain(0..3);
             } else if self.pending_bytes.len() >= 4 {
                 // Heuristic for BOM-less UTF-16LE (common in EVE logs after seek)
-                let odd_nulls = self.pending_bytes.iter().skip(1).step_by(2).filter(|&&b| b == 0).count();
-                let even_nulls = self.pending_bytes.iter().step_by(2).filter(|&&b| b == 0).count();
+                let odd_nulls = self
+                    .pending_bytes
+                    .iter()
+                    .skip(1)
+                    .step_by(2)
+                    .filter(|&&b| b == 0)
+                    .count();
+                let even_nulls = self
+                    .pending_bytes
+                    .iter()
+                    .step_by(2)
+                    .filter(|&&b| b == 0)
+                    .count();
                 let pairs = self.pending_bytes.len() / 2;
                 if pairs > 0 && odd_nulls * 2 >= pairs && even_nulls == 0 {
                     self.encoding = LogEncoding::Utf16Le;
@@ -104,7 +123,9 @@ impl IncrementalLogDecoder {
                     String::new()
                 } else {
                     let units: Vec<u16> = self.pending_bytes[..even_len]
-                        .chunks_exact(2)
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
                         .map(|c| u16::from_le_bytes([c[0], c[1]]))
                         .collect();
                     self.pending_bytes.drain(0..even_len);
@@ -117,7 +138,9 @@ impl IncrementalLogDecoder {
                     String::new()
                 } else {
                     let units: Vec<u16> = self.pending_bytes[..even_len]
-                        .chunks_exact(2)
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
                         .map(|c| u16::from_be_bytes([c[0], c[1]]))
                         .collect();
                     self.pending_bytes.drain(0..even_len);
@@ -130,7 +153,8 @@ impl IncrementalLogDecoder {
                 if complete_len == 0 {
                     String::new()
                 } else {
-                    let s = String::from_utf8_lossy(&self.pending_bytes[..complete_len]).into_owned();
+                    let s =
+                        String::from_utf8_lossy(&self.pending_bytes[..complete_len]).into_owned();
                     self.pending_bytes.drain(0..complete_len);
                     s
                 }
@@ -279,9 +303,7 @@ pub fn is_path_under(path: &std::path::Path, base_dir: &std::path::Path) -> bool
 pub fn is_safe_log_file(path: &std::path::Path) -> bool {
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
-            meta.is_file()
-                && !meta.file_type().is_symlink()
-                && meta.len() <= MAX_SAFE_LOG_BYTES
+            meta.is_file() && !meta.file_type().is_symlink() && meta.len() <= MAX_SAFE_LOG_BYTES
         }
         Err(_) => false,
     }
@@ -358,7 +380,11 @@ pub fn parse_int_eu_safe(raw: &str) -> Option<u64> {
     }
     if cleaned.contains('.') && !cleaned.contains(',') {
         let parts: Vec<&str> = cleaned.split('.').collect();
-        if parts.len() >= 2 && parts[1..].iter().all(|p| p.len() == 3 && p.chars().all(|c| c.is_ascii_digit())) {
+        if parts.len() >= 2
+            && parts[1..]
+                .iter()
+                .all(|p| p.len() == 3 && p.chars().all(|c| c.is_ascii_digit()))
+        {
             return cleaned.replace('.', "").parse::<u64>().ok();
         }
     }

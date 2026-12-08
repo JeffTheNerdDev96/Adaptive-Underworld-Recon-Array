@@ -9,7 +9,7 @@
 
 use crate::core::config::{AppConfig, ChannelFilterMode};
 use crate::core::events::{AppEvent, EventBus};
-use crate::subsystems::intel::{parse_intel_line, IntelService, ThreatLevel};
+use crate::subsystems::intel::{IntelService, ThreatLevel, parse_intel_line};
 use crate::subsystems::map::eve_map;
 use crate::ui::theme;
 use egui::{Color32, RichText, ScrollArea, Stroke};
@@ -100,8 +100,18 @@ pub fn show(
 ) {
     // Row 1: Title + Watching Logs pill (left) | Feed Filter + Radar Options (right)
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Live Intel").color(theme::CARTEL_VERMILION).size(14.0).strong());
-        ui.label(RichText::new("Radar").color(theme::BONE_WHITE).size(14.0).strong());
+        ui.label(
+            RichText::new("Live Intel")
+                .color(theme::CARTEL_VERMILION)
+                .size(14.0)
+                .strong(),
+        );
+        ui.label(
+            RichText::new("Radar")
+                .color(theme::BONE_WHITE)
+                .size(14.0)
+                .strong(),
+        );
         ui.add_space(6.0);
         let pill_txt = if intel.monitoring_active {
             "● WATCHING LOGS"
@@ -134,13 +144,37 @@ pub fn show(
                 .selected_text(state.feed_filter.label())
                 .width(155.0)
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut state.feed_filter, IntelFeedFilter::AllActivity, "All Activity");
-                    ui.selectable_value(&mut state.feed_filter, IntelFeedFilter::LowAndUp, "LOW & Above");
-                    ui.selectable_value(&mut state.feed_filter, IntelFeedFilter::ElevatedAndUp, "ELEVATED & Above");
-                    ui.selectable_value(&mut state.feed_filter, IntelFeedFilter::HighAndCritical, "HIGH & CRITICAL");
-                    ui.selectable_value(&mut state.feed_filter, IntelFeedFilter::CriticalOnly, "CRITICAL Only");
+                    ui.selectable_value(
+                        &mut state.feed_filter,
+                        IntelFeedFilter::AllActivity,
+                        "All Activity",
+                    );
+                    ui.selectable_value(
+                        &mut state.feed_filter,
+                        IntelFeedFilter::LowAndUp,
+                        "LOW & Above",
+                    );
+                    ui.selectable_value(
+                        &mut state.feed_filter,
+                        IntelFeedFilter::ElevatedAndUp,
+                        "ELEVATED & Above",
+                    );
+                    ui.selectable_value(
+                        &mut state.feed_filter,
+                        IntelFeedFilter::HighAndCritical,
+                        "HIGH & CRITICAL",
+                    );
+                    ui.selectable_value(
+                        &mut state.feed_filter,
+                        IntelFeedFilter::CriticalOnly,
+                        "CRITICAL Only",
+                    );
                 });
-            ui.label(RichText::new("Feed Filter:").color(theme::BONE_IVORY).small());
+            ui.label(
+                RichText::new("Feed Filter:")
+                    .color(theme::BONE_IVORY)
+                    .small(),
+            );
         });
     });
 
@@ -216,11 +250,10 @@ pub fn show(
                                 .desired_width((ui.available_width() - 120.0).max(200.0))
                                 .hint_text("EVE Online Logs Directory"),
                         );
-                        if ui.add(theme::slate_button("📁 Browse Folder")).clicked() {
-                            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                        if ui.add(theme::slate_button("📁 Browse Folder")).clicked()
+                            && let Some(dir) = rfd::FileDialog::new().pick_folder() {
                                 config.eve_logs_dir = dir.to_string_lossy().into_owned();
                             }
-                        }
                     });
 
                     ui.horizontal(|ui| {
@@ -333,12 +366,10 @@ pub fn show(
                         if (ui.add(theme::slate_button("Ingest")).clicked()
                             || (m.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))))
                             && !state.manual_input.trim().is_empty()
-                        {
-                            if let Some(rep) = parse_intel_line(&state.manual_input, "Manual", &intel.pilot_system) {
+                            && let Some(rep) = parse_intel_line(&state.manual_input, "Manual", &intel.pilot_system) {
                                 intel.ingest_report(rep);
                                 state.manual_input.clear();
                             }
-                        }
                     });
                 });
 

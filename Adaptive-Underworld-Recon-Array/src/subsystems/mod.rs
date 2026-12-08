@@ -7,6 +7,8 @@
 //
 // Tactical and industrial subsystems (plus the shared Dogma calculation engine).
 
+//! Pure-Rust tactical, industrial, and communications subsystems.
+
 pub mod combat;
 pub mod dogma_engine;
 pub mod dscan;

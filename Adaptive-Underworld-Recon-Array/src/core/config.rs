@@ -9,27 +9,24 @@
 // SECURITY NOTICE: XMPP and Mumble credentials are NEVER stored here or written
 // to disk. They exist strictly in volatile memory for the active session only.
 
-use crate::core::error_handler::{log_diagnostic_error, AuraErrorCode};
+//! Persistent JSON user configuration (`aura_config.json`), channel filter modes, and VOIP transmit mode definitions.
+
+use crate::core::error_handler::{AuraErrorCode, log_diagnostic_error};
 use crate::core::paths;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
 /// Transmit gating mode for the built-in Mumble VOIP client.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum VoipTxMode {
     /// Transmit only while Push-to-Talk button or global hotkey is held.
+    #[default]
     Ptt,
     /// Voice Activity Detection: transmit automatically when mic RMS exceeds threshold.
     Vad,
     /// Open Microphone: continuously transmit whenever unmuted/undeafened.
     OpenMic,
-}
-
-impl Default for VoipTxMode {
-    fn default() -> Self {
-        Self::Ptt
-    }
 }
 
 impl VoipTxMode {
@@ -44,8 +41,9 @@ impl VoipTxMode {
     pub const ALL: [VoipTxMode; 3] = [Self::Ptt, Self::Vad, Self::OpenMic];
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ChannelFilterMode {
+    #[default]
     IntelChannels,
     CustomKeywords,
     AllChannels,
@@ -54,16 +52,12 @@ pub enum ChannelFilterMode {
     LocalOnly,
 }
 
-impl Default for ChannelFilterMode {
-    fn default() -> Self {
-        Self::IntelChannels
-    }
-}
-
 impl ChannelFilterMode {
     pub fn label(&self) -> &'static str {
         match self {
-            ChannelFilterMode::IntelChannels => "Intel Channels (*.intel, *.imperium, *.horde, etc.)",
+            ChannelFilterMode::IntelChannels => {
+                "Intel Channels (*.intel, *.imperium, *.horde, etc.)"
+            }
             ChannelFilterMode::CustomKeywords => "Custom Channel Keywords...",
             ChannelFilterMode::AllChannels => "All Channels",
             ChannelFilterMode::AllianceOnly => "Alliance Only",
@@ -264,15 +258,15 @@ impl AppConfig {
 
     pub fn save(&self) -> Result<(), String> {
         let path = config_file_path();
-        if let Some(parent) = path.parent() {
-            if let Err(e) = fs::create_dir_all(parent) {
-                log_diagnostic_error(
-                    AuraErrorCode::ConfigSaveFailed,
-                    "AppConfig::save",
-                    &format!("create_dir_all failed: {}", e),
-                );
-                return Err(e.to_string());
-            }
+        if let Some(parent) = path.parent()
+            && let Err(e) = fs::create_dir_all(parent)
+        {
+            log_diagnostic_error(
+                AuraErrorCode::ConfigSaveFailed,
+                "AppConfig::save",
+                &format!("create_dir_all failed: {}", e),
+            );
+            return Err(e.to_string());
         }
         let json = serde_json::to_string_pretty(self).map_err(|e| {
             log_diagnostic_error(

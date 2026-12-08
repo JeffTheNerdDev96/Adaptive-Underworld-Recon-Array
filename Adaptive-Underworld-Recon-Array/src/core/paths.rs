@@ -12,6 +12,8 @@
 //   and `AURA_LOG_DIR`.
 // - Falls back to OS-standard locations via `directories::ProjectDirs`.
 
+//! Cross-platform config, data, and log directory resolution with Portable Mode (`AURA_PORTABLE=1`) and environment overrides.
+
 use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
@@ -130,19 +132,17 @@ pub fn cleanup_old_logs(max_age_days: u64) {
             continue;
         };
         // Only clean rotated/auxiliary log files; never delete the active `crash.log`
-        let is_old_log = (name.ends_with(".log") && name != "crash.log")
-            || name.starts_with("crash.log.");
+        let is_old_log =
+            (name.ends_with(".log") && name != "crash.log") || name.starts_with("crash.log.");
         if !is_old_log {
             continue;
         }
-        if let Ok(meta) = entry.metadata() {
-            if meta.is_file() {
-                if let Ok(modified) = meta.modified() {
-                    if now.duration_since(modified).unwrap_or_default() > cutoff {
-                        let _ = fs::remove_file(&path);
-                    }
-                }
-            }
+        if let Ok(meta) = entry.metadata()
+            && meta.is_file()
+            && let Ok(modified) = meta.modified()
+            && now.duration_since(modified).unwrap_or_default() > cutoff
+        {
+            let _ = fs::remove_file(&path);
         }
     }
 }

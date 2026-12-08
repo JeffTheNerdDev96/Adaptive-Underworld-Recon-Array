@@ -31,3 +31,8 @@ tests/
 
 # Local AI agent working directories
 .agents/
+
+# Local static analysis, formatting & CI check configs
+.github/workflows/ci.yml
+clippy.toml
+rustfmt.toml

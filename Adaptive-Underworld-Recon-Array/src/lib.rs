@@ -8,6 +8,9 @@
 // Library entrypoint exposing `core`, `subsystems`, and `ui` for both the
 // `aura` binary and the integration test crate in `test/`.
 
+//! Adaptive Underworld Recon Array (A.U.R.A.) — Standard Edition library crate.
+//! Exposes the offline-first EVE Online tactical core, SDE engines, and UI modules.
+
 pub mod core;
 pub mod subsystems;
 pub mod ui;

@@ -9,7 +9,7 @@
 
 use crate::core::alerts::read_system_clipboard_text;
 use crate::subsystems::wormhole::{
-    LifetimeState, MassState, WormholeChain, SIGNATURE_GROUPS, WH_CLASS_OPTIONS,
+    LifetimeState, MassState, SIGNATURE_GROUPS, WH_CLASS_OPTIONS, WormholeChain,
 };
 use crate::ui::theme;
 use egui::{Color32, CornerRadius, FontId, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, Vec2};
@@ -109,7 +109,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut WormholeTabState) {
         theme::tab_kicker(ui, "ANOKIS");
         ui.add_space(6.0);
         ui.label(RichText::new("Home:").color(theme::BONE_IVORY).small());
-        ui.add(egui::TextEdit::singleline(&mut state.home_sys_input).desired_width(88.0).hint_text("e.g. J105382"));
+        ui.add(
+            egui::TextEdit::singleline(&mut state.home_sys_input)
+                .desired_width(88.0)
+                .hint_text("e.g. J105382"),
+        );
         egui::ComboBox::from_id_salt("wh_home_cls")
             .selected_text(&state.home_class_override)
             .width(66.0)
@@ -118,12 +122,17 @@ pub fn show(ui: &mut egui::Ui, state: &mut WormholeTabState) {
                     ui.selectable_value(&mut state.home_class_override, c.to_string(), c);
                 }
             });
-        if ui.add(theme::slate_button("Set Home")).clicked() && !state.home_sys_input.trim().is_empty() {
+        if ui.add(theme::slate_button("Set Home")).clicked()
+            && !state.home_sys_input.trim().is_empty()
+        {
             let id = state
                 .chain
                 .set_home_system(&state.home_sys_input, Some(&state.home_class_override));
             state.selected_node_id = id;
-            state.status_msg = format!("Home set to {} (existing chain preserved).", state.home_sys_input.trim());
+            state.status_msg = format!(
+                "Home set to {} (existing chain preserved).",
+                state.home_sys_input.trim()
+            );
         }
         ui.checkbox(&mut state.auto_track_local, "Auto-Track Local")
             .on_hover_text("Automatically append/select systems as you jump in EVE Local chat");
@@ -135,44 +144,54 @@ pub fn show(ui: &mut egui::Ui, state: &mut WormholeTabState) {
                 state.canvas_pan = Vec2::ZERO;
                 state.canvas_zoom = 1.0;
             }
-            if ui.add(theme::slate_button("Load")).clicked() {
-                if let Some(path) = rfd::FileDialog::new().add_filter("JSON", &["json"]).pick_file() {
-                    if let Ok(text) = std::fs::read_to_string(&path) {
-                        if let Ok(loaded) = serde_json::from_str::<WormholeChain>(&text) {
-                            state.selected_node_id = loaded.nodes.first().map(|n| n.id).unwrap_or(1);
-                            state.chain = loaded;
-                            state.status_msg = format!("Loaded {}", path.display());
-                        }
-                    }
-                }
+            if ui.add(theme::slate_button("Load")).clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .add_filter("JSON", &["json"])
+                    .pick_file()
+                && let Ok(text) = std::fs::read_to_string(&path)
+                && let Ok(loaded) = serde_json::from_str::<WormholeChain>(&text)
+            {
+                state.selected_node_id = loaded.nodes.first().map(|n| n.id).unwrap_or(1);
+                state.chain = loaded;
+                state.status_msg = format!("Loaded {}", path.display());
             }
-            if ui.add(theme::slate_button("Save")).clicked() {
-                if let Some(path) = rfd::FileDialog::new()
+            if ui.add(theme::slate_button("Save")).clicked()
+                && let Some(path) = rfd::FileDialog::new()
                     .add_filter("JSON", &["json"])
                     .set_file_name("anokis_chain.json")
                     .save_file()
-                {
-                    if let Ok(json) = serde_json::to_string_pretty(&state.chain) {
-                        if std::fs::write(&path, json).is_ok() {
-                            state.status_msg = format!("Saved {}", path.display());
-                        }
-                    }
-                }
+                && let Ok(json) = serde_json::to_string_pretty(&state.chain)
+                && std::fs::write(&path, json).is_ok()
+            {
+                state.status_msg = format!("Saved {}", path.display());
             }
             if expired_count > 0
                 && ui
-                    .add(theme::slate_button(format!("Clear Expired ({})", expired_count)))
+                    .add(theme::slate_button(format!(
+                        "Clear Expired ({})",
+                        expired_count
+                    )))
                     .clicked()
             {
                 let removed = state.chain.clear_expired();
                 state.status_msg = format!("Cleared {} expired wormhole branch(es).", removed);
-                if !state.chain.nodes.iter().any(|n| n.id == state.selected_node_id) {
+                if !state
+                    .chain
+                    .nodes
+                    .iter()
+                    .any(|n| n.id == state.selected_node_id)
+                {
                     state.selected_node_id = state.chain.nodes.first().map(|n| n.id).unwrap_or(1);
                 }
             }
             if ui.add(theme::slate_button("Remove Link")).clicked() {
                 let id = state.selected_node_id;
-                if state.chain.nodes.iter().any(|n| n.id == id && n.parent_id.is_some()) {
+                if state
+                    .chain
+                    .nodes
+                    .iter()
+                    .any(|n| n.id == id && n.parent_id.is_some())
+                {
                     state.chain.remove_system(id);
                     state.selected_node_id = state.chain.nodes.first().map(|n| n.id).unwrap_or(1);
                 }
@@ -201,10 +220,12 @@ pub fn show(ui: &mut egui::Ui, state: &mut WormholeTabState) {
                             &state.new_sys_name,
                             parent,
                             &state.new_wh_type,
-                            Some(&state.new_sys_class),
-                            state.new_mass_state,
-                            l_state,
-                            l_hrs,
+                            crate::subsystems::wormhole::WormholeSystemOptions {
+                                class_override: Some(&state.new_sys_class),
+                                mass_state: state.new_mass_state,
+                                lifetime_state: l_state,
+                                lifetime_hours_override: l_hrs,
+                            },
                         );
                         state.selected_node_id = id;
                         state.new_sys_name.clear();
@@ -285,8 +306,8 @@ pub fn show(ui: &mut egui::Ui, state: &mut WormholeTabState) {
 
             // Tree edges
             for n in &state.chain.nodes {
-                if let Some(pid) = n.parent_id {
-                    if let (Some(&pr), Some(&cr)) = (node_rects.get(&pid), node_rects.get(&n.id)) {
+                if let Some(pid) = n.parent_id
+                    && let (Some(&pr), Some(&cr)) = (node_rects.get(&pid), node_rects.get(&n.id)) {
                         let p0 = Pos2::new(pr.max.x, pr.center().y);
                         let p1 = Pos2::new(cr.min.x, cr.center().y);
                         let col = mass_edge_color(n.mass_state, n.lifetime_state);
@@ -300,7 +321,6 @@ pub fn show(ui: &mut egui::Ui, state: &mut WormholeTabState) {
                             col,
                         );
                     }
-                }
             }
             // Extra cross-links / loops
             for link in &state.chain.extra_links {
@@ -314,11 +334,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut WormholeTabState) {
             let click_pos = if resp.clicked() { resp.interact_pointer_pos() } else { None };
             for n in &state.chain.nodes {
                 if let Some(&nr) = node_rects.get(&n.id) {
-                    if let Some(cp) = click_pos {
-                        if nr.contains(cp) {
+                    if let Some(cp) = click_pos
+                        && nr.contains(cp) {
                             state.selected_node_id = n.id;
                         }
-                    }
                     let is_sel = n.id == state.selected_node_id;
                     let cls_col = wh_class_color(&n.wh_class);
                     let fill = if is_sel { theme::BURNT_IRON_LIGHT } else { theme::VOID_PANEL };
@@ -458,12 +477,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut WormholeTabState) {
                     });
                 }
 
-                if let Some(ref eff) = node.effect {
-                    if let Some((desc, mods)) = WormholeChain::weather_effects(eff, &node.wh_class) {
+                if let Some(ref eff) = node.effect
+                    && let Some((desc, mods)) = WormholeChain::weather_effects(eff, &node.wh_class) {
                         let summary: Vec<String> = mods.iter().take(4).map(|(k, v)| format!("{}: {:+.0}%", k, v * 100.0)).collect();
                         ui.label(RichText::new(format!("{} ({})", desc, summary.join(", "))).color(theme::BONE_MUTED).small());
                     }
-                }
 
                 ui.add(egui::TextEdit::singleline(&mut node.notes).desired_width(f32::INFINITY).hint_text("System tactical notes..."));
                 ui.separator();

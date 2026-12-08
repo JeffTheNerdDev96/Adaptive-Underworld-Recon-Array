@@ -16,6 +16,8 @@
 // - Depth-counted stanza framing cleanly handles nested `<message>` elements
 //   inside XEP-0280 Carbons / XEP-0297 `<forwarded>` envelopes.
 
+//! Zero-dependency streaming XML lexer and lightweight DOM for RFC 6120 XMPP with strict XXE/DTD and nesting-depth protection.
+
 use std::collections::BTreeMap;
 
 /// Maximum allowed size of an incomplete top-level XML stanza (256 KiB).
@@ -146,11 +148,11 @@ pub fn unescape_xml(input: &str) -> String {
                 "quot" => Some('"'),
                 "apos" => Some('\''),
                 _ if ent.starts_with("#x") || ent.starts_with("#X") => {
-                    u32::from_str_radix(&ent[2..], 16).ok().and_then(char::from_u32)
+                    u32::from_str_radix(&ent[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
                 }
-                _ if ent.starts_with('#') => {
-                    ent[1..].parse::<u32>().ok().and_then(char::from_u32)
-                }
+                _ if ent.starts_with('#') => ent[1..].parse::<u32>().ok().and_then(char::from_u32),
                 _ => None,
             };
             if let Some(ch) = decoded {
@@ -387,8 +389,7 @@ pub fn parse_xml_element(xml: &str) -> Result<XmlElement, XmlError> {
                 }
                 i += 1;
             }
-            let end_idx =
-                tag_end.ok_or_else(|| XmlError::Malformed("Unterminated tag".into()))?;
+            let end_idx = tag_end.ok_or_else(|| XmlError::Malformed("Unterminated tag".into()))?;
             let inner = xml[tag_start..end_idx].trim();
             if inner.is_empty() {
                 continue;

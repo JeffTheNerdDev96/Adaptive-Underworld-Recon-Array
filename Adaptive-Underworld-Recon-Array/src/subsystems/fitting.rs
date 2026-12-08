@@ -13,11 +13,13 @@
 // - Pre-fit validation: slot limits, turret/launcher hardpoints, rig size,
 //   `maxGroupFitted` limits, and unrecognized module rejection
 
+//! Ship fitting model, EFT import/export, implant/booster/wormhole-weather post-fit modifiers, and Dogma engine bridge.
+
 use crate::core::eve_data::ResistProfile;
 use crate::subsystems::dogma_engine::{
-    dogma_sde, evaluate_dogma_fit_full, simulate_capacitor, EngineDroneInput, EngineModuleInput,
-    ModState, ModuleDogmaSummary, ATTR_MAX_GROUP_FITTED, ATTR_RIG_SIZE, CAT_DRONE, CAT_MODULE,
-    CAT_SHIP, CAT_SUBSYSTEM,
+    ATTR_MAX_GROUP_FITTED, ATTR_RIG_SIZE, CAT_DRONE, CAT_MODULE, CAT_SHIP, CAT_SUBSYSTEM,
+    EngineDroneInput, EngineModuleInput, ModState, ModuleDogmaSummary, dogma_sde,
+    evaluate_dogma_fit_full, simulate_capacitor,
 };
 use std::collections::HashMap;
 
@@ -165,7 +167,8 @@ pub fn calculate_layer_ehp(hp: f64, r: &ResistProfile) -> f64 {
     if hp <= 0.0 {
         return 0.0;
     }
-    let avg_res = ((1.0 - r.em) + (1.0 - r.thermal) + (1.0 - r.kinetic) + (1.0 - r.explosive)) / 4.0;
+    let avg_res =
+        ((1.0 - r.em) + (1.0 - r.thermal) + (1.0 - r.kinetic) + (1.0 - r.explosive)) / 4.0;
     if avg_res <= 0.0001 {
         hp * 10000.0
     } else {
@@ -174,7 +177,8 @@ pub fn calculate_layer_ehp(hp: f64, r: &ResistProfile) -> f64 {
 }
 
 fn avg_resist_multiplier(r: &ResistProfile) -> f64 {
-    let avg_res = ((1.0 - r.em) + (1.0 - r.thermal) + (1.0 - r.kinetic) + (1.0 - r.explosive)) / 4.0;
+    let avg_res =
+        ((1.0 - r.em) + (1.0 - r.thermal) + (1.0 - r.kinetic) + (1.0 - r.explosive)) / 4.0;
     if avg_res <= 0.0001 {
         10000.0
     } else {
@@ -275,17 +279,20 @@ pub fn parse_eft(raw_text: &str) -> ShipFit {
             .to_string();
 
         // Check for "Item xN" (drones or cargo) using real CCP SDE category
-        if let Some((item_part, qty_part)) = cleaned_line.rsplit_once(" x") {
-            if let Ok(qty) = qty_part.trim().parse::<usize>() {
-                let item_name = item_part.trim().to_string();
-                let is_drone = sde.resolve_type(&item_name, Some(CAT_DRONE)).is_some();
-                if is_drone {
-                    fit.drones.push(DroneStack { name: item_name, qty });
-                } else {
-                    fit.cargo.push((item_name, qty));
-                }
-                continue;
+        if let Some((item_part, qty_part)) = cleaned_line.rsplit_once(" x")
+            && let Ok(qty) = qty_part.trim().parse::<usize>()
+        {
+            let item_name = item_part.trim().to_string();
+            let is_drone = sde.resolve_type(&item_name, Some(CAT_DRONE)).is_some();
+            if is_drone {
+                fit.drones.push(DroneStack {
+                    name: item_name,
+                    qty,
+                });
+            } else {
+                fit.cargo.push((item_name, qty));
             }
+            continue;
         }
 
         // Single-quantity drone without `xN` in drone/cargo sections
@@ -466,85 +473,88 @@ pub fn calculate_fit_stats(fit: &ShipFit) -> FitStats {
     let mut cap_changed = false;
 
     // J-Space Wormhole Weather effects (all 6 phenomena across C1–C6)
-    if fit.weather_effect != "None" {
-        if let Some((_, mods)) = crate::subsystems::wormhole::WormholeChain::weather_effects(
+    if fit.weather_effect != "None"
+        && let Some((_, mods)) = crate::subsystems::wormhole::WormholeChain::weather_effects(
             &fit.weather_effect,
             &fit.weather_class,
-        ) {
-            // 1. Hull/Layer HP & Resists (Wolf-Rayet, Pulsar)
-            if let Some(&v) = mods.get("armor_hp") {
-                armor_hp *= (1.0 + v).max(0.1);
-                hp_or_res_scaled = true;
-            }
-            if let Some(&v) = mods.get("shield_hp") {
-                shield_hp *= (1.0 + v).max(0.1);
-                passive_shield_hps *= (1.0 + v).max(0.1);
-                hp_or_res_scaled = true;
-            }
-            if let Some(&v) = mods.get("shield_resist") {
-                scale_resist_profile(&mut shield_resists, v);
-                hp_or_res_scaled = true;
-            }
-            if let Some(&v) = mods.get("armor_resist") {
-                scale_resist_profile(&mut armor_resists, v);
-                hp_or_res_scaled = true;
-            }
-            // 2. Capacitor (Pulsar, Cataclysmic Variable)
-            if let Some(&v) = mods.get("cap_capacity") {
-                cap_capacity *= (1.0 + v).max(0.1);
-                cap_changed = true;
-            }
-            if let Some(&v) = mods.get("cap_recharge") {
-                cap_recharge_s *= (1.0 - v).max(0.2);
-                cap_changed = true;
-            }
-            // 3. Repairs (Cataclysmic Variable)
-            if let Some(&v) = mods.get("local_repair") {
-                let f = (1.0 + v).max(0.1);
-                active_shield_hps *= f;
-                active_armor_hps *= f;
-            }
-            // 4. Offense (Magnetar, Wolf-Rayet, Red Giant)
-            if let Some(&v) = mods.get("damage") {
+        )
+    {
+        // 1. Hull/Layer HP & Resists (Wolf-Rayet, Pulsar)
+        if let Some(&v) = mods.get("armor_hp") {
+            armor_hp *= (1.0 + v).max(0.1);
+            hp_or_res_scaled = true;
+        }
+        if let Some(&v) = mods.get("shield_hp") {
+            shield_hp *= (1.0 + v).max(0.1);
+            passive_shield_hps *= (1.0 + v).max(0.1);
+            hp_or_res_scaled = true;
+        }
+        if let Some(&v) = mods.get("shield_resist") {
+            scale_resist_profile(&mut shield_resists, v);
+            hp_or_res_scaled = true;
+        }
+        if let Some(&v) = mods.get("armor_resist") {
+            scale_resist_profile(&mut armor_resists, v);
+            hp_or_res_scaled = true;
+        }
+        // 2. Capacitor (Pulsar, Cataclysmic Variable)
+        if let Some(&v) = mods.get("cap_capacity") {
+            cap_capacity *= (1.0 + v).max(0.1);
+            cap_changed = true;
+        }
+        if let Some(&v) = mods.get("cap_recharge") {
+            cap_recharge_s *= (1.0 - v).max(0.2);
+            cap_changed = true;
+        }
+        // 3. Repairs (Cataclysmic Variable)
+        if let Some(&v) = mods.get("local_repair") {
+            let f = (1.0 + v).max(0.1);
+            active_shield_hps *= f;
+            active_armor_hps *= f;
+        }
+        // 4. Offense (Magnetar, Wolf-Rayet, Red Giant)
+        if let Some(&v) = mods.get("damage") {
+            let f = (1.0 + v).max(0.1);
+            turret_dps *= f;
+            missile_dps *= f;
+            drone_dps *= f;
+            alpha_volley *= f;
+        }
+        if let Some(&v) = mods
+            .get("small_weapon_dmg")
+            .or_else(|| mods.get("small_energy_dmg"))
+        {
+            // Apply to small-hull fits (frigates/destroyers)
+            if sig_radius < 100.0 {
                 let f = (1.0 + v).max(0.1);
                 turret_dps *= f;
-                missile_dps *= f;
-                drone_dps *= f;
                 alpha_volley *= f;
             }
-            if let Some(&v) = mods.get("small_weapon_dmg").or_else(|| mods.get("small_energy_dmg")) {
-                // Apply to small-hull fits (frigates/destroyers)
-                if sig_radius < 100.0 {
-                    let f = (1.0 + v).max(0.1);
-                    turret_dps *= f;
-                    alpha_volley *= f;
-                }
+        }
+        if let Some(&v) = mods.get("overheat_bonus") {
+            // Boost overheated weapon DPS proportionally
+            let any_oh = fit.high_slots.iter().any(|m| m.overheated);
+            if any_oh {
+                let f = (1.0 + v * 0.15).max(0.1);
+                turret_dps *= f;
+                missile_dps *= f;
+                alpha_volley *= f;
             }
-            if let Some(&v) = mods.get("overheat_bonus") {
-                // Boost overheated weapon DPS proportionally
-                let any_oh = fit.high_slots.iter().any(|m| m.overheated);
-                if any_oh {
-                    let f = (1.0 + v * 0.15).max(0.1);
-                    turret_dps *= f;
-                    missile_dps *= f;
-                    alpha_volley *= f;
-                }
-            }
-            // 5. Mobility & Targeting (Black Hole, Wolf-Rayet, Pulsar)
-            if let Some(&v) = mods.get("velocity") {
-                let f = (1.0 + v).max(0.1);
-                max_velocity *= f;
-                cold_velocity *= f;
-            }
-            if let Some(&v) = mods.get("inertia") {
-                align_time_s *= (1.0 + v).max(0.1);
-            }
-            if let Some(&v) = mods.get("sig_radius") {
-                sig_radius *= (1.0 + v).max(0.1);
-            }
-            if let Some(&v) = mods.get("lock_range") {
-                lock_range_km *= (1.0 + v).max(0.1);
-            }
+        }
+        // 5. Mobility & Targeting (Black Hole, Wolf-Rayet, Pulsar)
+        if let Some(&v) = mods.get("velocity") {
+            let f = (1.0 + v).max(0.1);
+            max_velocity *= f;
+            cold_velocity *= f;
+        }
+        if let Some(&v) = mods.get("inertia") {
+            align_time_s *= (1.0 + v).max(0.1);
+        }
+        if let Some(&v) = mods.get("sig_radius") {
+            sig_radius *= (1.0 + v).max(0.1);
+        }
+        if let Some(&v) = mods.get("lock_range") {
+            lock_range_km *= (1.0 + v).max(0.1);
         }
     }
 
@@ -608,19 +618,39 @@ pub fn calculate_fit_stats(fit: &ShipFit) -> FitStats {
     let mut warnings = res.warnings;
     if res.hull_found {
         if fit.low_slots.len() > res.low_slots_max {
-            warnings.push(format!("Low slots exceeded: {} / {}", fit.low_slots.len(), res.low_slots_max));
+            warnings.push(format!(
+                "Low slots exceeded: {} / {}",
+                fit.low_slots.len(),
+                res.low_slots_max
+            ));
         }
         if fit.med_slots.len() > res.med_slots_max {
-            warnings.push(format!("Med slots exceeded: {} / {}", fit.med_slots.len(), res.med_slots_max));
+            warnings.push(format!(
+                "Med slots exceeded: {} / {}",
+                fit.med_slots.len(),
+                res.med_slots_max
+            ));
         }
         if fit.high_slots.len() > res.high_slots_max {
-            warnings.push(format!("High slots exceeded: {} / {}", fit.high_slots.len(), res.high_slots_max));
+            warnings.push(format!(
+                "High slots exceeded: {} / {}",
+                fit.high_slots.len(),
+                res.high_slots_max
+            ));
         }
         if fit.rig_slots.len() > res.rig_slots_max {
-            warnings.push(format!("Rig slots exceeded: {} / {}", fit.rig_slots.len(), res.rig_slots_max));
+            warnings.push(format!(
+                "Rig slots exceeded: {} / {}",
+                fit.rig_slots.len(),
+                res.rig_slots_max
+            ));
         }
         if fit.sub_slots.len() > res.sub_slots_max {
-            warnings.push(format!("Subsystem slots exceeded: {} / {}", fit.sub_slots.len(), res.sub_slots_max));
+            warnings.push(format!(
+                "Subsystem slots exceeded: {} / {}",
+                fit.sub_slots.len(),
+                res.sub_slots_max
+            ));
         }
     }
 
@@ -749,7 +779,10 @@ pub fn validate_module_addition(
     };
 
     if max == 0 {
-        return Err(format!("No {} slots available on {} (0/0).", rack_label, hull));
+        return Err(format!(
+            "No {} slots available on {} (0/0).",
+            rack_label, hull
+        ));
     }
     if used >= max {
         return Err(format!(
@@ -762,7 +795,10 @@ pub fn validate_module_addition(
         // 2. Check Turret / Launcher hardpoint limits
         if sde.is_turret(mt) {
             if stats.turrets_max == 0 {
-                return Err(format!("{} has no Turret hardpoints available (0/0) for {}.", hull, mod_name));
+                return Err(format!(
+                    "{} has no Turret hardpoints available (0/0) for {}.",
+                    hull, mod_name
+                ));
             }
             if stats.turrets_used >= stats.turrets_max {
                 return Err(format!(
@@ -773,7 +809,10 @@ pub fn validate_module_addition(
         }
         if sde.is_launcher(mt) {
             if stats.launchers_max == 0 {
-                return Err(format!("{} has no Launcher hardpoints available (0/0) for {}.", hull, mod_name));
+                return Err(format!(
+                    "{} has no Launcher hardpoints available (0/0) for {}.",
+                    hull, mod_name
+                ));
             }
             if stats.launchers_used >= stats.launchers_max {
                 return Err(format!(
@@ -784,29 +823,26 @@ pub fn validate_module_addition(
         }
 
         // 3. Check Rig Size compatibility (`ATTR_RIG_SIZE` 1547)
-        if slot_kind == "Rig" {
-            if let Some(mod_rig_size) = mt.attrs.get(&ATTR_RIG_SIZE).copied() {
-                if let Some(ship_t) = sde.resolve_type(&fit.hull, Some(CAT_SHIP)) {
-                    if let Some(ship_rig_size) = ship_t.attrs.get(&ATTR_RIG_SIZE).copied() {
-                        if (mod_rig_size - ship_rig_size).abs() > 0.1 {
-                            let sz_label = |v: f64| match v.round() as i32 {
-                                1 => "Small",
-                                2 => "Medium",
-                                3 => "Large",
-                                4 => "Capital",
-                                _ => "Unknown",
-                            };
-                            return Err(format!(
-                                "Rig size mismatch: {} is {} but {} requires {} rigs.",
-                                mod_name,
-                                sz_label(mod_rig_size),
-                                hull,
-                                sz_label(ship_rig_size)
-                            ));
-                        }
-                    }
-                }
-            }
+        if slot_kind == "Rig"
+            && let Some(mod_rig_size) = mt.attrs.get(&ATTR_RIG_SIZE).copied()
+            && let Some(ship_t) = sde.resolve_type(&fit.hull, Some(CAT_SHIP))
+            && let Some(ship_rig_size) = ship_t.attrs.get(&ATTR_RIG_SIZE).copied()
+            && (mod_rig_size - ship_rig_size).abs() > 0.1
+        {
+            let sz_label = |v: f64| match v.round() as i32 {
+                1 => "Small",
+                2 => "Medium",
+                3 => "Large",
+                4 => "Capital",
+                _ => "Unknown",
+            };
+            return Err(format!(
+                "Rig size mismatch: {} is {} but {} requires {} rigs.",
+                mod_name,
+                sz_label(mod_rig_size),
+                hull,
+                sz_label(ship_rig_size)
+            ));
         }
 
         // 4. Check `maxGroupFitted` limits (`ATTR_MAX_GROUP_FITTED` 1544: e.g. 1 Damage Control / Prop Mod / Cloak)

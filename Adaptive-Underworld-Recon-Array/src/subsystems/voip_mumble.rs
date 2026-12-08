@@ -19,18 +19,19 @@
 // - OPSEC: Ephemeral in-memory credentials wiped on disconnect; explicit
 //   per-session opt-in required for self-signed community Mumble servers.
 
+//! Pure-Rust Mumble VOIP client: TLS Protobuf control channel, 48 kHz mono `rusty-opus` voice over `UDPTunnel`, and lock-free `cpal` audio mixer.
+
 use crate::core::config::VoipTxMode;
 use chrono::Utc;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
+use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use native_tls::TlsConnector;
 use rusty_opus::{Application, OpusDecoder, OpusEncoder};
-use std::cell::UnsafeCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -90,6 +91,8 @@ pub enum VoipCommand {
     Disconnect,
 }
 
+// Intentionally unboxed so the real-time `cpal` capture callback performs zero heap allocations.
+#[allow(clippy::large_enum_variant)]
 enum OutboundAudioMsg {
     Frame([f32; OPUS_FRAME_SAMPLES]),
     Terminator,
@@ -144,7 +147,7 @@ pub fn pb_write_varint(out: &mut Vec<u8>, mut val: u64) {
 }
 
 pub fn pb_write_field_varint(out: &mut Vec<u8>, field: u32, val: u64) {
-    pb_write_varint(out, ((field as u64) << 3) | 0);
+    pb_write_varint(out, (field as u64) << 3);
     pb_write_varint(out, val);
 }
 
@@ -217,11 +220,7 @@ pub fn pb_parse_fields(data: &[u8]) -> Vec<(u32, u8, Vec<u8>, u64)> {
 
 /// Encode a Mumble `Authenticate` protobuf payload (username, optional password,
 /// optional ACL access tokens on field 4, and `opus = true` on field 5).
-pub fn encode_authenticate_payload(
-    username: &str,
-    password: &str,
-    tokens: &[String],
-) -> Vec<u8> {
+pub fn encode_authenticate_payload(username: &str, password: &str, tokens: &[String]) -> Vec<u8> {
     let mut auth_pb = Vec::new();
     pb_write_field_bytes(&mut auth_pb, 1, username.as_bytes());
     if !password.is_empty() {
@@ -300,7 +299,10 @@ impl MumbleFrameReader {
     /// - `Ok(None)` when the underlying stream returned `WouldBlock` / `TimedOut`
     ///   (partial progress is preserved for the next call)
     /// - `Err(reason)` on EOF, oversized frame, or fatal I/O error
-    pub fn poll_frame<R: Read>(&mut self, reader: &mut R) -> Result<Option<(u16, Vec<u8>)>, String> {
+    pub fn poll_frame<R: Read>(
+        &mut self,
+        reader: &mut R,
+    ) -> Result<Option<(u16, Vec<u8>)>, String> {
         if !self.reading_payload {
             while self.hdr_filled < 6 {
                 match reader.read(&mut self.hdr[self.hdr_filled..]) {
@@ -312,8 +314,7 @@ impl MumbleFrameReader {
                     }
                     Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                     Err(e)
-                        if e.kind() == ErrorKind::WouldBlock
-                            || e.kind() == ErrorKind::TimedOut =>
+                        if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut =>
                     {
                         return Ok(None);
                     }
@@ -321,8 +322,8 @@ impl MumbleFrameReader {
                 }
             }
             let msg_type = u16::from_be_bytes([self.hdr[0], self.hdr[1]]);
-            let len = u32::from_be_bytes([self.hdr[2], self.hdr[3], self.hdr[4], self.hdr[5]])
-                as usize;
+            let len =
+                u32::from_be_bytes([self.hdr[2], self.hdr[3], self.hdr[4], self.hdr[5]]) as usize;
             if len > MAX_MUMBLE_FRAME_LEN {
                 return Err("Oversized Mumble frame received".to_string());
             }
@@ -346,9 +347,7 @@ impl MumbleFrameReader {
                     self.payload_filled += n;
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e)
-                    if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut =>
-                {
+                Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
                     return Ok(None);
                 }
                 Err(e) => return Err(format!("Mumble connection closed: {}", e)),
@@ -445,7 +444,11 @@ pub struct MumbleAudioPacket {
 }
 
 /// Build an outbound Mumble UDPTunnel Opus voice packet (client -> server).
-pub fn encode_mumble_opus_packet(sequence: u64, opus_payload: &[u8], is_terminator: bool) -> Vec<u8> {
+pub fn encode_mumble_opus_packet(
+    sequence: u64,
+    opus_payload: &[u8],
+    is_terminator: bool,
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(16 + opus_payload.len());
     // Type 4 = Opus (bits 7..5), Target 0 = normal channel speech (bits 4..0)
     out.push(4u8 << 5);
@@ -486,7 +489,7 @@ pub fn decode_mumble_opus_packet(data: &[u8]) -> Option<MumbleAudioPacket> {
 
 /// Split an alliance channel path (e.g. `"Fleet 1 / Alpha"` or `"Fleet 1 > Alpha"`) into segments.
 pub fn split_channel_path(path: &str) -> Vec<String> {
-    path.split(|c| matches!(c, '/' | '>' | '›' | '»'))
+    path.split(['/', '>', '›', '»'])
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect()
@@ -583,22 +586,17 @@ impl LinearResampler {
 /// real-time `cpal` output callback. Zero mutexes and zero heap allocations on
 /// the audio thread.
 pub struct SpscAudioRing {
-    buf: Box<[UnsafeCell<f32>]>,
+    buf: Box<[AtomicU32]>,
     mask: usize,
     head: AtomicUsize,
     tail: AtomicUsize,
     clear_requested: AtomicBool,
 }
 
-// SAFETY: `SpscAudioRing` enforces single-producer (`push`) and single-consumer
-// (`pop`) access to disjoint slots via `Acquire`/`Release` atomic indices.
-unsafe impl Send for SpscAudioRing {}
-unsafe impl Sync for SpscAudioRing {}
-
 impl SpscAudioRing {
     pub fn new(capacity_pow2: usize) -> Self {
         let cap = capacity_pow2.next_power_of_two().max(64);
-        let buf: Vec<UnsafeCell<f32>> = (0..cap).map(|_| UnsafeCell::new(0.0)).collect();
+        let buf: Vec<AtomicU32> = (0..cap).map(|_| AtomicU32::new(0.0f32.to_bits())).collect();
         Self {
             buf: buf.into_boxed_slice(),
             mask: cap - 1,
@@ -619,6 +617,11 @@ impl SpscAudioRing {
         head.wrapping_sub(tail)
     }
 
+    /// Returns `true` if no samples are currently buffered.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// Request that the consumer discard any buffered samples on its next pop.
     pub fn request_clear(&self) {
         self.clear_requested.store(true, Ordering::Release);
@@ -632,10 +635,7 @@ impl SpscAudioRing {
         let free = cap.saturating_sub(head.wrapping_sub(tail));
         let to_write = samples.len().min(free);
         for &s in &samples[..to_write] {
-            // SAFETY: slot `head & mask` is outside `[tail, head)`, exclusively owned by producer.
-            unsafe {
-                *self.buf[head & self.mask].get() = s;
-            }
+            self.buf[head & self.mask].store(s.to_bits(), Ordering::Relaxed);
             head = head.wrapping_add(1);
         }
         if to_write > 0 {
@@ -656,8 +656,7 @@ impl SpscAudioRing {
         if tail == head {
             return None;
         }
-        // SAFETY: slot `tail & mask` is within `[tail, head)`, exclusively owned by consumer.
-        let val = unsafe { *self.buf[tail & self.mask].get() };
+        let val = f32::from_bits(self.buf[tail & self.mask].load(Ordering::Relaxed));
         tail = tail.wrapping_add(1);
         self.tail.store(tail, Ordering::Release);
         Some(val)
@@ -693,7 +692,10 @@ impl PlaybackMixer {
     }
 
     pub fn push_speaker_pcm(&mut self, session: u32, samples: &[f32]) {
-        let q = self.speakers.entry(session).or_insert_with(|| VecDeque::with_capacity(2048));
+        let q = self
+            .speakers
+            .entry(session)
+            .or_insert_with(|| VecDeque::with_capacity(2048));
         for &s in samples {
             q.push_back(s);
         }
@@ -753,7 +755,8 @@ impl PlaybackMixer {
             self.resample_scratch.clear();
             self.resampler
                 .process(&mixed_48k[..max_len], &mut self.resample_scratch);
-            self.resampled_buf.extend(self.resample_scratch.iter().copied());
+            self.resampled_buf
+                .extend(self.resample_scratch.iter().copied());
         }
 
         let mut peak = 0.0f32;
@@ -880,7 +883,9 @@ fn spawn_capture_stream(
         } else {
             (sum_sq / resampled_scratch.len() as f32).sqrt()
         };
-        controls.mic_peak_bits.store(peak.to_bits(), Ordering::Relaxed);
+        controls
+            .mic_peak_bits
+            .store(peak.to_bits(), Ordering::Relaxed);
 
         let tx_mode = controls.tx_mode.load(Ordering::Relaxed);
         let gate_open = match tx_mode {
@@ -1024,7 +1029,10 @@ fn spawn_playback_stream(
     let err_tx = ev_tx.clone();
     let err_cb = move |err: cpal::StreamError| {
         if let Some(ref tx) = err_tx {
-            let _ = tx.try_send(VoipEvent::AudioError(format!("Speaker stream error: {}", err)));
+            let _ = tx.try_send(VoipEvent::AudioError(format!(
+                "Speaker stream error: {}",
+                err
+            )));
         }
     };
 
@@ -1040,10 +1048,13 @@ fn spawn_playback_stream(
                     for _ in 0..frames {
                         let _ = playback_ring.pop();
                     }
-                    controls.spk_peak_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+                    controls
+                        .spk_peak_bits
+                        .store(0.0f32.to_bits(), Ordering::Relaxed);
                     return;
                 }
-                let gain = (controls.output_gain_pct.load(Ordering::Relaxed).min(100) as f32) / 100.0;
+                let gain =
+                    (controls.output_gain_pct.load(Ordering::Relaxed).min(100) as f32) / 100.0;
                 let mut peak = 0.0f32;
                 for i in 0..frames {
                     let s = (playback_ring.pop().unwrap_or(0.0) * gain).clamp(-1.0, 1.0);
@@ -1055,7 +1066,9 @@ fn spawn_playback_stream(
                         }
                     }
                 }
-                controls.spk_peak_bits.store(peak.to_bits(), Ordering::Relaxed);
+                controls
+                    .spk_peak_bits
+                    .store(peak.to_bits(), Ordering::Relaxed);
             },
             err_cb,
             None,
@@ -1070,10 +1083,13 @@ fn spawn_playback_stream(
                     for _ in 0..frames {
                         let _ = playback_ring.pop();
                     }
-                    controls.spk_peak_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+                    controls
+                        .spk_peak_bits
+                        .store(0.0f32.to_bits(), Ordering::Relaxed);
                     return;
                 }
-                let gain = (controls.output_gain_pct.load(Ordering::Relaxed).min(100) as f32) / 100.0;
+                let gain =
+                    (controls.output_gain_pct.load(Ordering::Relaxed).min(100) as f32) / 100.0;
                 let mut peak = 0.0f32;
                 for i in 0..frames {
                     let s = (playback_ring.pop().unwrap_or(0.0) * gain).clamp(-1.0, 1.0);
@@ -1086,7 +1102,9 @@ fn spawn_playback_stream(
                         }
                     }
                 }
-                controls.spk_peak_bits.store(peak.to_bits(), Ordering::Relaxed);
+                controls
+                    .spk_peak_bits
+                    .store(peak.to_bits(), Ordering::Relaxed);
             },
             err_cb,
             None,
@@ -1101,10 +1119,13 @@ fn spawn_playback_stream(
                     for _ in 0..frames {
                         let _ = playback_ring.pop();
                     }
-                    controls.spk_peak_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+                    controls
+                        .spk_peak_bits
+                        .store(0.0f32.to_bits(), Ordering::Relaxed);
                     return;
                 }
-                let gain = (controls.output_gain_pct.load(Ordering::Relaxed).min(100) as f32) / 100.0;
+                let gain =
+                    (controls.output_gain_pct.load(Ordering::Relaxed).min(100) as f32) / 100.0;
                 let mut peak = 0.0f32;
                 for i in 0..frames {
                     let s = (playback_ring.pop().unwrap_or(0.0) * gain).clamp(-1.0, 1.0);
@@ -1117,7 +1138,9 @@ fn spawn_playback_stream(
                         }
                     }
                 }
-                controls.spk_peak_bits.store(peak.to_bits(), Ordering::Relaxed);
+                controls
+                    .spk_peak_bits
+                    .store(peak.to_bits(), Ordering::Relaxed);
             },
             err_cb,
             None,
@@ -1176,6 +1199,25 @@ impl Default for VoipService {
     }
 }
 
+/// Connection parameters for initiating a Mumble VOIP session.
+pub struct VoipConnectParams {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+    pub tokens: Vec<String>,
+    pub auto_channel: String,
+    pub allow_self_signed: bool,
+}
+
+struct MumbleSessionChannels<'a> {
+    cmd_rx: &'a Receiver<VoipCommand>,
+    audio_rx: &'a Receiver<OutboundAudioMsg>,
+    ev_tx: &'a Sender<VoipEvent>,
+    controls: &'a Arc<AudioControls>,
+    playback_ring: &'a Arc<SpscAudioRing>,
+}
+
 impl VoipService {
     /// Creates a lightweight `VoipService` without probing OS audio drivers on cold boot.
     /// Audio devices are enumerated lazily on first VOIP tab open or `connect()`.
@@ -1225,15 +1267,15 @@ impl VoipService {
 
     pub fn refresh_audio_devices(&mut self) {
         let (inputs, outputs) = list_audio_devices();
-        if self.selected_input == "System Default" {
-            if let Some(first) = inputs.first() {
-                self.selected_input = first.clone();
-            }
+        if self.selected_input == "System Default"
+            && let Some(first) = inputs.first()
+        {
+            self.selected_input = first.clone();
         }
-        if self.selected_output == "System Default" {
-            if let Some(first) = outputs.first() {
-                self.selected_output = first.clone();
-            }
+        if self.selected_output == "System Default"
+            && let Some(first) = outputs.first()
+        {
+            self.selected_output = first.clone();
         }
         self.input_devices = inputs;
         self.output_devices = outputs;
@@ -1303,8 +1345,11 @@ impl VoipService {
                 &msg,
             );
             self.last_audio_error = Some(msg.clone());
-            self.logs
-                .push_front(format!("[{}] Audio warning: {}", Utc::now().format("%H:%M:%S"), msg));
+            self.logs.push_front(format!(
+                "[{}] Audio warning: {}",
+                Utc::now().format("%H:%M:%S"),
+                msg
+            ));
             while self.logs.len() > 150 {
                 self.logs.pop_back();
             }
@@ -1320,28 +1365,18 @@ impl VoipService {
         auto_channel: String,
         allow_self_signed: bool,
     ) {
-        self.connect_with_tokens(
+        self.connect_with_tokens(VoipConnectParams {
             host,
             port,
             username,
             password,
-            Vec::new(),
+            tokens: Vec::new(),
             auto_channel,
             allow_self_signed,
-        );
+        });
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn connect_with_tokens(
-        &mut self,
-        host: String,
-        port: u16,
-        username: String,
-        mut password: String,
-        mut tokens: Vec<String>,
-        auto_channel: String,
-        allow_self_signed: bool,
-    ) {
+    pub fn connect_with_tokens(&mut self, mut params: VoipConnectParams) {
         self.disconnect();
         let (cmd_tx, cmd_rx) = unbounded();
         let (ev_tx, ev_rx) = unbounded();
@@ -1350,7 +1385,7 @@ impl VoipService {
         self.ev_tx = Some(ev_tx.clone());
         self.ev_rx = Some(ev_rx);
         self.audio_tx = Some(audio_tx);
-        self.own_username = username.clone();
+        self.own_username = params.username.clone();
         self.state = VoipConnectionState::Connecting;
 
         self.controls
@@ -1382,34 +1417,21 @@ impl VoipService {
         let playback_ring = self.playback_ring.clone();
 
         thread::spawn(move || {
-            let res = run_mumble_session(
-                &host,
-                port,
-                &username,
-                &password,
-                &tokens,
-                &auto_channel,
-                allow_self_signed,
-                &cmd_rx,
-                &audio_rx,
-                &ev_tx,
-                &controls,
-                &playback_ring,
-            );
+            let channels = MumbleSessionChannels {
+                cmd_rx: &cmd_rx,
+                audio_rx: &audio_rx,
+                ev_tx: &ev_tx,
+                controls: &controls,
+                playback_ring: &playback_ring,
+            };
+            let res = run_mumble_session(&params, &channels);
             // Zeroize ephemeral password and access tokens immediately on exit
-            unsafe {
-                for b in password.as_bytes_mut() {
-                    std::ptr::write_volatile(b, 0);
-                }
-                for tok in &mut tokens {
-                    for b in tok.as_bytes_mut() {
-                        std::ptr::write_volatile(b, 0);
-                    }
-                    tok.clear();
-                }
+            use zeroize::Zeroize;
+            params.password.zeroize();
+            for tok in &mut params.tokens {
+                tok.zeroize();
             }
-            password.clear();
-            tokens.clear();
+            params.tokens.clear();
 
             playback_ring.request_clear();
 
@@ -1511,9 +1533,8 @@ impl VoipService {
         self.mic_level = (self.mic_level * 0.65 + raw_mic * 0.35).clamp(0.0, 1.0);
         let raw_spk = f32::from_bits(self.controls.spk_peak_bits.load(Ordering::Relaxed));
         self.inbound_level = (self.inbound_level * 0.65 + raw_spk * 0.35).clamp(0.0, 1.0);
-        self.is_transmitting = self.controls.vad_active.load(Ordering::Relaxed)
-            && !self.self_mute
-            && !self.self_deaf;
+        self.is_transmitting =
+            self.controls.vad_active.load(Ordering::Relaxed) && !self.self_mute && !self.self_deaf;
 
         let Some(ref rx) = self.ev_rx else {
             return;
@@ -1559,10 +1580,10 @@ impl VoipService {
                         deaf: false,
                         is_speaking: false,
                     });
-                    if let Some(n) = name {
-                        if !n.is_empty() {
-                            entry.name = n;
-                        }
+                    if let Some(n) = name
+                        && !n.is_empty()
+                    {
+                        entry.name = n;
                     }
                     if let Some(cid) = channel_id {
                         entry.channel_id = cid;
@@ -1605,8 +1626,11 @@ impl VoipService {
                 }
                 VoipEvent::AudioError(err) => {
                     self.last_audio_error = Some(err.clone());
-                    self.logs
-                        .push_front(format!("[{}] Audio error: {}", Utc::now().format("%H:%M:%S"), err));
+                    self.logs.push_front(format!(
+                        "[{}] Audio error: {}",
+                        Utc::now().format("%H:%M:%S"),
+                        err
+                    ));
                     while self.logs.len() > 150 {
                         self.logs.pop_back();
                     }
@@ -1627,74 +1651,55 @@ impl VoipService {
 // Mumble Session Thread (TLS Control + Pure-Rust Opus UDPTunnel Audio)
 // ============================================================================
 
-#[allow(clippy::too_many_arguments)]
-fn run_mumble_session(
-    host: &str,
-    port: u16,
-    username: &str,
-    password: &str,
-    tokens: &[String],
-    auto_channel: &str,
-    allow_self_signed: bool,
-    cmd_rx: &Receiver<VoipCommand>,
-    audio_rx: &Receiver<OutboundAudioMsg>,
+struct MumbleSessionState {
+    decoders: HashMap<u32, OpusDecoder>,
+    current_out_rate: u32,
+    mixer: PlaybackMixer,
+    mix_scratch: Vec<f32>,
+    decode_buf: Vec<f32>,
+    channels: BTreeMap<u32, MumbleChannel>,
+    user_names: HashMap<u32, String>,
+    speaking_timers: HashMap<u32, Instant>,
+    synced: bool,
+    self_session: u32,
+}
+
+fn mumble_connect_and_auth(
+    params: &VoipConnectParams,
     ev_tx: &Sender<VoipEvent>,
-    controls: &Arc<AudioControls>,
-    playback_ring: &Arc<SpscAudioRing>,
-) -> Result<(), String> {
+) -> Result<native_tls::TlsStream<std::net::TcpStream>, String> {
+    let host = params.host.as_str();
     let _ = ev_tx.send(VoipEvent::Log(format!(
         "Connecting to Mumble {}:{}...",
-        host, port
+        host, params.port
     )));
 
-    let tcp = connect_tcp_with_timeout(host, port, TCP_CONNECT_TIMEOUT)?;
+    let tcp = connect_tcp_with_timeout(host, params.port, TCP_CONNECT_TIMEOUT)?;
     tcp.set_nodelay(true).ok();
     tcp.set_read_timeout(Some(Duration::from_secs(10))).ok();
     tcp.set_write_timeout(Some(Duration::from_secs(10))).ok();
 
     let connector = TlsConnector::builder()
-        .danger_accept_invalid_certs(allow_self_signed)
+        .danger_accept_invalid_certs(params.allow_self_signed)
         .build()
         .map_err(|e| {
             let msg = format!("TLS init failed: {}", e);
             crate::core::error_handler::log_diagnostic_error(
                 crate::core::error_handler::AuraErrorCode::VoipTlsError,
-                "run_mumble_session",
+                "mumble_connect_and_auth",
                 &msg,
             );
             msg
         })?;
-    let mut tls = connector
-        .connect(host, tcp)
-        .map_err(|e| {
-            let msg = format!("Mumble TLS handshake failed: {}", e);
-            crate::core::error_handler::log_diagnostic_error(
-                crate::core::error_handler::AuraErrorCode::VoipTlsError,
-                "run_mumble_session",
-                &msg,
-            );
-            msg
-        })?;
-
-    // Initialize pure-Rust Opus encoder (48 kHz mono VOIP)
-    let mut opus_encoder = OpusEncoder::new(OPUS_SAMPLE_RATE as i32, 1, Application::Voip)
-        .map_err(|e| format!("Opus encoder init failed: {:?}", e))?;
-    opus_encoder.bitrate_bps = OPUS_BITRATE_BPS;
-
-    // Per-speaker pure-Rust Opus decoders & network-thread mixer (never locked by RT audio)
-    let mut decoders: HashMap<u32, OpusDecoder> = HashMap::new();
-    let mut current_out_rate = controls.output_sample_rate.load(Ordering::Acquire).max(8_000);
-    let mut mixer = PlaybackMixer::new(current_out_rate);
-    let mut mix_scratch: Vec<f32> = Vec::with_capacity(2048);
-    let mut decode_buf = vec![0.0f32; OPUS_MAX_DECODE_SAMPLES];
-    let mut encode_buf = [0u8; 1500];
-    let mut tx_sequence: u64 = 0;
-    let mut frame_reader = MumbleFrameReader::new();
-
-    // Local shadow maps for auto-join path resolution and sender name lookup
-    let mut channels: BTreeMap<u32, MumbleChannel> = BTreeMap::new();
-    let mut user_names: HashMap<u32, String> = HashMap::new();
-    let mut speaking_timers: HashMap<u32, Instant> = HashMap::new();
+    let mut tls = connector.connect(host, tcp).map_err(|e| {
+        let msg = format!("Mumble TLS handshake failed: {}", e);
+        crate::core::error_handler::log_diagnostic_error(
+            crate::core::error_handler::AuraErrorCode::VoipTlsError,
+            "mumble_connect_and_auth",
+            &msg,
+        );
+        msg
+    })?;
 
     // 1. Send Version (1.4.0 => (1<<16)|(4<<8)|0)
     let mut ver_pb = Vec::new();
@@ -1704,15 +1709,315 @@ fn run_mumble_session(
     send_mumble_packet(&mut tls, MSG_VERSION, &ver_pb)?;
 
     // 2. Send Authenticate (advertising Opus support + optional ACL access tokens)
-    let auth_pb = encode_authenticate_payload(username, password, tokens);
-    send_mumble_packet(&mut tls, MSG_AUTHENTICATE, &auth_pb)?;
+    {
+        use zeroize::Zeroize;
+        let mut auth_pb =
+            encode_authenticate_payload(&params.username, &params.password, &params.tokens);
+        let res = send_mumble_packet(&mut tls, MSG_AUTHENTICATE, &auth_pb);
+        auth_pb.zeroize();
+        res?;
+    }
 
-    // Stay in Authenticating until the server confirms with MSG_SERVER_SYNC
     let _ = ev_tx.send(VoipEvent::StateChanged(VoipConnectionState::Authenticating));
     let _ = ev_tx.send(VoipEvent::Log(format!(
         "Authenticating to {} as {} (awaiting ServerSync)...",
-        host, username
+        host, params.username
     )));
+    Ok(tls)
+}
+
+fn mumble_handle_command(
+    tls: &mut native_tls::TlsStream<std::net::TcpStream>,
+    cmd: VoipCommand,
+    self_session: u32,
+) -> bool {
+    match cmd {
+        VoipCommand::Disconnect => return true,
+        VoipCommand::JoinChannel(ch_id) => {
+            let mut pb = Vec::new();
+            pb_write_field_varint(&mut pb, 1, self_session as u64);
+            pb_write_field_varint(&mut pb, 5, ch_id as u64);
+            let _ = send_mumble_packet(tls, MSG_USER_STATE, &pb);
+        }
+        VoipCommand::SetMuteDeaf { mute, deaf } => {
+            let mut pb = Vec::new();
+            pb_write_field_varint(&mut pb, 1, self_session as u64);
+            pb_write_field_varint(&mut pb, 9, u64::from(mute));
+            pb_write_field_varint(&mut pb, 10, u64::from(deaf));
+            let _ = send_mumble_packet(tls, MSG_USER_STATE, &pb);
+        }
+        VoipCommand::SendChannelText { channel_id, body } => {
+            let mut pb = Vec::new();
+            pb_write_field_varint(&mut pb, 3, channel_id as u64);
+            pb_write_field_bytes(&mut pb, 5, body.as_bytes());
+            let _ = send_mumble_packet(tls, MSG_TEXT_MESSAGE, &pb);
+        }
+    }
+    false
+}
+
+fn mumble_handle_udp_tunnel(
+    payload: &[u8],
+    state: &mut MumbleSessionState,
+    channels: &MumbleSessionChannels<'_>,
+) {
+    let Some(pkt) = decode_mumble_opus_packet(payload) else {
+        return;
+    };
+    if pkt.is_terminator && pkt.opus_payload.is_empty() {
+        if state.speaking_timers.remove(&pkt.session).is_some() {
+            let _ = channels.ev_tx.send(VoipEvent::UserSpeaking {
+                session: pkt.session,
+                speaking: false,
+            });
+        }
+        return;
+    }
+
+    let was_speaking = state.speaking_timers.contains_key(&pkt.session);
+    state.speaking_timers.insert(pkt.session, Instant::now());
+    if !was_speaking {
+        let _ = channels.ev_tx.send(VoipEvent::UserSpeaking {
+            session: pkt.session,
+            speaking: true,
+        });
+    }
+
+    if !channels.controls.self_deaf.load(Ordering::Relaxed) && !pkt.opus_payload.is_empty() {
+        let dec = state.decoders.entry(pkt.session).or_insert_with(|| {
+            OpusDecoder::new(OPUS_SAMPLE_RATE as i32, 1).expect("48 kHz mono OpusDecoder init")
+        });
+        if let Ok(decoded_n) = dec.decode(
+            &pkt.opus_payload,
+            OPUS_MAX_DECODE_SAMPLES,
+            &mut state.decode_buf,
+        ) && decoded_n > 0
+        {
+            state
+                .mixer
+                .push_speaker_pcm(pkt.session, &state.decode_buf[..decoded_n]);
+            if channels.playback_ring.len() < (state.current_out_rate as usize / 10) {
+                let chunk = ((state.current_out_rate as usize) / 50).clamp(256, 2048);
+                state.mixer.pull_mixed(chunk, 1.0, &mut state.mix_scratch);
+                channels.playback_ring.push_slice(&state.mix_scratch);
+            }
+        }
+    }
+
+    if pkt.is_terminator && state.speaking_timers.remove(&pkt.session).is_some() {
+        let _ = channels.ev_tx.send(VoipEvent::UserSpeaking {
+            session: pkt.session,
+            speaking: false,
+        });
+    }
+}
+
+fn mumble_handle_control_packet(
+    tls: &mut native_tls::TlsStream<std::net::TcpStream>,
+    msg_type: u16,
+    payload: &[u8],
+    params: &VoipConnectParams,
+    state: &mut MumbleSessionState,
+    ev_tx: &Sender<VoipEvent>,
+) -> Result<(), String> {
+    let fields = pb_parse_fields(payload);
+    match msg_type {
+        MSG_REJECT => {
+            let reason = fields
+                .into_iter()
+                .find(|(f, _, _, _)| *f == 2)
+                .map(|(_, _, b, _)| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default();
+            let msg = if reason.is_empty() {
+                "Server rejected authentication".to_string()
+            } else {
+                format!("Rejected: {}", reason)
+            };
+            crate::core::error_handler::log_diagnostic_error(
+                crate::core::error_handler::AuraErrorCode::VoipAuthRejected,
+                "mumble_handle_control_packet",
+                &msg,
+            );
+            return Err(msg);
+        }
+        MSG_SERVER_SYNC => {
+            for (f, _, _, v) in fields {
+                if f == 1 {
+                    state.self_session = v as u32;
+                    let _ = ev_tx.send(VoipEvent::SelfSession(state.self_session));
+                }
+            }
+            if !state.synced {
+                state.synced = true;
+                let _ = ev_tx.send(VoipEvent::StateChanged(VoipConnectionState::Connected));
+                let _ = ev_tx.send(VoipEvent::Log(format!(
+                    "Synced to {} as {} (48 kHz Pure-Rust Opus)",
+                    params.host, params.username
+                )));
+            }
+            if !params.auto_channel.trim().is_empty()
+                && let Some(target_id) = resolve_channel_path(&state.channels, &params.auto_channel)
+            {
+                let mut pb = Vec::new();
+                pb_write_field_varint(&mut pb, 1, state.self_session as u64);
+                pb_write_field_varint(&mut pb, 5, target_id as u64);
+                let _ = send_mumble_packet(tls, MSG_USER_STATE, &pb);
+                let _ = ev_tx.send(VoipEvent::Log(format!(
+                    "Auto-joined channel '{}'",
+                    params.auto_channel.trim()
+                )));
+            }
+        }
+        MSG_CHANNEL_STATE => {
+            let mut id = 0u32;
+            let mut parent = None;
+            let mut name = String::new();
+            let mut description = String::new();
+            for (f, _, b, v) in fields {
+                match f {
+                    1 => id = v as u32,
+                    2 => parent = Some(v as u32),
+                    3 => name = String::from_utf8_lossy(&b).into_owned(),
+                    6 => description = String::from_utf8_lossy(&b).into_owned(),
+                    _ => {}
+                }
+            }
+            let ch = MumbleChannel {
+                id,
+                parent_id: parent,
+                name,
+                description,
+            };
+            state
+                .channels
+                .entry(ch.id)
+                .and_modify(|e| {
+                    if !ch.name.is_empty() {
+                        e.name = ch.name.clone();
+                    }
+                    if ch.parent_id.is_some() {
+                        e.parent_id = ch.parent_id;
+                    }
+                    if !ch.description.is_empty() {
+                        e.description = ch.description.clone();
+                    }
+                })
+                .or_insert_with(|| ch.clone());
+            let _ = ev_tx.send(VoipEvent::ChannelUpdated(ch));
+        }
+        MSG_CHANNEL_REMOVE => {
+            for (f, _, _, v) in fields {
+                if f == 1 {
+                    let cid = v as u32;
+                    state.channels.remove(&cid);
+                    let _ = ev_tx.send(VoipEvent::ChannelRemoved(cid));
+                }
+            }
+        }
+        MSG_USER_STATE => {
+            let mut session = 0u32;
+            let mut name: Option<String> = None;
+            let mut channel_id: Option<u32> = None;
+            let mut mute: Option<bool> = None;
+            let mut deaf: Option<bool> = None;
+            let mut self_mute: Option<bool> = None;
+            let mut self_deaf: Option<bool> = None;
+            for (f, _, b, v) in fields {
+                match f {
+                    1 => session = v as u32,
+                    3 => name = Some(String::from_utf8_lossy(&b).into_owned()),
+                    5 => channel_id = Some(v as u32),
+                    6 => mute = Some(v != 0),
+                    7 => deaf = Some(v != 0),
+                    9 => self_mute = Some(v != 0),
+                    10 => self_deaf = Some(v != 0),
+                    _ => {}
+                }
+            }
+            if let Some(ref n) = name
+                && !n.is_empty()
+            {
+                state.user_names.insert(session, n.clone());
+            }
+            let _ = ev_tx.send(VoipEvent::UserPatched {
+                session,
+                name,
+                channel_id,
+                self_mute,
+                self_deaf,
+                mute,
+                deaf,
+            });
+        }
+        MSG_USER_REMOVE => {
+            for (f, _, _, v) in fields {
+                if f == 1 {
+                    let sess = v as u32;
+                    state.user_names.remove(&sess);
+                    state.decoders.remove(&sess);
+                    state.speaking_timers.remove(&sess);
+                    state.mixer.remove_speaker(sess);
+                    let _ = ev_tx.send(VoipEvent::UserRemoved(sess));
+                }
+            }
+        }
+        MSG_TEXT_MESSAGE => {
+            let mut actor = 0u32;
+            let mut msg = String::new();
+            for (f, _, b, v) in fields {
+                match f {
+                    1 => actor = v as u32,
+                    5 => msg = String::from_utf8_lossy(&b).into_owned(),
+                    _ => {}
+                }
+            }
+            let sender = state
+                .user_names
+                .get(&actor)
+                .cloned()
+                .unwrap_or_else(|| format!("Pilot#{}", actor));
+            let _ = ev_tx.send(VoipEvent::TextReceived(MumbleTextMsg {
+                timestamp: Utc::now().format("%H:%M:%S").to_string(),
+                sender,
+                body: msg,
+                is_self: actor == state.self_session,
+            }));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn run_mumble_session(
+    params: &VoipConnectParams,
+    channels: &MumbleSessionChannels<'_>,
+) -> Result<(), String> {
+    let mut tls = mumble_connect_and_auth(params, channels.ev_tx)?;
+
+    let mut opus_encoder = OpusEncoder::new(OPUS_SAMPLE_RATE as i32, 1, Application::Voip)
+        .map_err(|e| format!("Opus encoder init failed: {:?}", e))?;
+    opus_encoder.bitrate_bps = OPUS_BITRATE_BPS;
+
+    let current_out_rate = channels
+        .controls
+        .output_sample_rate
+        .load(Ordering::Acquire)
+        .max(8_000);
+    let mut state = MumbleSessionState {
+        decoders: HashMap::new(),
+        current_out_rate,
+        mixer: PlaybackMixer::new(current_out_rate),
+        mix_scratch: Vec::with_capacity(2048),
+        decode_buf: vec![0.0f32; OPUS_MAX_DECODE_SAMPLES],
+        channels: BTreeMap::new(),
+        user_names: HashMap::new(),
+        speaking_timers: HashMap::new(),
+        synced: false,
+        self_session: 0,
+    };
+    let mut encode_buf = [0u8; 1500];
+    let mut tx_sequence: u64 = 0;
+    let mut frame_reader = MumbleFrameReader::new();
 
     // Low 10 ms read timeout keeps outbound 20 ms voice frames low-latency
     tls.get_ref()
@@ -1720,14 +2025,11 @@ fn run_mumble_session(
         .ok();
     let mut last_ping = Instant::now();
     let auth_started = Instant::now();
-    let mut synced = false;
-    let mut self_session: u32 = 0;
 
     loop {
-        if !synced && auth_started.elapsed() > HANDSHAKE_TIMEOUT {
+        if !state.synced && auth_started.elapsed() > HANDSHAKE_TIMEOUT {
             return Err("Mumble authentication timed out waiting for ServerSync (30s)".to_string());
         }
-        // Periodic Mumble Ping (every 15s)
         if last_ping.elapsed() >= Duration::from_secs(15) {
             last_ping = Instant::now();
             let mut ping_pb = Vec::new();
@@ -1735,48 +2037,27 @@ fn run_mumble_session(
             let _ = send_mumble_packet(&mut tls, MSG_PING, &ping_pb);
         }
 
-        // Expire speaking indicators after 3 seconds of silence
-        let expired: Vec<u32> = speaking_timers
+        let expired: Vec<u32> = state
+            .speaking_timers
             .iter()
             .filter(|(_, ts)| ts.elapsed() > SPEAKING_TIMEOUT)
             .map(|(&s, _)| s)
             .collect();
         for sess in expired {
-            speaking_timers.remove(&sess);
-            let _ = ev_tx.send(VoipEvent::UserSpeaking {
+            state.speaking_timers.remove(&sess);
+            let _ = channels.ev_tx.send(VoipEvent::UserSpeaking {
                 session: sess,
                 speaking: false,
             });
         }
 
-        // Handle UI commands
-        while let Ok(cmd) = cmd_rx.try_recv() {
-            match cmd {
-                VoipCommand::Disconnect => return Ok(()),
-                VoipCommand::JoinChannel(ch_id) => {
-                    let mut pb = Vec::new();
-                    pb_write_field_varint(&mut pb, 1, self_session as u64);
-                    pb_write_field_varint(&mut pb, 5, ch_id as u64);
-                    let _ = send_mumble_packet(&mut tls, MSG_USER_STATE, &pb);
-                }
-                VoipCommand::SetMuteDeaf { mute, deaf } => {
-                    let mut pb = Vec::new();
-                    pb_write_field_varint(&mut pb, 1, self_session as u64);
-                    pb_write_field_varint(&mut pb, 9, u64::from(mute));
-                    pb_write_field_varint(&mut pb, 10, u64::from(deaf));
-                    let _ = send_mumble_packet(&mut tls, MSG_USER_STATE, &pb);
-                }
-                VoipCommand::SendChannelText { channel_id, body } => {
-                    let mut pb = Vec::new();
-                    pb_write_field_varint(&mut pb, 3, channel_id as u64);
-                    pb_write_field_bytes(&mut pb, 5, body.as_bytes());
-                    let _ = send_mumble_packet(&mut tls, MSG_TEXT_MESSAGE, &pb);
-                }
+        while let Ok(cmd) = channels.cmd_rx.try_recv() {
+            if mumble_handle_command(&mut tls, cmd, state.self_session) {
+                return Ok(());
             }
         }
 
-        // Encode and transmit outbound 48 kHz mono Opus frames over UDPTunnel
-        while let Ok(msg) = audio_rx.try_recv() {
+        while let Ok(msg) = channels.audio_rx.try_recv() {
             match msg {
                 OutboundAudioMsg::Frame(pcm) => {
                     if let Ok(encoded_len) =
@@ -1787,7 +2068,7 @@ fn run_mumble_session(
                             &encode_buf[..encoded_len],
                             false,
                         );
-                        tx_sequence = tx_sequence.wrapping_add(2); // 20 ms = 2 x 10 ms ticks
+                        tx_sequence = tx_sequence.wrapping_add(2);
                         if let Err(e) = send_mumble_packet(&mut tls, MSG_UDP_TUNNEL, &pkt) {
                             return Err(format!("Voice send failed: {}", e));
                         }
@@ -1801,247 +2082,37 @@ fn run_mumble_session(
             }
         }
 
-        // Track dynamic output device sample-rate changes from cpal stream restarts
-        let target_out_rate = controls.output_sample_rate.load(Ordering::Acquire).max(8_000);
-        if target_out_rate != current_out_rate {
-            current_out_rate = target_out_rate;
-            mixer.set_output_rate(current_out_rate);
+        let target_out_rate = channels
+            .controls
+            .output_sample_rate
+            .load(Ordering::Acquire)
+            .max(8_000);
+        if target_out_rate != state.current_out_rate {
+            state.current_out_rate = target_out_rate;
+            state.mixer.set_output_rate(state.current_out_rate);
         }
 
-        // Flush mixed audio into the lock-free SPSC playback ring buffer
-        if mixer.has_pending_audio() && playback_ring.len() < (current_out_rate as usize / 10) {
-            let chunk = ((current_out_rate as usize) / 50).clamp(256, 2048); // ~20 ms at out_rate
-            mixer.pull_mixed(chunk, 1.0, &mut mix_scratch);
-            playback_ring.push_slice(&mix_scratch);
+        if state.mixer.has_pending_audio()
+            && channels.playback_ring.len() < (state.current_out_rate as usize / 10)
+        {
+            let chunk = ((state.current_out_rate as usize) / 50).clamp(256, 2048);
+            state.mixer.pull_mixed(chunk, 1.0, &mut state.mix_scratch);
+            channels.playback_ring.push_slice(&state.mix_scratch);
         }
 
-        // Incrementally read Mumble 6-byte header + payload (preserves partial bytes on timeout)
-        match frame_reader.poll_frame(&mut tls)? {
-            Some((msg_type, payload)) => {
-                // Fast path: inbound voice packet (MSG_UDP_TUNNEL = 1)
-                if msg_type == MSG_UDP_TUNNEL {
-                    if let Some(pkt) = decode_mumble_opus_packet(&payload) {
-                        if pkt.is_terminator && pkt.opus_payload.is_empty() {
-                            if speaking_timers.remove(&pkt.session).is_some() {
-                                let _ = ev_tx.send(VoipEvent::UserSpeaking {
-                                    session: pkt.session,
-                                    speaking: false,
-                                });
-                            }
-                            continue;
-                        }
-
-                        let was_speaking = speaking_timers.contains_key(&pkt.session);
-                        speaking_timers.insert(pkt.session, Instant::now());
-                        if !was_speaking {
-                            let _ = ev_tx.send(VoipEvent::UserSpeaking {
-                                session: pkt.session,
-                                speaking: true,
-                            });
-                        }
-
-                        if !controls.self_deaf.load(Ordering::Relaxed)
-                            && !pkt.opus_payload.is_empty()
-                        {
-                            let dec = decoders.entry(pkt.session).or_insert_with(|| {
-                                OpusDecoder::new(OPUS_SAMPLE_RATE as i32, 1)
-                                    .expect("48 kHz mono OpusDecoder init")
-                            });
-                            if let Ok(decoded_n) = dec.decode(
-                                &pkt.opus_payload,
-                                OPUS_MAX_DECODE_SAMPLES,
-                                &mut decode_buf,
-                            ) {
-                                if decoded_n > 0 {
-                                    mixer.push_speaker_pcm(pkt.session, &decode_buf[..decoded_n]);
-                                    if playback_ring.len() < (current_out_rate as usize / 10) {
-                                        let chunk = ((current_out_rate as usize) / 50).clamp(256, 2048);
-                                        mixer.pull_mixed(chunk, 1.0, &mut mix_scratch);
-                                        playback_ring.push_slice(&mix_scratch);
-                                    }
-                                }
-                            }
-                        }
-
-                        if pkt.is_terminator {
-                            if speaking_timers.remove(&pkt.session).is_some() {
-                                let _ = ev_tx.send(VoipEvent::UserSpeaking {
-                                    session: pkt.session,
-                                    speaking: false,
-                                });
-                            }
-                        }
-                    }
-                    continue;
-                }
-
-                let fields = pb_parse_fields(&payload);
-                match msg_type {
-                    MSG_REJECT => {
-                        let mut reason = String::new();
-                        for (f, _, b, _) in fields {
-                            if f == 2 {
-                                reason = String::from_utf8_lossy(&b).into_owned();
-                            }
-                        }
-                        let msg = if reason.is_empty() {
-                            "Server rejected authentication".to_string()
-                        } else {
-                            format!("Rejected: {}", reason)
-                        };
-                        crate::core::error_handler::log_diagnostic_error(
-                            crate::core::error_handler::AuraErrorCode::VoipAuthRejected,
-                            "run_mumble_session",
-                            &msg,
-                        );
-                        return Err(msg);
-                    }
-                    MSG_SERVER_SYNC => {
-                        for (f, _, _, v) in fields {
-                            if f == 1 {
-                                self_session = v as u32;
-                                let _ = ev_tx.send(VoipEvent::SelfSession(self_session));
-                            }
-                        }
-                        if !synced {
-                            synced = true;
-                            let _ = ev_tx.send(VoipEvent::StateChanged(VoipConnectionState::Connected));
-                            let _ = ev_tx.send(VoipEvent::Log(format!(
-                                "Synced to {} as {} (48 kHz Pure-Rust Opus)",
-                                host, username
-                            )));
-                        }
-                        // Auto-join requested channel path once synced
-                        if !auto_channel.trim().is_empty() {
-                            if let Some(target_id) = resolve_channel_path(&channels, auto_channel) {
-                                let mut pb = Vec::new();
-                                pb_write_field_varint(&mut pb, 1, self_session as u64);
-                                pb_write_field_varint(&mut pb, 5, target_id as u64);
-                                let _ = send_mumble_packet(&mut tls, MSG_USER_STATE, &pb);
-                                let _ = ev_tx.send(VoipEvent::Log(format!(
-                                    "Auto-joined channel '{}'",
-                                    auto_channel.trim()
-                                )));
-                            }
-                        }
-                    }
-                    MSG_CHANNEL_STATE => {
-                        let mut id = 0u32;
-                        let mut parent = None;
-                        let mut name = String::new();
-                        let mut description = String::new();
-                        for (f, _, b, v) in fields {
-                            match f {
-                                1 => id = v as u32,
-                                2 => parent = Some(v as u32),
-                                3 => name = String::from_utf8_lossy(&b).into_owned(),
-                                6 => description = String::from_utf8_lossy(&b).into_owned(),
-                                _ => {}
-                            }
-                        }
-                        let ch = MumbleChannel {
-                            id,
-                            parent_id: parent,
-                            name,
-                            description,
-                        };
-                        channels
-                            .entry(ch.id)
-                            .and_modify(|e| {
-                                if !ch.name.is_empty() {
-                                    e.name = ch.name.clone();
-                                }
-                                if ch.parent_id.is_some() {
-                                    e.parent_id = ch.parent_id;
-                                }
-                                if !ch.description.is_empty() {
-                                    e.description = ch.description.clone();
-                                }
-                            })
-                            .or_insert_with(|| ch.clone());
-                        let _ = ev_tx.send(VoipEvent::ChannelUpdated(ch));
-                    }
-                    MSG_CHANNEL_REMOVE => {
-                        for (f, _, _, v) in fields {
-                            if f == 1 {
-                                let cid = v as u32;
-                                channels.remove(&cid);
-                                let _ = ev_tx.send(VoipEvent::ChannelRemoved(cid));
-                            }
-                        }
-                    }
-                    MSG_USER_STATE => {
-                        let mut session = 0u32;
-                        let mut name: Option<String> = None;
-                        let mut channel_id: Option<u32> = None;
-                        let mut mute: Option<bool> = None;
-                        let mut deaf: Option<bool> = None;
-                        let mut self_mute: Option<bool> = None;
-                        let mut self_deaf: Option<bool> = None;
-                        for (f, _, b, v) in fields {
-                            match f {
-                                1 => session = v as u32,
-                                3 => name = Some(String::from_utf8_lossy(&b).into_owned()),
-                                5 => channel_id = Some(v as u32),
-                                6 => mute = Some(v != 0),
-                                7 => deaf = Some(v != 0),
-                                9 => self_mute = Some(v != 0),
-                                10 => self_deaf = Some(v != 0),
-                                _ => {}
-                            }
-                        }
-                        if let Some(ref n) = name {
-                            if !n.is_empty() {
-                                user_names.insert(session, n.clone());
-                            }
-                        }
-                        let _ = ev_tx.send(VoipEvent::UserPatched {
-                            session,
-                            name,
-                            channel_id,
-                            self_mute,
-                            self_deaf,
-                            mute,
-                            deaf,
-                        });
-                    }
-                    MSG_USER_REMOVE => {
-                        for (f, _, _, v) in fields {
-                            if f == 1 {
-                                let sess = v as u32;
-                                user_names.remove(&sess);
-                                decoders.remove(&sess);
-                                speaking_timers.remove(&sess);
-                                mixer.remove_speaker(sess);
-                                let _ = ev_tx.send(VoipEvent::UserRemoved(sess));
-                            }
-                        }
-                    }
-                    MSG_TEXT_MESSAGE => {
-                        let mut actor = 0u32;
-                        let mut msg = String::new();
-                        for (f, _, b, v) in fields {
-                            match f {
-                                1 => actor = v as u32,
-                                5 => msg = String::from_utf8_lossy(&b).into_owned(),
-                                _ => {}
-                            }
-                        }
-                        let sender = user_names
-                            .get(&actor)
-                            .cloned()
-                            .unwrap_or_else(|| format!("Pilot#{}", actor));
-                        let _ = ev_tx.send(VoipEvent::TextReceived(MumbleTextMsg {
-                            timestamp: Utc::now().format("%H:%M:%S").to_string(),
-                            sender,
-                            body: msg,
-                            is_self: actor == self_session,
-                        }));
-                    }
-                    _ => {}
-                }
+        if let Some((msg_type, payload)) = frame_reader.poll_frame(&mut tls)? {
+            if msg_type == MSG_UDP_TUNNEL {
+                mumble_handle_udp_tunnel(&payload, &mut state, channels);
+            } else {
+                mumble_handle_control_packet(
+                    &mut tls,
+                    msg_type,
+                    &payload,
+                    params,
+                    &mut state,
+                    channels.ev_tx,
+                )?;
             }
-            None => {}
         }
     }
 }

@@ -9,7 +9,9 @@
 // security preferences, & Ansiblex Jump Bridges), BFS Hop Distance, Route-Merged
 // 250-Node Subgraph Builder, and Symmetric Force Layout (100% Pure Rust).
 
-use crate::core::eve_data::{eve_data, SolarSystem};
+//! Offline New Eden stargate graph (`eve_map.json`), Dijkstra route planner with Ansiblex Jump Bridges, and force-directed 2D subgraph layout.
+
+use crate::core::eve_data::{SolarSystem, eve_data};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
 
@@ -83,7 +85,12 @@ fn sanitize_system_query(raw: &str) -> String {
         }
     }
     out.trim()
-        .trim_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '(' | ')' | '[' | ']' | '"' | '\''))
+        .trim_matches(|c: char| {
+            matches!(
+                c,
+                '.' | ',' | ';' | ':' | '!' | '?' | '(' | ')' | '[' | ']' | '"' | '\''
+            )
+        })
         .trim()
         .to_string()
 }
@@ -105,7 +112,7 @@ impl EveMap {
                 systems_by_id.insert(id, sys.clone());
             }
         }
-        multi_word_names_lower.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        multi_word_names_lower.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
 
         let mut adjacency: HashMap<i64, Vec<i64>> = HashMap::with_capacity(systems_by_id.len());
         for &[a, b] in &raw.jumps {
@@ -265,13 +272,21 @@ impl EveMap {
             if cost > *dist.get(&curr).unwrap_or(&u64::MAX) {
                 continue;
             }
-            let gate_neighbors = self.adjacency.get(&curr).map(|v| v.as_slice()).unwrap_or(&[]);
+            let gate_neighbors = self
+                .adjacency
+                .get(&curr)
+                .map(|v| v.as_slice())
+                .unwrap_or(&[]);
             let bridge_neighbors = extra_adj.get(&curr).map(|v| v.as_slice()).unwrap_or(&[]);
             for &nxt in gate_neighbors.iter().chain(bridge_neighbors.iter()) {
                 if avoided_ids.contains(&nxt) {
                     continue;
                 }
-                let sec = self.systems_by_id.get(&nxt).map(|s| s.security).unwrap_or(0.0);
+                let sec = self
+                    .systems_by_id
+                    .get(&nxt)
+                    .map(|s| s.security)
+                    .unwrap_or(0.0);
                 let edge_cost: u64 = match mode {
                     RouteMode::Shortest => 1,
                     RouteMode::PreferHighsec => {
@@ -349,7 +364,11 @@ impl EveMap {
     }
 
     /// Build a hop-limited subgraph around `center_name` (up to `MAX_SUBGRAPH_NODES`).
-    pub fn build_local_subgraph(&self, center_name: &str, max_hops: usize) -> Option<LocalSubgraph> {
+    pub fn build_local_subgraph(
+        &self,
+        center_name: &str,
+        max_hops: usize,
+    ) -> Option<LocalSubgraph> {
         self.build_subgraph_with_route(center_name, max_hops, &[], &[])
     }
 
@@ -461,12 +480,12 @@ impl EveMap {
         let mut bridge_edges = Vec::new();
         let mut seen_bridges = HashSet::new();
         for (a, b) in bridges {
-            if let (Some(id_a), Some(id_b)) = (self.lookup_id(a), self.lookup_id(b)) {
-                if let (Some(&u), Some(&v)) = (idx_by_id.get(&id_a), idx_by_id.get(&id_b)) {
-                    let key = if u < v { (u, v) } else { (v, u) };
-                    if seen_bridges.insert(key) {
-                        bridge_edges.push(key);
-                    }
+            if let (Some(id_a), Some(id_b)) = (self.lookup_id(a), self.lookup_id(b))
+                && let (Some(&u), Some(&v)) = (idx_by_id.get(&id_a), idx_by_id.get(&id_b))
+            {
+                let key = if u < v { (u, v) } else { (v, u) };
+                if seen_bridges.insert(key) {
+                    bridge_edges.push(key);
                 }
             }
         }

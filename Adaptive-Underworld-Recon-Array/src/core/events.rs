@@ -7,7 +7,9 @@
 //
 // Typed event bus connecting tactical subsystems and the UI.
 
-use crossbeam_channel::{unbounded, Receiver, Sender};
+//! Typed cross-subsystem event bus (`AppEvent` / `EventBus`) built on `crossbeam-channel`.
+
+use crossbeam_channel::{Receiver, Sender, unbounded};
 
 #[derive(Debug, Clone)]
 pub enum AppEvent {

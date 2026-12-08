@@ -15,10 +15,12 @@
 // - EVE UTC timestamp rolling 10s/30s/60s DPS windows & 2,000-entry volley dedup
 // - Structured 7-column color-coded event stream + Mining Ledger & CSV export
 
+//! EVE Online gamelog tailer and parser for damage volleys, rolling DPS, EWAR debuffs, repairs, capacitor warfare, kills, and mining cycles.
+
 use crate::core::eve_data::eve_data;
 use crate::core::input_safety::{
-    detect_file_encoding_and_align, is_safe_log_file_under, parse_float_safe, parse_int_eu_safe,
-    IncrementalLogDecoder,
+    IncrementalLogDecoder, detect_file_encoding_and_align, is_safe_log_file_under,
+    parse_float_safe, parse_int_eu_safe,
 };
 use crate::subsystems::intel::read_listener_from_log_header;
 use chrono::{NaiveDateTime, Utc};
@@ -189,65 +191,98 @@ static COMBAT_RE: OnceLock<CombatRegexes> = OnceLock::new();
 
 fn re() -> &'static CombatRegexes {
     COMBAT_RE.get_or_init(|| CombatRegexes {
-        html: Regex::new(r"<[^>]+>").unwrap(),
+        html: Regex::new(r"<[^>]+>").expect("valid static regex"),
         ts: Regex::new(
             r"^\[\s*(\d{4}\.\d{2}\.\d{2}\s+\d{2}:\d{2}:\d{2})\s*\]\s*(?:\(([^)]+)\)\s*)?(.*)$",
-        )
-        .unwrap(),
-        dmg_to: Regex::new(r"^([\d,.\s\u{00a0}\u{202f}]+?)\s+to\s+(.+)$").unwrap(),
-        dmg_from: Regex::new(r"^([\d,.\s\u{00a0}\u{202f}]+?)\s+(?:damage\s+)?from\s+(.+)$").unwrap(),
-        dmg_split: Regex::new(r"\s+-\s+").unwrap(),
-        actor_ship: Regex::new(r"^([^\[]+)(?:\[([^\]]+)\])?").unwrap(),
-        destroy_self: Regex::new(r"(?i)your\s+(.+?)\s+(?:was\s+)?destroyed").unwrap(),
-        destroy_belong: Regex::new(r"(?i)(.+?)\s+belonging\s+to\s+(.+?)\s+(?:was\s+)?destroyed")
-            .unwrap(),
-        destroy_poss: Regex::new(r"(?i)(?:^|\s)(.+?)'s\s+(.+?)\s+(?:was\s+)?destroyed").unwrap(),
+        ).expect("valid static regex"),
+        dmg_to: Regex::new(r"^([\d,.\s\u{00a0}\u{202f}]+?)\s+to\s+(.+)$").expect("valid static regex"),
+        dmg_from: Regex::new(r"^([\d,.\s\u{00a0}\u{202f}]+?)\s+(?:damage\s+)?from\s+(.+)$").expect("valid static regex"),
+        dmg_split: Regex::new(r"\s+-\s+").expect("valid static regex"),
+        actor_ship: Regex::new(r"^([^\[]+)(?:\[([^\]]+)\])?").expect("valid static regex"),
+        destroy_self: Regex::new(r"(?i)your\s+(.+?)\s+(?:was\s+)?destroyed").expect("valid static regex"),
+        destroy_belong: Regex::new(r"(?i)(.+?)\s+belonging\s+to\s+(.+?)\s+(?:was\s+)?destroyed").expect("valid static regex"),
+        destroy_poss: Regex::new(r"(?i)(?:^|\s)(.+?)'s\s+(.+?)\s+(?:was\s+)?destroyed").expect("valid static regex"),
         mined_1: Regex::new(
             r"(?i)mined\s+([\d,.\s\u{00a0}\u{202f}]+?)\s+units\s+of\s+(.+?)(?:\s+from|[.!]\s*|\s*$)",
-        )
-        .unwrap(),
+        ).expect("valid static regex"),
         mined_2: Regex::new(
             r"(?i)([\d,.\s\u{00a0}\u{202f}]+?)\s+units\s+of\s+(.+?)\s+mined(?:\s+from|[.!]\s*|\s*$)",
-        )
-        .unwrap(),
+        ).expect("valid static regex"),
         repair: Regex::new(
             r"(?i)([\d,.\s\u{00a0}\u{202f}]+?)\s+(?:remote\s+)?(shield|armor|hull)\s+(?:boosted|repaired)\s+(?:to|by|from)\s+(.+?)(?:\s+-\s+|$)",
-        )
-        .unwrap(),
+        ).expect("valid static regex"),
         cap_gj: Regex::new(
             r"(?i)([\d,.\s\u{00a0}\u{202f}]+?)\s*GJ\s+energy\s+(neutralized|drained|transmitted)\s+(.+?)(?:\s+-\s+|$)",
-        )
-        .unwrap(),
+        ).expect("valid static regex"),
         // 6 ordered EWAR actor-extraction patterns matching Python `subsystems/combat/parser.py`
-        ewar_from_by: Regex::new(r"(?i)\bfrom\s+(.+?)\s+by\s+(.+?)(?:\s+-\s+|\s*$)").unwrap(),
-        ewar_by_from: Regex::new(r"(?i)\bby\s+(.+?)\s+from\s+(.+?)(?:\s+-\s+|\s*$)").unwrap(),
-        ewar_from_to: Regex::new(r"(?i)\b(?:from|by)\s+(.+?)\s+(?:to|on)\s+(.+?)(?:\s+-\s+|\s*$)")
-            .unwrap(),
-        ewar_to_from: Regex::new(r"(?i)\b(?:to|on)\s+(.+?)\s+(?:from|by)\s+(.+?)(?:\s+-\s+|\s*$)")
-            .unwrap(),
+        ewar_from_by: Regex::new(r"(?i)\bfrom\s+(.+?)\s+by\s+(.+?)(?:\s+-\s+|\s*$)").expect("valid static regex"),
+        ewar_by_from: Regex::new(r"(?i)\bby\s+(.+?)\s+from\s+(.+?)(?:\s+-\s+|\s*$)").expect("valid static regex"),
+        ewar_from_to: Regex::new(r"(?i)\b(?:from|by)\s+(.+?)\s+(?:to|on)\s+(.+?)(?:\s+-\s+|\s*$)").expect("valid static regex"),
+        ewar_to_from: Regex::new(r"(?i)\b(?:to|on)\s+(.+?)\s+(?:from|by)\s+(.+?)(?:\s+-\s+|\s*$)").expect("valid static regex"),
         ewar_attempts: Regex::new(
             r"(?i)^(.+?)\s+(?:attempts?\s+to|tries?\s+to)\s+.+?(?:to|on)\s+(.+?)(?:\s+-\s+|\s*$)",
-        )
-        .unwrap(),
-        ewar_fallback_from: Regex::new(r"(?i)\b(?:from|by)\s+(.+?)(?:\s+-\s+|\s*$)").unwrap(),
+        ).expect("valid static regex"),
+        ewar_fallback_from: Regex::new(r"(?i)\b(?:from|by)\s+(.+?)(?:\s+-\s+|\s*$)").expect("valid static regex"),
     })
 }
 
 const EM_KW: &[&str] = &[
-    "laser", "pulse", "beam", "conflagration", "scorch", "multifrequency", "microwave",
-    "infrared", "radio", "gamma", "xray", "x-ray", "ultraviolet", "aurora", "gleam",
-    "mjolnir", "curie", "tesla", "standard", "crystals", "emp",
+    "laser",
+    "pulse",
+    "beam",
+    "conflagration",
+    "scorch",
+    "multifrequency",
+    "microwave",
+    "infrared",
+    "radio",
+    "gamma",
+    "xray",
+    "x-ray",
+    "ultraviolet",
+    "aurora",
+    "gleam",
+    "mjolnir",
+    "curie",
+    "tesla",
+    "standard",
+    "crystals",
+    "emp",
 ];
 const THERMAL_KW: &[&str] = &[
-    "blaster", "neutron", "ion", "electron", "void", "null", "antimatter", "plutonium", "uranium",
-    "thorium", "inferno",
+    "blaster",
+    "neutron",
+    "ion",
+    "electron",
+    "void",
+    "null",
+    "antimatter",
+    "plutonium",
+    "uranium",
+    "thorium",
+    "inferno",
 ];
 const EXPLOSIVE_KW: &[&str] = &[
-    "autocannon", "repeating", "artillery", "howitzer", "hail", "barrage", "fusion",
-    "phased plasma", "titanium sabot", "nova",
+    "autocannon",
+    "repeating",
+    "artillery",
+    "howitzer",
+    "hail",
+    "barrage",
+    "fusion",
+    "phased plasma",
+    "titanium sabot",
+    "nova",
 ];
 const KINETIC_KW: &[&str] = &[
-    "railgun", "rail", "spike", "javelin", "iron", "lead", "scourge", "caldari navy",
+    "railgun",
+    "rail",
+    "spike",
+    "javelin",
+    "iron",
+    "lead",
+    "scourge",
+    "caldari navy",
 ];
 
 fn ore_unit_volume(name: &str) -> f64 {
@@ -310,9 +345,8 @@ pub fn infer_damage_type(weapon: &str) -> DamageType {
         DamageType::Thermal
     } else if EXPLOSIVE_KW.iter().any(|k| low.contains(k)) {
         DamageType::Explosive
-    } else if KINETIC_KW.iter().any(|k| low.contains(k)) {
-        DamageType::Kinetic
     } else {
+        let _ = KINETIC_KW;
         DamageType::Kinetic
     }
 }
@@ -346,205 +380,172 @@ fn extract_weapon_type_quality(segments: &[&str]) -> (String, DamageType, String
 /// Parse a single EVE Gamelog line into a typed `CombatEvent`.
 /// Order is strictly: Mining -> Destruction -> Repair -> Cap GJ -> Damage -> EWAR
 /// so EWAR-named NPCs (e.g. `Sansha's Neutralizer Sentry`) are never hijacked from DPS.
-pub fn parse_combat_line(raw_line: &str) -> Option<CombatEvent> {
-    let clean_raw = raw_line.replace(['\0', '\u{feff}'], "");
-    if !clean_raw.contains('[') {
+struct ParsedLineCtx<'a> {
+    rx: &'a CombatRegexes,
+    channel: &'a str,
+    body: &'a str,
+    body_low: &'a str,
+    time_str: &'a str,
+    event_ts_secs: f64,
+    now: Instant,
+}
+
+fn parse_mining_event(ctx: &ParsedLineCtx<'_>) -> Option<CombatEvent> {
+    if ctx.channel != "mining" && !ctx.body_low.contains("mined") {
         return None;
     }
-    let rx = re();
-    let cap = rx.ts.captures(clean_raw.trim())?;
-    let time_str = cap[1].trim().to_string();
-    let event_ts_secs = parse_eve_ts_secs(&time_str);
-    let channel = cap
-        .get(2)
-        .map(|m| m.as_str().to_lowercase())
-        .unwrap_or_default();
-    let body = rx.html.replace_all(&cap[3], "").trim().to_string();
-    let body_low = body.to_lowercase();
-    let now = Instant::now();
+    let m = ctx
+        .rx
+        .mined_1
+        .captures(ctx.body)
+        .or_else(|| ctx.rx.mined_2.captures(ctx.body))?;
+    let units = parse_int_eu_safe(&m[1]).unwrap_or(0).max(1);
+    let ore_name = m[2].trim().to_string();
+    let vol = units as f64 * ore_unit_volume(&ore_name);
+    Some(CombatEvent::Mining(MiningCycle {
+        recorded_at: ctx.now,
+        time_str: ctx.time_str.to_string(),
+        ore_name,
+        units,
+        volume_m3: vol,
+    }))
+}
 
-    // 1. Mining lines
-    if channel == "mining" || body_low.contains("mined") {
-        if let Some(m) = rx
-            .mined_1
-            .captures(&body)
-            .or_else(|| rx.mined_2.captures(&body))
-        {
-            let units = parse_int_eu_safe(&m[1]).unwrap_or(0).max(1);
-            let ore_name = m[2].trim().to_string();
-            let vol = units as f64 * ore_unit_volume(&ore_name);
-            return Some(CombatEvent::Mining(MiningCycle {
-                recorded_at: now,
-                time_str,
-                ore_name,
-                units,
-                volume_m3: vol,
-            }));
-        }
+fn parse_destruction_event(ctx: &ParsedLineCtx<'_>) -> Option<CombatEvent> {
+    if !ctx.body_low.contains("destroyed") {
+        return None;
     }
-
-    // 2. Ship destruction
-    if body_low.contains("destroyed") {
-        if let Some(m) = rx.destroy_self.captures(&body) {
-            return Some(CombatEvent::Destruction(ShipDestruction {
-                recorded_at: now,
-                time_str,
-                victim: "You".to_string(),
-                ship: m[1].trim().to_string(),
-                is_self: true,
-            }));
-        }
-        if let Some(m) = rx.destroy_belong.captures(&body) {
-            return Some(CombatEvent::Destruction(ShipDestruction {
-                recorded_at: now,
-                time_str,
-                victim: m[2].trim().to_string(),
-                ship: m[1].trim().to_string(),
-                is_self: false,
-            }));
-        }
-        if let Some(m) = rx.destroy_poss.captures(&body) {
-            return Some(CombatEvent::Destruction(ShipDestruction {
-                recorded_at: now,
-                time_str,
-                victim: m[1].trim().to_string(),
-                ship: m[2].trim().to_string(),
-                is_self: false,
-            }));
-        }
+    if let Some(m) = ctx.rx.destroy_self.captures(ctx.body) {
+        return Some(CombatEvent::Destruction(ShipDestruction {
+            recorded_at: ctx.now,
+            time_str: ctx.time_str.to_string(),
+            victim: "You".to_string(),
+            ship: m[1].trim().to_string(),
+            is_self: true,
+        }));
     }
-
-    // 3. Repair events (local & remote shield/armor/hull)
-    if body_low.contains("repaired") || body_low.contains("boosted") {
-        if let Some(m) = rx.repair.captures(&body) {
-            let amount_hp = parse_int_eu_safe(&m[1]).unwrap_or(0);
-            let layer = m[2].trim().to_uppercase();
-            let actor = m[3].trim().to_string();
-            let is_incoming = body_low.contains(" to you")
-                || body_low.contains(" by ")
-                || actor.eq_ignore_ascii_case("you");
-            if amount_hp > 0 {
-                return Some(CombatEvent::Repair(RepairEvent {
-                    recorded_at: now,
-                    event_ts_secs,
-                    time_str,
-                    amount_hp,
-                    layer,
-                    is_incoming,
-                    actor,
-                }));
-            }
-        }
+    if let Some(m) = ctx.rx.destroy_belong.captures(ctx.body) {
+        return Some(CombatEvent::Destruction(ShipDestruction {
+            recorded_at: ctx.now,
+            time_str: ctx.time_str.to_string(),
+            victim: m[2].trim().to_string(),
+            ship: m[1].trim().to_string(),
+            is_self: false,
+        }));
     }
+    let m = ctx.rx.destroy_poss.captures(ctx.body)?;
+    Some(CombatEvent::Destruction(ShipDestruction {
+        recorded_at: ctx.now,
+        time_str: ctx.time_str.to_string(),
+        victim: m[1].trim().to_string(),
+        ship: m[2].trim().to_string(),
+        is_self: false,
+    }))
+}
 
-    // 4. Capacitor warfare (GJ energy neutralized / drained / transmitted)
-    if body_low.contains("gj")
-        && (body_low.contains("neutralized")
-            || body_low.contains("drained")
-            || body_low.contains("transmitted"))
+fn parse_repair_event(ctx: &ParsedLineCtx<'_>) -> Option<CombatEvent> {
+    if !ctx.body_low.contains("repaired") && !ctx.body_low.contains("boosted") {
+        return None;
+    }
+    let m = ctx.rx.repair.captures(ctx.body)?;
+    let amount_hp = parse_int_eu_safe(&m[1]).unwrap_or(0);
+    if amount_hp == 0 {
+        return None;
+    }
+    let layer = m[2].trim().to_uppercase();
+    let actor = m[3].trim().to_string();
+    let is_incoming = ctx.body_low.contains(" to you")
+        || ctx.body_low.contains(" by ")
+        || actor.eq_ignore_ascii_case("you");
+    Some(CombatEvent::Repair(RepairEvent {
+        recorded_at: ctx.now,
+        event_ts_secs: ctx.event_ts_secs,
+        time_str: ctx.time_str.to_string(),
+        amount_hp,
+        layer,
+        is_incoming,
+        actor,
+    }))
+}
+
+fn parse_cap_event(ctx: &ParsedLineCtx<'_>) -> Option<CombatEvent> {
+    if !ctx.body_low.contains("gj")
+        || !(ctx.body_low.contains("neutralized")
+            || ctx.body_low.contains("drained")
+            || ctx.body_low.contains("transmitted"))
     {
-        if let Some(m) = rx.cap_gj.captures(&body) {
-            let amount_gj = parse_int_eu_safe(&m[1]).unwrap_or(0);
-            let kind = m[2].trim().to_uppercase();
-            let rest = m[3].trim();
-            // Extract real actor from `"from You by Hostile [Ship]"` or `"from Hostile [Ship]"`
-            let (actor_raw, is_incoming) = if let Some(c) = rx.ewar_from_by.captures(&body) {
-                (c[2].trim().to_string(), c[1].trim().eq_ignore_ascii_case("you"))
-            } else if let Some(c) = rx.ewar_to_from.captures(&body) {
-                (c[2].trim().to_string(), c[1].trim().eq_ignore_ascii_case("you"))
-            } else {
-                let inc = ((body_low.contains(" from ") || body_low.contains(" by "))
-                    && !body_low.contains(" to "))
-                    || body_low.contains("from you");
-                let cleaned = rest
-                    .strip_prefix("from ")
-                    .or_else(|| rest.strip_prefix("to "))
-                    .or_else(|| rest.strip_prefix("by "))
-                    .unwrap_or(rest);
-                (cleaned.to_string(), inc)
-            };
-            let (actor, actor_ship) = split_actor_ship(&actor_raw);
-            if amount_gj > 0 {
-                return Some(CombatEvent::Cap(CapEvent {
-                    recorded_at: now,
-                    event_ts_secs,
-                    time_str,
-                    amount_gj,
-                    kind,
-                    is_incoming,
-                    actor,
-                    actor_ship,
-                }));
-            }
-        }
+        return None;
     }
+    let m = ctx.rx.cap_gj.captures(ctx.body)?;
+    let amount_gj = parse_int_eu_safe(&m[1]).unwrap_or(0);
+    if amount_gj == 0 {
+        return None;
+    }
+    let kind = m[2].trim().to_uppercase();
+    let rest = m[3].trim();
+    let (actor_raw, is_incoming) = if let Some(c) = ctx.rx.ewar_from_by.captures(ctx.body) {
+        (
+            c[2].trim().to_string(),
+            c[1].trim().eq_ignore_ascii_case("you"),
+        )
+    } else if let Some(c) = ctx.rx.ewar_to_from.captures(ctx.body) {
+        (
+            c[2].trim().to_string(),
+            c[1].trim().eq_ignore_ascii_case("you"),
+        )
+    } else {
+        let inc = ((ctx.body_low.contains(" from ") || ctx.body_low.contains(" by "))
+            && !ctx.body_low.contains(" to "))
+            || ctx.body_low.contains("from you");
+        let cleaned = rest
+            .strip_prefix("from ")
+            .or_else(|| rest.strip_prefix("to "))
+            .or_else(|| rest.strip_prefix("by "))
+            .unwrap_or(rest);
+        (cleaned.to_string(), inc)
+    };
+    let (actor, actor_ship) = split_actor_ship(&actor_raw);
+    Some(CombatEvent::Cap(CapEvent {
+        recorded_at: ctx.now,
+        event_ts_secs: ctx.event_ts_secs,
+        time_str: ctx.time_str.to_string(),
+        amount_gj,
+        kind,
+        is_incoming,
+        actor,
+        actor_ship,
+    }))
+}
 
-    // 5. Damage volleys — evaluated BEFORE EWAR to prevent EWAR-named NPCs from being hijacked
-    if channel == "combat" || body_low.contains(" from ") || body_low.contains(" to ") {
-        if let Some(m) = rx.dmg_to.captures(&body) {
-            let amount = parse_float_safe(&m[1]).unwrap_or(0.0).round() as u64;
-            let parts: Vec<&str> = rx.dmg_split.split(&m[2]).collect();
-            let first = parts.first().copied().unwrap_or("Unknown").trim();
-            let first_low = first.to_ascii_lowercase();
+fn parse_damage_event(ctx: &ParsedLineCtx<'_>) -> Option<CombatEvent> {
+    if ctx.channel != "combat" && !ctx.body_low.contains(" from ") && !ctx.body_low.contains(" to ")
+    {
+        return None;
+    }
+    if let Some(m) = ctx.rx.dmg_to.captures(ctx.body) {
+        let amount = parse_float_safe(&m[1]).unwrap_or(0.0).round() as u64;
+        let parts: Vec<&str> = ctx.rx.dmg_split.split(&m[2]).collect();
+        let first = parts.first().copied().unwrap_or("Unknown").trim();
+        let first_low = first.to_ascii_lowercase();
 
-            // Check for incoming `"<dmg> to You - Attacker [Ship] - Weapon - Type - Quality"`
-            // or `"<dmg> to You from Attacker [Ship] - Weapon - Quality"`
-            if first_low == "you" || first_low.starts_with("you from ") {
-                let (attacker_raw, trail_start) = if let Some(rest) = first_low
-                    .strip_prefix("you from ")
-                    .map(|_| &first["you from ".len()..])
-                {
-                    (rest.trim(), 1usize)
-                } else if parts.len() >= 3 {
-                    (parts[1].trim(), 2usize)
-                } else {
-                    ("Hostile", 1usize)
-                };
-                let (attacker, attacker_ship) = split_actor_ship(attacker_raw);
-                let (weapon, damage_type, quality) =
-                    extract_weapon_type_quality(parts.get(trail_start..).unwrap_or(&[]));
-                return Some(CombatEvent::Damage(DamageVolley {
-                    recorded_at: now,
-                    event_ts_secs,
-                    time_str,
-                    amount,
-                    is_incoming: true,
-                    target: "You".to_string(),
-                    attacker,
-                    attacker_ship,
-                    weapon,
-                    damage_type,
-                    quality,
-                }));
-            }
-
+        if first_low == "you" || first_low.starts_with("you from ") {
+            let (attacker_raw, trail_start) = if let Some(rest) = first_low
+                .strip_prefix("you from ")
+                .map(|_| &first["you from ".len()..])
+            {
+                (rest.trim(), 1usize)
+            } else if parts.len() >= 3 {
+                (parts[1].trim(), 2usize)
+            } else {
+                ("Hostile", 1usize)
+            };
+            let (attacker, attacker_ship) = split_actor_ship(attacker_raw);
             let (weapon, damage_type, quality) =
-                extract_weapon_type_quality(parts.get(1..).unwrap_or(&[]));
+                extract_weapon_type_quality(parts.get(trail_start..).unwrap_or(&[]));
             return Some(CombatEvent::Damage(DamageVolley {
-                recorded_at: now,
-                event_ts_secs,
-                time_str,
-                amount,
-                is_incoming: false,
-                target: first.to_string(),
-                attacker: "You".to_string(),
-                attacker_ship: String::new(),
-                weapon,
-                damage_type,
-                quality,
-            }));
-        }
-        if let Some(m) = rx.dmg_from.captures(&body) {
-            let amount = parse_float_safe(&m[1]).unwrap_or(0.0).round() as u64;
-            let parts: Vec<&str> = rx.dmg_split.split(&m[2]).collect();
-            let actor_raw = parts.first().copied().unwrap_or("Unknown").trim();
-            let (attacker, attacker_ship) = split_actor_ship(actor_raw);
-            let (weapon, damage_type, quality) =
-                extract_weapon_type_quality(parts.get(1..).unwrap_or(&[]));
-            return Some(CombatEvent::Damage(DamageVolley {
-                recorded_at: now,
-                event_ts_secs,
-                time_str,
+                recorded_at: ctx.now,
+                event_ts_secs: ctx.event_ts_secs,
+                time_str: ctx.time_str.to_string(),
                 amount,
                 is_incoming: true,
                 target: "You".to_string(),
@@ -555,78 +556,143 @@ pub fn parse_combat_line(raw_line: &str) -> Option<CombatEvent> {
                 quality,
             }));
         }
-    }
 
-    // 6. EWAR events with 6-pattern actor/ship/target/intensity extraction
-    let (ewar_kind, default_intensity) = if body_low.contains("warp scramble") {
-        (Some("SCRAMBLE"), "Scram (-2/+)")
-    } else if body_low.contains("warp disrupt") {
-        (Some("DISRUPT"), "Point")
-    } else if body_low.contains("webif") || body_low.contains("stasis web") {
-        (Some("WEB"), "-60% Speed")
-    } else if body_low.contains("energy neutraliz") || body_low.contains("neutralized") {
-        (Some("NEUT"), "Cap Neut")
-    } else if body_low.contains("nosferatu") || body_low.contains("drained") {
-        (Some("NOS"), "Cap Drain")
-    } else if body_low.contains("target paint") {
-        (Some("PAINT"), "+Sig Radius")
-    } else if body_low.contains("sensor damp") {
-        (Some("DAMP"), "-Lock/Scan")
-    } else if body_low.contains("ecm") || body_low.contains("jam") {
-        (Some("ECM"), "Target Lock Lost")
-    } else {
-        (None, "")
-    };
-
-    if let Some(kind) = ewar_kind {
-        let (raw_attacker, raw_target) = if let Some(c) = rx.ewar_from_by.captures(&body) {
-            (c[2].trim().to_string(), c[1].trim().to_string())
-        } else if let Some(c) = rx.ewar_by_from.captures(&body) {
-            (c[1].trim().to_string(), c[2].trim().to_string())
-        } else if let Some(c) = rx.ewar_from_to.captures(&body) {
-            (c[1].trim().to_string(), c[2].trim().to_string())
-        } else if let Some(c) = rx.ewar_to_from.captures(&body) {
-            (c[2].trim().to_string(), c[1].trim().to_string())
-        } else if let Some(c) = rx.ewar_attempts.captures(&body) {
-            (c[1].trim().to_string(), c[2].trim().to_string())
-        } else if let Some(c) = rx.ewar_fallback_from.captures(&body) {
-            (c[1].trim().to_string(), "You".to_string())
-        } else {
-            ("Hostile".to_string(), "You".to_string())
-        };
-
-        let is_incoming = raw_target.eq_ignore_ascii_case("you")
-            || raw_target.to_ascii_lowercase().contains("your ship")
-            || body_low.contains("to you")
-            || body_low.contains("on you")
-            || (body_low.contains("from ") && !body_low.contains("from you"));
-
-        let (attacker, attacker_ship) = if is_incoming {
-            split_actor_ship(&raw_attacker)
-        } else {
-            ("You".to_string(), String::new())
-        };
-        let target = if is_incoming {
-            "You".to_string()
-        } else {
-            split_actor_ship(&raw_target).0
-        };
-
-        return Some(CombatEvent::Ewar(EwarAction {
-            recorded_at: now,
-            event_ts_secs,
-            time_str,
-            ewar_type: kind.to_string(),
-            attacker,
-            attacker_ship,
-            target,
-            intensity: default_intensity.to_string(),
-            is_incoming,
-            detail: body,
+        let (weapon, damage_type, quality) =
+            extract_weapon_type_quality(parts.get(1..).unwrap_or(&[]));
+        return Some(CombatEvent::Damage(DamageVolley {
+            recorded_at: ctx.now,
+            event_ts_secs: ctx.event_ts_secs,
+            time_str: ctx.time_str.to_string(),
+            amount,
+            is_incoming: false,
+            target: first.to_string(),
+            attacker: "You".to_string(),
+            attacker_ship: String::new(),
+            weapon,
+            damage_type,
+            quality,
         }));
     }
+    let m = ctx.rx.dmg_from.captures(ctx.body)?;
+    let amount = parse_float_safe(&m[1]).unwrap_or(0.0).round() as u64;
+    let parts: Vec<&str> = ctx.rx.dmg_split.split(&m[2]).collect();
+    let actor_raw = parts.first().copied().unwrap_or("Unknown").trim();
+    let (attacker, attacker_ship) = split_actor_ship(actor_raw);
+    let (weapon, damage_type, quality) = extract_weapon_type_quality(parts.get(1..).unwrap_or(&[]));
+    Some(CombatEvent::Damage(DamageVolley {
+        recorded_at: ctx.now,
+        event_ts_secs: ctx.event_ts_secs,
+        time_str: ctx.time_str.to_string(),
+        amount,
+        is_incoming: true,
+        target: "You".to_string(),
+        attacker,
+        attacker_ship,
+        weapon,
+        damage_type,
+        quality,
+    }))
+}
 
-    None
+fn parse_ewar_event(ctx: &ParsedLineCtx<'_>) -> Option<CombatEvent> {
+    let (kind, default_intensity) = if ctx.body_low.contains("warp scramble") {
+        ("SCRAMBLE", "Scram (-2/+)")
+    } else if ctx.body_low.contains("warp disrupt") {
+        ("DISRUPT", "Point")
+    } else if ctx.body_low.contains("webif") || ctx.body_low.contains("stasis web") {
+        ("WEB", "-60% Speed")
+    } else if ctx.body_low.contains("energy neutraliz") || ctx.body_low.contains("neutralized") {
+        ("NEUT", "Cap Neut")
+    } else if ctx.body_low.contains("nosferatu") || ctx.body_low.contains("drained") {
+        ("NOS", "Cap Drain")
+    } else if ctx.body_low.contains("target paint") {
+        ("PAINT", "+Sig Radius")
+    } else if ctx.body_low.contains("sensor damp") {
+        ("DAMP", "-Lock/Scan")
+    } else if ctx.body_low.contains("ecm") || ctx.body_low.contains("jam") {
+        ("ECM", "Target Lock Lost")
+    } else {
+        return None;
+    };
+
+    let (raw_attacker, raw_target) = if let Some(c) = ctx.rx.ewar_from_by.captures(ctx.body) {
+        (c[2].trim().to_string(), c[1].trim().to_string())
+    } else if let Some(c) = ctx.rx.ewar_by_from.captures(ctx.body) {
+        (c[1].trim().to_string(), c[2].trim().to_string())
+    } else if let Some(c) = ctx.rx.ewar_from_to.captures(ctx.body) {
+        (c[1].trim().to_string(), c[2].trim().to_string())
+    } else if let Some(c) = ctx.rx.ewar_to_from.captures(ctx.body) {
+        (c[2].trim().to_string(), c[1].trim().to_string())
+    } else if let Some(c) = ctx.rx.ewar_attempts.captures(ctx.body) {
+        (c[1].trim().to_string(), c[2].trim().to_string())
+    } else if let Some(c) = ctx.rx.ewar_fallback_from.captures(ctx.body) {
+        (c[1].trim().to_string(), "You".to_string())
+    } else {
+        ("Hostile".to_string(), "You".to_string())
+    };
+
+    let is_incoming = raw_target.eq_ignore_ascii_case("you")
+        || raw_target.to_ascii_lowercase().contains("your ship")
+        || ctx.body_low.contains("to you")
+        || ctx.body_low.contains("on you")
+        || (ctx.body_low.contains("from ") && !ctx.body_low.contains("from you"));
+
+    let (attacker, attacker_ship) = if is_incoming {
+        split_actor_ship(&raw_attacker)
+    } else {
+        ("You".to_string(), String::new())
+    };
+    let target = if is_incoming {
+        "You".to_string()
+    } else {
+        split_actor_ship(&raw_target).0
+    };
+
+    Some(CombatEvent::Ewar(EwarAction {
+        recorded_at: ctx.now,
+        event_ts_secs: ctx.event_ts_secs,
+        time_str: ctx.time_str.to_string(),
+        ewar_type: kind.to_string(),
+        attacker,
+        attacker_ship,
+        target,
+        intensity: default_intensity.to_string(),
+        is_incoming,
+        detail: ctx.body.to_string(),
+    }))
+}
+
+pub fn parse_combat_line(raw_line: &str) -> Option<CombatEvent> {
+    let clean_raw = raw_line.replace(['\0', '\u{feff}'], "");
+    if !clean_raw.contains('[') {
+        return None;
+    }
+    let rx = re();
+    let cap = rx.ts.captures(clean_raw.trim())?;
+    let time_str = cap[1].trim();
+    let event_ts_secs = parse_eve_ts_secs(time_str);
+    let channel = cap
+        .get(2)
+        .map(|m| m.as_str().to_lowercase())
+        .unwrap_or_default();
+    let body = rx.html.replace_all(&cap[3], "").trim().to_string();
+    let body_low = body.to_lowercase();
+    let ctx = ParsedLineCtx {
+        rx,
+        channel: &channel,
+        body: &body,
+        body_low: &body_low,
+        time_str,
+        event_ts_secs,
+        now: Instant::now(),
+    };
+
+    parse_mining_event(&ctx)
+        .or_else(|| parse_destruction_event(&ctx))
+        .or_else(|| parse_repair_event(&ctx))
+        .or_else(|| parse_cap_event(&ctx))
+        .or_else(|| parse_damage_event(&ctx))
+        .or_else(|| parse_ewar_event(&ctx))
 }
 
 #[derive(Debug, Clone)]
@@ -749,13 +815,13 @@ impl CombatLogTailer {
                     if path.extension().and_then(|e| e.to_str()) != Some("txt") {
                         continue;
                     }
-                    if let Ok(meta) = entry.metadata() {
-                        if let Ok(mt) = meta.modified() {
-                            files.push((mt, path));
-                        }
+                    if let Ok(meta) = entry.metadata()
+                        && let Ok(mt) = meta.modified()
+                    {
+                        files.push((mt, path));
                     }
                 }
-                files.sort_by(|a, b| b.0.cmp(&a.0));
+                files.sort_by_key(|a| std::cmp::Reverse(a.0));
                 for (_, path) in files.into_iter().take(max_clients) {
                     if !self.tailed_gamelogs.contains_key(&path) {
                         if !is_safe_log_file_under(&path, gamelogs_dir) {
@@ -767,14 +833,13 @@ impl CombatLogTailer {
                             continue;
                         }
                         let listener = read_listener_from_log_header(&path);
-                        if let Some(ref pilot) = listener {
-                            if !self
+                        if let Some(ref pilot) = listener
+                            && !self
                                 .discovered_characters
                                 .iter()
                                 .any(|c| c.eq_ignore_ascii_case(pilot))
-                            {
-                                self.discovered_characters.push(pilot.clone());
-                            }
+                        {
+                            self.discovered_characters.push(pilot.clone());
                         }
                         let mut decoder = IncrementalLogDecoder::new();
                         let initial_offset = if let Ok(mut file) = File::open(&path) {
@@ -806,12 +871,11 @@ impl CombatLogTailer {
 
         let mut events = Vec::new();
         for tg in self.tailed_gamelogs.values_mut() {
-            if restrict_char {
-                if let Some(ref pilot) = tg.listener {
-                    if !pilot.eq_ignore_ascii_case(filter_char) {
-                        continue;
-                    }
-                }
+            if restrict_char
+                && let Some(ref pilot) = tg.listener
+                && !pilot.eq_ignore_ascii_case(filter_char)
+            {
+                continue;
             }
             // Path was canonicalized & verified under gamelogs_dir at registration time;
             // only do a lightweight symlink check here instead of calling fs::canonicalize() twice.
@@ -821,24 +885,24 @@ impl CombatLogTailer {
             if !sym_meta.is_file() || sym_meta.file_type().is_symlink() {
                 continue;
             }
-            if let Ok(mut file) = File::open(&tg.path) {
-                if let Ok(meta) = file.metadata() {
-                    let len = meta.len();
-                    if len < tg.offset {
-                        tg.offset = 0;
-                        tg.decoder.reset();
-                    }
-                    if len > tg.offset && file.seek(SeekFrom::Start(tg.offset)).is_ok() {
-                        let to_read = (len - tg.offset).min(131_072) as usize;
-                        let mut buf = vec![0u8; to_read];
-                        if let Ok(n) = file.read(&mut buf) {
-                            buf.truncate(n);
-                            tg.offset += n as u64;
-                            tg.last_activity = Instant::now();
-                            for line in tg.decoder.feed(&buf) {
-                                if let Some(ev) = parse_combat_line(&line) {
-                                    events.push(ev);
-                                }
+            if let Ok(mut file) = File::open(&tg.path)
+                && let Ok(meta) = file.metadata()
+            {
+                let len = meta.len();
+                if len < tg.offset {
+                    tg.offset = 0;
+                    tg.decoder.reset();
+                }
+                if len > tg.offset && file.seek(SeekFrom::Start(tg.offset)).is_ok() {
+                    let to_read = (len - tg.offset).min(131_072) as usize;
+                    let mut buf = vec![0u8; to_read];
+                    if let Ok(n) = file.read(&mut buf) {
+                        buf.truncate(n);
+                        tg.offset += n as u64;
+                        tg.last_activity = Instant::now();
+                        for line in tg.decoder.feed(&buf) {
+                            if let Some(ev) = parse_combat_line(&line) {
+                                events.push(ev);
                             }
                         }
                     }
@@ -853,7 +917,16 @@ impl CombatLogTailer {
     }
 }
 
-type VolleyDedupKey = (String, u64, String, String, String, DamageType, String, bool);
+type VolleyDedupKey = (
+    String,
+    u64,
+    String,
+    String,
+    String,
+    DamageType,
+    String,
+    bool,
+);
 
 pub struct CombatService {
     pub volleys: VecDeque<DamageVolley>,
@@ -978,7 +1051,11 @@ impl CombatService {
         let mut out = String::from("time,direction,amount,damage_type,actor,ship,weapon,quality\n");
         for v in &self.volleys {
             let dir = if v.is_incoming { "IN" } else { "OUT" };
-            let actor = if v.is_incoming { &v.attacker } else { &v.target };
+            let actor = if v.is_incoming {
+                &v.attacker
+            } else {
+                &v.target
+            };
             out.push_str(&format!(
                 "{},{},{},{},{},{},{},{}\n",
                 v.time_str,
@@ -1025,7 +1102,11 @@ impl CombatService {
                 }
 
                 let dir = if v.is_incoming { "IN" } else { "OUT" };
-                let actor = if v.is_incoming { &v.attacker } else { &v.target };
+                let actor = if v.is_incoming {
+                    &v.attacker
+                } else {
+                    &v.target
+                };
                 let time_short = v
                     .time_str
                     .split_whitespace()
@@ -1413,15 +1494,17 @@ impl CombatService {
 
         let mut attackers: Vec<AttackerThreat> = attacker_map
             .into_iter()
-            .map(|(attacker, (ship, weapon, total_dmg, dmg_60s))| AttackerThreat {
-                attacker,
-                ship,
-                weapon,
-                total_dmg,
-                dps_60s: dmg_60s as f64 / 60.0,
-            })
+            .map(
+                |(attacker, (ship, weapon, total_dmg, dmg_60s))| AttackerThreat {
+                    attacker,
+                    ship,
+                    weapon,
+                    total_dmg,
+                    dps_60s: dmg_60s as f64 / 60.0,
+                },
+            )
             .collect();
-        attackers.sort_by(|a, b| b.total_dmg.cmp(&a.total_dmg));
+        attackers.sort_by_key(|a| std::cmp::Reverse(a.total_dmg));
         attackers.truncate(12);
         m.top_attackers = attackers;
 

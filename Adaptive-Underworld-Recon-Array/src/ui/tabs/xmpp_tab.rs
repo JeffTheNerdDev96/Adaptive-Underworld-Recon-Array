@@ -9,7 +9,7 @@
 
 use crate::core::events::{AppEvent, EventBus};
 use crate::subsystems::xmpp_chat::{
-    parse_broadcast_ping, PingUrgency, XmppConnectionState, XmppMessage, XmppService,
+    PingUrgency, XmppConnectionState, XmppMessage, XmppService, parse_broadcast_ping,
 };
 use crate::ui::theme;
 use egui::{Color32, RichText, ScrollArea};
@@ -145,15 +145,15 @@ pub fn show(ui: &mut egui::Ui, state: &mut XmppTabState, xmpp: &mut XmppService,
                     }
                 } else if ui.add(theme::crimson_button("Connect")).clicked() && !state.jid.trim().is_empty() {
                     let pw = std::mem::take(&mut state.password);
-                    xmpp.connect(
-                        state.jid.clone(),
-                        pw,
-                        state.host_override.clone(),
-                        state.port,
-                        state.direct_tls,
-                        state.allow_self_signed,
-                        Vec::new(),
-                    );
+                    xmpp.connect(crate::subsystems::xmpp_chat::XmppConnectParams {
+                        jid: state.jid.clone(),
+                        password: pw,
+                        host_override: state.host_override.clone(),
+                        port: state.port,
+                        direct_tls: state.direct_tls,
+                        allow_self_signed: state.allow_self_signed,
+                        auto_rooms: Vec::new(),
+                    });
                 }
             });
         });
@@ -470,8 +470,8 @@ pub fn show(ui: &mut egui::Ui, state: &mut XmppTabState, xmpp: &mut XmppService,
                                     if !b.fc_name.is_empty() {
                                         ui.label(RichText::new(format!("FC: {}", b.fc_name)).color(theme::HUD_AMBER).small());
                                     }
-                                    if !b.staging_system.is_empty() {
-                                        if ui
+                                    if !b.staging_system.is_empty()
+                                        && ui
                                             .small_button(format!("📍 Staging: {}", b.staging_system))
                                             .on_hover_text("Focus system on Stargate Map")
                                             .clicked()
@@ -480,12 +480,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut XmppTabState, xmpp: &mut XmppService,
                                                 system_name: b.staging_system.clone(),
                                             });
                                         }
-                                    }
                                     if !b.doctrine.is_empty() {
                                         ui.label(RichText::new(format!("Doctrine: {}", b.doctrine)).color(theme::BONE_IVORY).small());
                                     }
-                                    if !b.mumble_channel.is_empty() {
-                                        if ui
+                                    if !b.mumble_channel.is_empty()
+                                        && ui
                                             .small_button(format!("🎙 Comms: {}", b.mumble_channel))
                                             .on_hover_text("Join Mumble channel")
                                             .clicked()
@@ -494,7 +493,6 @@ pub fn show(ui: &mut egui::Ui, state: &mut XmppTabState, xmpp: &mut XmppService,
                                                 channel_path: b.mumble_channel.clone(),
                                             });
                                         }
-                                    }
                                     if !b.pap_link.is_empty() {
                                         let low_pap = b.pap_link.to_ascii_lowercase();
                                         if low_pap.starts_with("https://") || low_pap.starts_with("http://") {

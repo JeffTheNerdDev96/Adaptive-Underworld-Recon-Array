@@ -31,6 +31,12 @@ base64 = "0.22"
 rfd = "0.15"
 cpal = "0.15"
 rusty-opus = "1.2"
+zeroize = "1.8"
+
+[lints.clippy]
+unwrap_used = "warn"
+undocumented_unsafe_blocks = "deny"
+too_many_arguments = "warn"
 
 [profile.release]
 opt-level = 3

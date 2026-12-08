@@ -7,6 +7,38 @@ This edition is in active development as **`v1.0.0-beta`** for launch alongside 
 
 ## [v1.0.0-beta] — In Development
 
+### 2026-12-08
+
+#### Added
+
+- **Automated Static Analysis & CI Quality Gates (`.github/workflows/ci.yml`, `Cargo.toml`, `clippy.toml`, `rustfmt.toml`):**
+  - Added GitHub Actions CI workflow running `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test --all-targets`.
+  - Enabled crate-level `[lints.clippy]` guardrails (`unwrap_used = "warn"`, `undocumented_unsafe_blocks = "deny"`, `too_many_arguments = "warn"`) alongside `clippy.toml` and `rustfmt.toml`.
+
+#### Security & Hardening
+
+- **Reduced & Hardened `unsafe` Surface (`src/subsystems/voip_mumble.rs`, `src/subsystems/xmpp_chat.rs`, `src/core/alerts.rs`):**
+  - Eliminated 5 `unsafe` blocks (and 2 `unsafe impl Send/Sync` traits):
+    - Replaced `UnsafeCell<f32>` inside `SpscAudioRing` with lock-free `AtomicU32` bit storage (`f32::to_bits`/`f32::from_bits`), removing all `unsafe` code from the real-time audio ring buffer.
+    - Replaced manual `write_volatile` credential wiping in XMPP and Mumble with `zeroize::Zeroize`, and additionally zeroized transient SASL PLAIN and Mumble `Authenticate` payload buffers immediately after transmission.
+    - Replaced `std::str::from_utf8_unchecked` in `Utf8StreamDecoder` with safe `std::str::from_utf8`.
+  - Documented every remaining OS FFI `unsafe` block in `src/core/alerts.rs` with explicit `// SAFETY:` invariants.
+- **Eliminated Runtime `.unwrap()` Calls (`src/subsystems/intel.rs`, `src/subsystems/utilities.rs`):**
+  - Replaced dynamic collection `.unwrap()` calls with safe pattern matching (`queue.back().cloned()`, `parts.split_last()`) and converted static `Regex::new` initializers to `.expect("valid static regex")`.
+
+#### Refactored & Improved
+
+- **Removed All `too_many_arguments` Suppressions:**
+  - Replaced all 10 `#[allow(clippy::too_many_arguments)]` signatures with typed parameter structs (`AlertRequest`, `IntelPollParams`, `WormholeSystemOptions`, `VoipConnectParams`, `XmppConnectParams`, `ShipRecordEntry`, `SlotRackSpec`, `ModifierSpec`).
+- **Decomposed Monolithic Engine, Network & UI Functions:**
+  - Split `dogma_engine::evaluate_dogma_fit_full` (859 LOC) into 8 focused pipeline stages (`build_fit_entities`, `register_entity_effects`, `evaluate_resources_and_slots`, `evaluate_defense_and_tank`, `evaluate_module_offense`, `evaluate_drone_offense`, `evaluate_capacitor`, `evaluate_mobility_and_sensors`).
+  - Split `xmpp_chat::run_xmpp_single_session` and `voip_mumble::run_mumble_session` into dedicated connection/auth, outbound command, and inbound frame/stanza handlers.
+  - Split `combat::parse_combat_line` into per-event-kind parsers (`parse_mining_event`, `parse_destruction_event`, `parse_repair_event`, `parse_cap_event`, `parse_damage_event`, `parse_ewar_event`).
+  - Split `fitting_tab::show` (741 LOC) and `AuraApp::update` (444 LOC) into modular per-panel UI helpers.
+- **Zero Clippy Warnings & Module Rustdocs:**
+  - Resolved all Clippy diagnostics across the library and test targets (`cargo clippy --all-targets -- -D warnings` passes cleanly).
+  - Added module-level `//!` rustdoc headers across `src/lib.rs`, `src/core/`, and `src/subsystems/`.
+
 ### 2026-12-07
 
 - Reworked the documentation to use clearer, more direct wording. Updated instructions and added missing details based on the current code.

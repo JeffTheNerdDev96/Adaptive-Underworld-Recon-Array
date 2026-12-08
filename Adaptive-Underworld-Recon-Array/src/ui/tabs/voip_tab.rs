@@ -7,7 +7,7 @@
 //
 // Tab 10: Built-In Mumble VOIP Client (48 kHz Pure-Rust Opus)
 
-use crate::core::alerts::{is_global_ptt_key_pressed, PTT_KEY_OPTIONS};
+use crate::core::alerts::{PTT_KEY_OPTIONS, is_global_ptt_key_pressed};
 use crate::core::config::{AppConfig, VoipTxMode};
 use crate::subsystems::voip_mumble::{MumbleTextMsg, VoipConnectionState, VoipService};
 use crate::ui::theme;
@@ -51,7 +51,11 @@ fn render_channel_subtree(
     };
     let indent = "  ".repeat(depth.min(8));
     let is_cur = ch.id == voip.current_channel_id;
-    let user_count = voip.users.values().filter(|u| u.channel_id == ch.id).count();
+    let user_count = voip
+        .users
+        .values()
+        .filter(|u| u.channel_id == ch.id)
+        .count();
     let label = if user_count > 0 {
         format!("{}📁 {} ({})", indent, ch.name, user_count)
     } else {
@@ -62,10 +66,11 @@ fn render_channel_subtree(
         if resp.double_clicked() {
             *join_target = Some(ch.id);
         }
-        if !is_cur && voip.state == VoipConnectionState::Connected {
-            if ui.small_button("Join").clicked() {
-                *join_target = Some(ch.id);
-            }
+        if !is_cur
+            && voip.state == VoipConnectionState::Connected
+            && ui.small_button("Join").clicked()
+        {
+            *join_target = Some(ch.id);
         }
     });
 
@@ -102,7 +107,12 @@ fn render_channel_subtree(
     }
 }
 
-pub fn show(ui: &mut egui::Ui, state: &mut VoipTabState, voip: &mut VoipService, config: &mut AppConfig) {
+pub fn show(
+    ui: &mut egui::Ui,
+    state: &mut VoipTabState,
+    voip: &mut VoipService,
+    config: &mut AppConfig,
+) {
     voip.ensure_audio_devices_loaded();
     // Top ephemeral session card (credentials held in memory only)
     theme::card_frame().show(ui, |ui| {
@@ -170,15 +180,15 @@ pub fn show(ui: &mut egui::Ui, state: &mut VoipTabState, voip: &mut VoipService,
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty())
                         .collect();
-                    voip.connect_with_tokens(
-                        state.host.clone(),
-                        state.port,
-                        state.username.clone(),
-                        pw,
+                    voip.connect_with_tokens(crate::subsystems::voip_mumble::VoipConnectParams {
+                        host: state.host.clone(),
+                        port: state.port,
+                        username: state.username.clone(),
+                        password: pw,
                         tokens,
-                        state.auto_channel.clone(),
-                        state.allow_self_signed,
-                    );
+                        auto_channel: state.auto_channel.clone(),
+                        allow_self_signed: state.allow_self_signed,
+                    });
                 }
             });
         });

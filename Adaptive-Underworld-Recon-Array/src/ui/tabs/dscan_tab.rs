@@ -10,8 +10,8 @@
 use crate::core::alerts::read_system_clipboard_text;
 use crate::core::events::{AppEvent, EventBus};
 use crate::subsystems::dscan::{
-    diff_snapshots, format_distance_au, parse_dscan, DScanAnalysis, DScanSnapshotDiff,
-    DScanThreatVerdict,
+    DScanAnalysis, DScanSnapshotDiff, DScanThreatVerdict, diff_snapshots, format_distance_au,
+    parse_dscan,
 };
 use crate::ui::theme;
 use egui::{Color32, RichText, ScrollArea};
@@ -28,9 +28,15 @@ pub struct DScanTabState {
 fn verdict_colors(v: DScanThreatVerdict) -> (Color32, Color32) {
     match v {
         DScanThreatVerdict::Clear => (theme::STATUS_ONLINE, theme::STATUS_ONLINE_BG),
-        DScanThreatVerdict::Yellow => (Color32::from_rgb(0xFA, 0xCC, 0x15), Color32::from_rgb(0x26, 0x20, 0x0A)),
+        DScanThreatVerdict::Yellow => (
+            Color32::from_rgb(0xFA, 0xCC, 0x15),
+            Color32::from_rgb(0x26, 0x20, 0x0A),
+        ),
         DScanThreatVerdict::Amber => (theme::HUD_AMBER, Color32::from_rgb(0x2B, 0x1B, 0x0B)),
-        DScanThreatVerdict::Red => (Color32::from_rgb(0xFB, 0x92, 0x3C), Color32::from_rgb(0x2B, 0x16, 0x0B)),
+        DScanThreatVerdict::Red => (
+            Color32::from_rgb(0xFB, 0x92, 0x3C),
+            Color32::from_rgb(0x2B, 0x16, 0x0B),
+        ),
         DScanThreatVerdict::Critical => (theme::CARTEL_ALERT, Color32::from_rgb(0x2E, 0x10, 0x10)),
     }
 }
@@ -69,12 +75,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut DScanTabState, bus: &EventBus) {
         }
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            if ui.add(theme::slate_button("📋 Paste Clipboard")).clicked() {
-                if let Some(clip) = read_system_clipboard_text() {
+            if ui.add(theme::slate_button("📋 Paste Clipboard")).clicked()
+                && let Some(clip) = read_system_clipboard_text() {
                     state.raw_input = clip;
                     run_dscan_analysis(state);
                 }
-            }
             if ui.add(theme::slate_button("Clear")).clicked() {
                 state.raw_input.clear();
                 state.last_analyzed_text.clear();
@@ -94,11 +99,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut DScanTabState, bus: &EventBus) {
                 });
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(theme::crimson_button("⚡ Analyze D-Scan")).clicked() {
-                    if state.raw_input != state.last_analyzed_text {
+                if ui.add(theme::crimson_button("⚡ Analyze D-Scan")).clicked()
+                    && state.raw_input != state.last_analyzed_text {
                         run_dscan_analysis(state);
                     }
-                }
             });
         });
     });
@@ -130,7 +134,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut DScanTabState, bus: &EventBus) {
                 if state.current.closest_ship_au.is_some() {
                     theme::status_pill(
                         ui,
-                        &format!("Closest: {}", format_distance_au(state.current.closest_ship_au)),
+                        &format!(
+                            "Closest: {}",
+                            format_distance_au(state.current.closest_ship_au)
+                        ),
                         theme::HUD_AMBER,
                         theme::VOID_PANEL,
                         theme::GRAPHITE_LIGHT,
@@ -164,7 +171,12 @@ pub fn show(ui: &mut egui::Ui, state: &mut DScanTabState, bus: &EventBus) {
                                     }
                                 })
                                 .collect();
-                            format!("{} : {} : {}", cs.ship_class, cs.total_count, ships.join(", "))
+                            format!(
+                                "{} : {} : {}",
+                                cs.ship_class,
+                                cs.total_count,
+                                ships.join(", ")
+                            )
                         })
                         .collect();
                     ui.ctx().copy_text(summary.join("\n"));
@@ -188,7 +200,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut DScanTabState, bus: &EventBus) {
                             ui.label(RichText::new("Threat").strong());
                             ui.label(RichText::new("Count").strong());
                             ui.label(RichText::new("Closest").strong());
-                            ui.label(RichText::new("Vessel Breakdown (Types & Quantities)").strong());
+                            ui.label(
+                                RichText::new("Vessel Breakdown (Types & Quantities)").strong(),
+                            );
                             ui.end_row();
                             for cs in &state.current.class_summaries {
                                 let ships_str: Vec<String> = cs
@@ -202,11 +216,28 @@ pub fn show(ui: &mut egui::Ui, state: &mut DScanTabState, bus: &EventBus) {
                                         }
                                     })
                                     .collect();
-                                ui.label(RichText::new(&cs.ship_class).color(theme::HUD_AMBER).strong());
-                                ui.label(RichText::new(&cs.threat_classification).color(theme::CARTEL_ALERT).small());
-                                ui.label(RichText::new(cs.total_count.to_string()).color(theme::BONE_WHITE).strong());
-                                ui.label(RichText::new(format_distance_au(cs.closest_au)).color(theme::HUD_CYAN));
-                                ui.label(RichText::new(ships_str.join(", ")).color(theme::BONE_IVORY));
+                                ui.label(
+                                    RichText::new(&cs.ship_class)
+                                        .color(theme::HUD_AMBER)
+                                        .strong(),
+                                );
+                                ui.label(
+                                    RichText::new(&cs.threat_classification)
+                                        .color(theme::CARTEL_ALERT)
+                                        .small(),
+                                );
+                                ui.label(
+                                    RichText::new(cs.total_count.to_string())
+                                        .color(theme::BONE_WHITE)
+                                        .strong(),
+                                );
+                                ui.label(
+                                    RichText::new(format_distance_au(cs.closest_au))
+                                        .color(theme::HUD_CYAN),
+                                );
+                                ui.label(
+                                    RichText::new(ships_str.join(", ")).color(theme::BONE_IVORY),
+                                );
                                 ui.end_row();
                             }
                         });
@@ -229,16 +260,22 @@ pub fn show(ui: &mut egui::Ui, state: &mut DScanTabState, bus: &EventBus) {
                             );
                         } else {
                             if !diff.added.is_empty() {
-                                let s: Vec<String> =
-                                    diff.added.iter().map(|(n, q)| format!("+{} {}", q, n)).collect();
+                                let s: Vec<String> = diff
+                                    .added
+                                    .iter()
+                                    .map(|(n, q)| format!("+{} {}", q, n))
+                                    .collect();
                                 ui.label(
                                     RichText::new(format!("ARRIVED: {}", s.join(", ")))
                                         .color(theme::CARTEL_ALERT),
                                 );
                             }
                             if !diff.removed.is_empty() {
-                                let s: Vec<String> =
-                                    diff.removed.iter().map(|(n, q)| format!("-{} {}", q, n)).collect();
+                                let s: Vec<String> = diff
+                                    .removed
+                                    .iter()
+                                    .map(|(n, q)| format!("-{} {}", q, n))
+                                    .collect();
                                 ui.label(
                                     RichText::new(format!("DEPARTED: {}", s.join(", ")))
                                         .color(theme::STATUS_ONLINE),

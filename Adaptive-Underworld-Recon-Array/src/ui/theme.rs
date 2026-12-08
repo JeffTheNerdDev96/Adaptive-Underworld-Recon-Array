@@ -7,7 +7,9 @@
 //
 // Angel Cartel tactical color tokens, Orbitron font setup, and reusable UI widgets.
 
-use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, RichText, Stroke, Visuals};
+use egui::{
+    Color32, CornerRadius, FontData, FontDefinitions, FontFamily, RichText, Stroke, Visuals,
+};
 use std::sync::Arc;
 
 // --- Angel Cartel tactical design tokens ---
@@ -51,9 +53,10 @@ pub fn apply_angel_cartel_theme(ctx: &egui::Context) {
             "../../assets/fonts/Orbitron-wght.ttf"
         ))),
     );
-    fonts
-        .families
-        .insert(FontFamily::Name("Orbitron".into()), vec!["Orbitron".to_owned()]);
+    fonts.families.insert(
+        FontFamily::Name("Orbitron".into()),
+        vec!["Orbitron".to_owned()],
+    );
     ctx.set_fonts(fonts);
 
     let mut visuals = Visuals::dark();

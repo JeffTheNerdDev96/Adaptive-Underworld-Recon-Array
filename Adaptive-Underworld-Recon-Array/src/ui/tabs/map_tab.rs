@@ -11,7 +11,7 @@
 
 use crate::core::config::AppConfig;
 use crate::subsystems::intel::{IntelService, ThreatLevel};
-use crate::subsystems::map::{eve_map, LocalSubgraph, RouteMode, RouteResult};
+use crate::subsystems::map::{LocalSubgraph, RouteMode, RouteResult, eve_map};
 use crate::ui::theme;
 use egui::{Color32, FontId, Pos2, RichText, ScrollArea, Sense, Stroke, Vec2};
 use std::collections::{HashMap, HashSet};
@@ -96,12 +96,8 @@ impl MapTabState {
             .as_ref()
             .map(|r| r.hops.clone())
             .unwrap_or_default();
-        self.subgraph = eve_map().build_subgraph_with_route(
-            &self.center_system,
-            self.max_hops,
-            &hops,
-            bridges,
-        );
+        self.subgraph =
+            eve_map().build_subgraph_with_route(&self.center_system, self.max_hops, &hops, bridges);
     }
 
     /// Resolve effective map threat level for `sys` with 120s downgrade protection.
@@ -151,7 +147,11 @@ fn draw_threat_star(painter: &egui::Painter, center: Pos2, outer_r: f32, col: Co
         ));
     }
     let fill = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 55);
-    painter.add(egui::Shape::convex_polygon(pts, fill, Stroke::new(1.2_f32, col)));
+    painter.add(egui::Shape::convex_polygon(
+        pts,
+        fill,
+        Stroke::new(1.2_f32, col),
+    ));
 }
 
 pub fn show(
@@ -182,7 +182,10 @@ pub fn show(
             state.fit_view_requested = true;
         }
         ui.label(RichText::new("Hops:").color(theme::BONE_MUTED).small());
-        if ui.add(egui::DragValue::new(&mut state.max_hops).range(1..=5)).changed() {
+        if ui
+            .add(egui::DragValue::new(&mut state.max_hops).range(1..=5))
+            .changed()
+        {
             config.map_max_hops = state.max_hops;
             state.rebuild_subgraph(&config.ansiblex_bridges);
         }
@@ -419,31 +422,33 @@ pub fn show(
         .frame(egui::Frame::NONE)
         .show_inside(ui, |ui| {
             let canvas_h = (ui.available_height() - 22.0).max(200.0);
-            let (rect, response) =
-                ui.allocate_exact_size(egui::vec2(ui.available_width(), canvas_h), Sense::click_and_drag());
+            let (rect, response) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width(), canvas_h),
+                Sense::click_and_drag(),
+            );
 
             // True bounding-box Fit View
             if state.fit_view_requested {
                 state.fit_view_requested = false;
-                if let Some(ref graph) = state.subgraph {
-                    if !graph.nodes.is_empty() {
-                        let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
-                        let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
-                        for n in &graph.nodes {
-                            min_x = min_x.min(n.x);
-                            max_x = max_x.max(n.x);
-                            min_y = min_y.min(n.y);
-                            max_y = max_y.max(n.y);
-                        }
-                        let span_x = (max_x - min_x).max(60.0);
-                        let span_y = (max_y - min_y).max(60.0);
-                        let fit_zoom = ((rect.width() - 90.0) / span_x)
-                            .min((rect.height() - 70.0) / span_y)
-                            .clamp(0.25, 2.5);
-                        let mid = Vec2::new((min_x + max_x) * 0.5, (min_y + max_y) * 0.5);
-                        state.zoom = fit_zoom;
-                        state.pan_offset = -mid * fit_zoom;
+                if let Some(ref graph) = state.subgraph
+                    && !graph.nodes.is_empty()
+                {
+                    let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+                    let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
+                    for n in &graph.nodes {
+                        min_x = min_x.min(n.x);
+                        max_x = max_x.max(n.x);
+                        min_y = min_y.min(n.y);
+                        max_y = max_y.max(n.y);
                     }
+                    let span_x = (max_x - min_x).max(60.0);
+                    let span_y = (max_y - min_y).max(60.0);
+                    let fit_zoom = ((rect.width() - 90.0) / span_x)
+                        .min((rect.height() - 70.0) / span_y)
+                        .clamp(0.25, 2.5);
+                    let mid = Vec2::new((min_x + max_x) * 0.5, (min_y + max_y) * 0.5);
+                    state.zoom = fit_zoom;
+                    state.pan_offset = -mid * fit_zoom;
                 }
             }
 
@@ -467,7 +472,12 @@ pub fn show(
 
             let painter = ui.painter_at(rect);
             painter.rect_filled(rect, 4.0, theme::BLACKENED_METAL);
-            painter.rect_stroke(rect, 4.0, Stroke::new(1.0_f32, theme::BURNT_IRON_BORDER), egui::StrokeKind::Inside);
+            painter.rect_stroke(
+                rect,
+                4.0,
+                Stroke::new(1.0_f32, theme::BURNT_IRON_BORDER),
+                egui::StrokeKind::Inside,
+            );
 
             let center_screen = rect.center() + state.pan_offset;
             let (node_count, total_reachable, truncated) = state
@@ -514,7 +524,11 @@ pub fn show(
                     let pu = center_screen + Vec2::new(nu.x, nu.y) * state.zoom;
                     let pv = center_screen + Vec2::new(nv.x, nv.y) * state.zoom;
                     let on_route = consecutive_edges.contains(&(nu.name.clone(), nv.name.clone()));
-                    let col = if on_route { theme::ROUTE_PURPLE } else { theme::HUD_CYAN };
+                    let col = if on_route {
+                        theme::ROUTE_PURPLE
+                    } else {
+                        theme::HUD_CYAN
+                    };
                     painter.line_segment([pu, pv], Stroke::new(2.0_f32, col));
                 }
 
@@ -534,11 +548,23 @@ pub fn show(
                         painter.circle_stroke(pos, radius + 5.0, Stroke::new(1.8_f32, tcol));
                     }
                     if is_center {
-                        painter.circle_stroke(pos, radius + 3.5, Stroke::new(2.2_f32, Color32::from_rgb(0xFA, 0xCC, 0x15)));
+                        painter.circle_stroke(
+                            pos,
+                            radius + 3.5,
+                            Stroke::new(2.2_f32, Color32::from_rgb(0xFA, 0xCC, 0x15)),
+                        );
                     } else if is_dest {
-                        painter.circle_stroke(pos, radius + 3.5, Stroke::new(2.2_f32, Color32::WHITE));
+                        painter.circle_stroke(
+                            pos,
+                            radius + 3.5,
+                            Stroke::new(2.2_f32, Color32::WHITE),
+                        );
                     } else if is_waypoint {
-                        painter.circle_stroke(pos, radius + 3.0, Stroke::new(1.8_f32, theme::ROUTE_PURPLE));
+                        painter.circle_stroke(
+                            pos,
+                            radius + 3.0,
+                            Stroke::new(1.8_f32, theme::ROUTE_PURPLE),
+                        );
                     }
                     painter.circle_filled(pos, radius, theme::security_color(node.security));
                     let lbl_col = threat
@@ -552,12 +578,11 @@ pub fn show(
                         lbl_col,
                     );
 
-                    if response.clicked() {
-                        if let Some(pointer) = response.interact_pointer_pos() {
-                            if pointer.distance(pos) <= radius + 8.0 {
-                                clicked_system = Some(node.name.clone());
-                            }
-                        }
+                    if response.clicked()
+                        && let Some(pointer) = response.interact_pointer_pos()
+                        && pointer.distance(pos) <= radius + 8.0
+                    {
+                        clicked_system = Some(node.name.clone());
                     }
                 }
 

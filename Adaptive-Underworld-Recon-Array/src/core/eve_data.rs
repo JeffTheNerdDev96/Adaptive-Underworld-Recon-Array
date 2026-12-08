@@ -16,6 +16,8 @@
 // Embedded at compile time via `include_str!` so the compiled binary is 100%
 // self-contained and works from any working directory without external files.
 
+//! Embedded offline EVE Online static data (ships, modules, wormholes, market baselines, and PI schemas) with fast case-insensitive lookup indexes.
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -319,11 +321,17 @@ impl EveData {
             })
         }
         let ships: ShipsDataset = parse("data/ships.json", include_str!("../../data/ships.json"));
-        let modules: ModulesDataset = parse("data/modules.json", include_str!("../../data/modules.json"));
-        let market: MarketDataset = parse("data/market.json", include_str!("../../data/market.json"));
+        let modules: ModulesDataset =
+            parse("data/modules.json", include_str!("../../data/modules.json"));
+        let market: MarketDataset =
+            parse("data/market.json", include_str!("../../data/market.json"));
         let pi: PiDataset = parse("data/pi.json", include_str!("../../data/pi.json"));
-        let wormhole: WormholeDataset = parse("data/wormhole.json", include_str!("../../data/wormhole.json"));
-        let map_raw: EveMapRaw = parse("data/eve_map.json", include_str!("../../data/eve_map.json"));
+        let wormhole: WormholeDataset = parse(
+            "data/wormhole.json",
+            include_str!("../../data/wormhole.json"),
+        );
+        let map_raw: EveMapRaw =
+            parse("data/eve_map.json", include_str!("../../data/eve_map.json"));
 
         let mut ship_lower_index = HashMap::with_capacity(ships.ship_database.len());
         let mut sorted_ship_names_desc: Vec<String> = Vec::with_capacity(ships.ship_database.len());
@@ -331,7 +339,7 @@ impl EveData {
             ship_lower_index.insert(name.to_lowercase(), name.clone());
             sorted_ship_names_desc.push(name.clone());
         }
-        sorted_ship_names_desc.sort_by(|a, b| b.len().cmp(&a.len()));
+        sorted_ship_names_desc.sort_by_key(|a| std::cmp::Reverse(a.len()));
 
         let mut ship_profile_lower_index = HashMap::with_capacity(ships.exact_ship_profiles.len());
         for name in ships.exact_ship_profiles.keys() {
@@ -403,7 +411,11 @@ impl EveData {
         }
         let lower = q.to_lowercase();
         if let Some(canon) = self.ship_lower_index.get(&lower) {
-            return self.ships.ship_database.get(canon).map(|info| (canon.as_str(), info));
+            return self
+                .ships
+                .ship_database
+                .get(canon)
+                .map(|info| (canon.as_str(), info));
         }
         None
     }
@@ -461,25 +473,26 @@ impl EveData {
             return None;
         }
         let lower = q.to_lowercase();
-        let (is_compressed, base_query) = if let Some(rest) = lower.strip_prefix("batch compressed ") {
-            (true, rest.trim())
-        } else if let Some(rest) = lower.strip_prefix("compressed ") {
-            (true, rest.trim())
-        } else {
-            (false, lower.as_str())
-        };
+        let (is_compressed, base_query) =
+            if let Some(rest) = lower.strip_prefix("batch compressed ") {
+                (true, rest.trim())
+            } else if let Some(rest) = lower.strip_prefix("compressed ") {
+                (true, rest.trim())
+            } else {
+                (false, lower.as_str())
+            };
 
         // 1. Exact match on full name (e.g. if compressed variant is explicitly in table)
-        if let Some(canon) = self.ore_lower_index.get(&lower) {
-            if let Some(yields) = self.market.ore_reprocessing_table.get(canon) {
-                return Some((canon.as_str(), yields, is_compressed));
-            }
+        if let Some(canon) = self.ore_lower_index.get(&lower)
+            && let Some(yields) = self.market.ore_reprocessing_table.get(canon)
+        {
+            return Some((canon.as_str(), yields, is_compressed));
         }
         // 2. Exact match on stripped base name (e.g. "Concentrated Veldspar")
-        if let Some(canon) = self.ore_lower_index.get(base_query) {
-            if let Some(yields) = self.market.ore_reprocessing_table.get(canon) {
-                return Some((canon.as_str(), yields, is_compressed));
-            }
+        if let Some(canon) = self.ore_lower_index.get(base_query)
+            && let Some(yields) = self.market.ore_reprocessing_table.get(canon)
+        {
+            return Some((canon.as_str(), yields, is_compressed));
         }
         // 3. Longest substring match (longest ore name first so variants beat base ore)
         let mut candidates: Vec<&String> = self
@@ -488,11 +501,11 @@ impl EveData {
             .filter(|(k, _)| base_query.contains(k.as_str()) || k.contains(base_query))
             .map(|(_, canon)| canon)
             .collect();
-        candidates.sort_by(|a, b| b.len().cmp(&a.len()));
-        if let Some(canon) = candidates.first() {
-            if let Some(yields) = self.market.ore_reprocessing_table.get(*canon) {
-                return Some((canon.as_str(), yields, is_compressed));
-            }
+        candidates.sort_by_key(|a| std::cmp::Reverse(a.len()));
+        if let Some(canon) = candidates.first()
+            && let Some(yields) = self.market.ore_reprocessing_table.get(*canon)
+        {
+            return Some((canon.as_str(), yields, is_compressed));
         }
         None
     }
@@ -535,7 +548,11 @@ impl EveData {
         let cat = category_hint.unwrap_or("").to_ascii_lowercase();
 
         // 1. Minerals (0.01 m³)
-        if self.market.mineral_prices.keys().any(|m| m.eq_ignore_ascii_case(name.trim()))
+        if self
+            .market
+            .mineral_prices
+            .keys()
+            .any(|m| m.eq_ignore_ascii_case(name.trim()))
             || cat.contains("mineral")
         {
             return 0.01;
@@ -571,17 +588,29 @@ impl EveData {
         // 3. Ship hulls (packaged m³ by ship class)
         if let Some((_, ship)) = self.lookup_ship(name) {
             let cls = ship.ship_class.to_ascii_lowercase();
-            return if cls.contains("titan") || cls.contains("supercarrier") || cls.contains("dreadnought") || cls.contains("carrier") || cls.contains("force auxiliary") {
+            return if cls.contains("titan")
+                || cls.contains("supercarrier")
+                || cls.contains("dreadnought")
+                || cls.contains("carrier")
+                || cls.contains("force auxiliary")
+                || cls.contains("freighter")
+            {
                 1_000_000.0
-            } else if cls.contains("freighter") {
-                1_000_000.0
-            } else if cls.contains("battleship") || cls.contains("marauder") || cls.contains("black ops") {
+            } else if cls.contains("battleship")
+                || cls.contains("marauder")
+                || cls.contains("black ops")
+            {
                 50_000.0
-            } else if cls.contains("industrial") || cls.contains("transport") || cls.contains("barge") || cls.contains("exhumer") {
+            } else if cls.contains("industrial")
+                || cls.contains("transport")
+                || cls.contains("barge")
+                || cls.contains("exhumer")
+            {
                 20_000.0
             } else if cls.contains("battlecruiser") || cls.contains("command ship") {
                 15_000.0
-            } else if cls.contains("cruiser") || cls.contains("recon") || cls.contains("logistics") {
+            } else if cls.contains("cruiser") || cls.contains("recon") || cls.contains("logistics")
+            {
                 10_000.0
             } else if cls.contains("destroyer") || cls.contains("interdictor") {
                 5_000.0
@@ -605,16 +634,35 @@ impl EveData {
         }
 
         // 5. Category / keyword heuristics (salvage, ammo, missiles, drones, modules)
-        if cat.contains("salvage") || low.contains("salvage") || low.contains("wrecked") || low.contains("melted") || low.contains("burned") {
+        if cat.contains("salvage")
+            || low.contains("salvage")
+            || low.contains("wrecked")
+            || low.contains("melted")
+            || low.contains("burned")
+        {
             return 0.01;
         }
-        if cat.contains("missile") || low.contains("missile") || low.contains("torpedo") || low.contains("rocket") {
+        if cat.contains("missile")
+            || low.contains("missile")
+            || low.contains("torpedo")
+            || low.contains("rocket")
+        {
             return 0.1;
         }
-        if cat.contains("charge") || cat.contains("ammo") || low.contains("ammo") || low.contains("charge") || low.contains("crystal") || low.contains("script") {
+        if cat.contains("charge")
+            || cat.contains("ammo")
+            || low.contains("ammo")
+            || low.contains("charge")
+            || low.contains("crystal")
+            || low.contains("script")
+        {
             return 0.05;
         }
-        if cat.contains("drone") || self.lookup_module(name).is_some() || low.contains(" ii") || low.contains(" i") {
+        if cat.contains("drone")
+            || self.lookup_module(name).is_some()
+            || low.contains(" ii")
+            || low.contains(" i")
+        {
             return 5.0;
         }
         1.0
@@ -623,11 +671,38 @@ impl EveData {
     /// Optional tier-based fallback price estimate for items absent from the offline SDE price index.
     pub fn estimate_tier_fallback_price(name: &str) -> f64 {
         let low = name.to_ascii_lowercase();
-        if low.contains("estamel") || low.contains("tobias") || low.contains("chelm") || low.contains("cormack") || low.contains("hakim") || low.contains("setele") || low.contains("draclira") || low.contains("ahremen") || low.contains("officer") {
+        if low.contains("estamel")
+            || low.contains("tobias")
+            || low.contains("chelm")
+            || low.contains("cormack")
+            || low.contains("hakim")
+            || low.contains("setele")
+            || low.contains("draclira")
+            || low.contains("ahremen")
+            || low.contains("officer")
+        {
             2_500_000_000.0
-        } else if low.contains("a-type") || low.contains("b-type") || low.contains("c-type") || low.contains("x-type") || low.contains("gisti") || low.contains("pithi") || low.contains("corpi") || low.contains("centi") || low.contains("coreli") {
+        } else if low.contains("a-type")
+            || low.contains("b-type")
+            || low.contains("c-type")
+            || low.contains("x-type")
+            || low.contains("gisti")
+            || low.contains("pithi")
+            || low.contains("corpi")
+            || low.contains("centi")
+            || low.contains("coreli")
+        {
             180_000_000.0
-        } else if low.contains("federation navy") || low.contains("caldari navy") || low.contains("imperial navy") || low.contains("republic fleet") || low.contains("domination") || low.contains("dread guristas") || low.contains("dark blood") || low.contains("shadow serpentis") || low.contains("true sansha") {
+        } else if low.contains("federation navy")
+            || low.contains("caldari navy")
+            || low.contains("imperial navy")
+            || low.contains("republic fleet")
+            || low.contains("domination")
+            || low.contains("dread guristas")
+            || low.contains("dark blood")
+            || low.contains("shadow serpentis")
+            || low.contains("true sansha")
+        {
             45_000_000.0
         } else if low.ends_with(" ii") {
             2_500_000.0

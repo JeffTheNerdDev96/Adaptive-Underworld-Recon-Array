@@ -29,7 +29,11 @@ fn damage_bar_row(ui: &mut egui::Ui, label: &str, pct: f32, col: Color32) {
                 ui.label(RichText::new(label).color(col).strong().small());
             });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(RichText::new(format!("{:.1}%", pct * 100.0)).color(theme::BONE_WHITE).small());
+            ui.label(
+                RichText::new(format!("{:.1}%", pct * 100.0))
+                    .color(theme::BONE_WHITE)
+                    .small(),
+            );
         });
     });
     ui.add(ProgressBar::new(pct).desired_height(5.0).fill(col));
@@ -76,7 +80,10 @@ fn draw_dps_sparkline(ui: &mut egui::Ui, in_series: &[f32], out_series: &[f32]) 
     painter.text(
         Pos2::new(rect.min.x + 6.0, rect.min.y + 8.0),
         egui::Align2::LEFT_TOP,
-        format!("60s DPS Sparkline (Peak {:.0} DPS) — Red: IN | Green: OUT", max_val),
+        format!(
+            "60s DPS Sparkline (Peak {:.0} DPS) — Red: IN | Green: OUT",
+            max_val
+        ),
         egui::FontId::proportional(10.0),
         theme::BONE_MUTED,
     );
@@ -148,8 +155,8 @@ pub fn show(ui: &mut egui::Ui, state: &mut CombatTabState, combat: &mut CombatSe
                     combat.clear();
                     state.export_status.clear();
                 }
-                if ui.add(theme::slate_button("Export CSV")).clicked() {
-                    if let Some(path) = rfd::FileDialog::new()
+                if ui.add(theme::slate_button("Export CSV")).clicked()
+                    && let Some(path) = rfd::FileDialog::new()
                         .add_filter("CSV", &["csv"])
                         .set_file_name("aura_combat_session.csv")
                         .save_file()
@@ -159,7 +166,6 @@ pub fn show(ui: &mut egui::Ui, state: &mut CombatTabState, combat: &mut CombatSe
                             state.export_status = format!("Saved {}", path.display());
                         }
                     }
-                }
                 if ui.add(theme::slate_button("SIMULATE")).clicked() {
                     let demo = "[ 2026.11.30 12:00:01 ] (combat) 412 from HostilePilot [Sabre] - 200mm AutoCannon II - Hits\n\
                                 [ 2026.11.30 12:00:02 ] (combat) 285 to You - AngelScout [Dramiel] - Heavy Pulse Laser II - EM - Penetrates\n\
@@ -222,7 +228,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut CombatTabState, combat: &mut CombatSe
                                 ui.end_row();
                                 for a in &m.top_attackers {
                                     ui.label(RichText::new(&a.attacker).small());
-                                    ui.label(RichText::new(&a.ship).color(theme::HUD_AMBER).small());
+                                    ui.label(
+                                        RichText::new(&a.ship).color(theme::HUD_AMBER).small(),
+                                    );
                                     ui.label(RichText::new(a.total_dmg.to_string()).small());
                                     ui.label(
                                         RichText::new(format!("{:.0}", a.dps_60s))
@@ -266,7 +274,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut CombatTabState, combat: &mut CombatSe
                                 ui.end_row();
                                 for row in &m.active_ewar_rows {
                                     ui.label(RichText::new(&row.attacker).small());
-                                    ui.label(RichText::new(&row.ship).color(theme::HUD_AMBER).small());
+                                    ui.label(
+                                        RichText::new(&row.ship).color(theme::HUD_AMBER).small(),
+                                    );
                                     ui.label(
                                         RichText::new(&row.ewar_type)
                                             .color(theme::CARTEL_ALERT)
@@ -274,7 +284,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut CombatTabState, combat: &mut CombatSe
                                             .small(),
                                     );
                                     ui.label(RichText::new(&row.intensity).small());
-                                    ui.label(RichText::new(format!("{}s", row.age_secs)).color(theme::BONE_MUTED).small());
+                                    ui.label(
+                                        RichText::new(format!("{}s", row.age_secs))
+                                            .color(theme::BONE_MUTED)
+                                            .small(),
+                                    );
                                     ui.end_row();
                                 }
                             });

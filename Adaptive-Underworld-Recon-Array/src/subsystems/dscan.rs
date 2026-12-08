@@ -8,6 +8,8 @@
 // Directional Scanner (D-Scan) Parser, Tactical Object Detector, Range Bracket
 // Categorizer, 5-Tier Threat Verdict & Snapshot Diffing Engine (100% Pure Rust).
 
+//! Directional Scanner (D-Scan) parser, 20-pattern tactical object detector, 5-tier threat verdict classifier, and snapshot baseline differ.
+
 use crate::core::eve_data::eve_data;
 use crate::core::input_safety::{parse_float_safe, parse_int_eu_safe};
 use regex::Regex;
@@ -115,13 +117,15 @@ static DSCAN_RE: OnceLock<DScanRegexes> = OnceLock::new();
 
 fn re() -> &'static DScanRegexes {
     DSCAN_RE.get_or_init(|| DScanRegexes {
-        qty_prefix: Regex::new(r"^(\d{1,3})\s*[xX*]\s*(.+)$").unwrap(),
-        qty_bare_prefix: Regex::new(r"^(\d{1,3})\s+(.+)$").unwrap(),
-        qty_suffix: Regex::new(r"^(.*?)\s+[xX*]\s*(\d{1,3})$").unwrap(),
-        dist_au: Regex::new(r"(?i)([\d,.\s\u{00a0}\u{202f}]+?)\s*au\b").unwrap(),
-        dist_km: Regex::new(r"(?i)([\d,.\s\u{00a0}\u{202f}]+?)\s*km\b").unwrap(),
-        dist_m: Regex::new(r"(?i)([\d,.\s\u{00a0}\u{202f}]+?)\s*m\b").unwrap(),
-        seg_split: Regex::new(r"[,;|]+").unwrap(),
+        qty_prefix: Regex::new(r"^(\d{1,3})\s*[xX*]\s*(.+)$").expect("valid static regex"),
+        qty_bare_prefix: Regex::new(r"^(\d{1,3})\s+(.+)$").expect("valid static regex"),
+        qty_suffix: Regex::new(r"^(.*?)\s+[xX*]\s*(\d{1,3})$").expect("valid static regex"),
+        dist_au: Regex::new(r"(?i)([\d,.\s\u{00a0}\u{202f}]+?)\s*au\b")
+            .expect("valid static regex"),
+        dist_km: Regex::new(r"(?i)([\d,.\s\u{00a0}\u{202f}]+?)\s*km\b")
+            .expect("valid static regex"),
+        dist_m: Regex::new(r"(?i)([\d,.\s\u{00a0}\u{202f}]+?)\s*m\b").expect("valid static regex"),
+        seg_split: Regex::new(r"[,;|]+").expect("valid static regex"),
     })
 }
 
@@ -156,8 +160,6 @@ pub fn format_distance_au(au: Option<f64>) -> String {
     let km = v * AU_KM;
     if km < 1.0 {
         format!("{:.0} m", km * 1000.0)
-    } else if km < 10_000.0 {
-        format!("{:.0} km", km)
     } else if v < 0.1 {
         format!("{:.0} km", km)
     } else {
@@ -222,9 +224,16 @@ fn class_threat_label(ship_class: &str) -> &'static str {
         "EWAR / CYNO"
     } else if c.contains("logistics") {
         "LOGISTICS"
-    } else if c.contains("interdictor") || c.contains("heavy interdiction") || c.contains("interceptor") {
+    } else if c.contains("interdictor")
+        || c.contains("heavy interdiction")
+        || c.contains("interceptor")
+    {
         "TACKLE / BUBBLE"
-    } else if c.contains("strategic cruiser") || c.contains("battleship") || c.contains("marauder") || c.contains("black ops") {
+    } else if c.contains("strategic cruiser")
+        || c.contains("battleship")
+        || c.contains("marauder")
+        || c.contains("black ops")
+    {
         "HEAVY COMBAT"
     } else if c.contains("covert") || c.contains("stealth bomber") {
         "COVERT / CLOAKY"
@@ -238,9 +247,7 @@ pub fn parse_dscan(raw_text: &str) -> DScanAnalysis {
     let rx = re();
     let mut analysis = DScanAnalysis::default();
     let mut by_class: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
-    let mut has_capital = false;
-    let mut has_high_combat_or_tackle = false;
-    let mut has_ewar_or_logi = false;
+    let mut threat_flags = DScanThreatFlags::default();
 
     for line in raw_text.lines() {
         let trimmed = line.trim();
@@ -266,7 +273,10 @@ pub fn parse_dscan(raw_text: &str) -> DScanAnalysis {
                 let low_type = type_col.to_ascii_lowercase();
                 for &(needle, label) in TACTICAL_OBJECT_PATTERNS {
                     if low_type.contains(needle) {
-                        *analysis.tactical_objects.entry(label.to_string()).or_insert(0) += 1;
+                        *analysis
+                            .tactical_objects
+                            .entry(label.to_string())
+                            .or_insert(0) += 1;
                         is_tactical_object = true;
                         break;
                     }
@@ -276,10 +286,9 @@ pub fn parse_dscan(raw_text: &str) -> DScanAnalysis {
                     && !low_type.contains("wreck")
                     && low_type != "capsule"
                     && !type_col.chars().all(|c| c.is_ascii_digit())
+                    && let Some((canon, info)) = data.lookup_ship(type_col)
                 {
-                    if let Some((canon, info)) = data.lookup_ship(type_col) {
-                        found_ship = Some((canon, &info.ship_class, &info.threat));
-                    }
+                    found_ship = Some((canon, &info.ship_class, &info.threat));
                 }
             } else {
                 // 2-column tab row: inspect columns without a separate Type column
@@ -301,21 +310,24 @@ pub fn parse_dscan(raw_text: &str) -> DScanAnalysis {
                 record_ship(
                     &mut analysis,
                     &mut by_class,
-                    name,
-                    class,
-                    threat,
-                    1,
-                    dist_au,
-                    on_grid,
-                    &mut has_capital,
-                    &mut has_high_combat_or_tackle,
-                    &mut has_ewar_or_logi,
+                    &ShipRecordEntry {
+                        name,
+                        class,
+                        threat,
+                        qty: 1,
+                        dist_au,
+                        on_grid,
+                    },
+                    &mut threat_flags,
                 );
             } else {
                 let low = trimmed.to_ascii_lowercase();
                 for &(needle, label) in TACTICAL_OBJECT_PATTERNS {
                     if low.contains(needle) {
-                        *analysis.tactical_objects.entry(label.to_string()).or_insert(0) += 1;
+                        *analysis
+                            .tactical_objects
+                            .entry(label.to_string())
+                            .or_insert(0) += 1;
                         break;
                     }
                 }
@@ -359,21 +371,24 @@ pub fn parse_dscan(raw_text: &str) -> DScanAnalysis {
                 record_ship(
                     &mut analysis,
                     &mut by_class,
-                    name,
-                    class,
-                    threat,
-                    qty,
-                    dist_au,
-                    on_grid,
-                    &mut has_capital,
-                    &mut has_high_combat_or_tackle,
-                    &mut has_ewar_or_logi,
+                    &ShipRecordEntry {
+                        name,
+                        class,
+                        threat,
+                        qty,
+                        dist_au,
+                        on_grid,
+                    },
+                    &mut threat_flags,
                 );
             } else {
                 let low = s.to_ascii_lowercase();
                 for &(needle, label) in TACTICAL_OBJECT_PATTERNS {
                     if low.contains(needle) {
-                        *analysis.tactical_objects.entry(label.to_string()).or_insert(0) += 1;
+                        *analysis
+                            .tactical_objects
+                            .entry(label.to_string())
+                            .or_insert(0) += 1;
                         break;
                     }
                 }
@@ -384,11 +399,14 @@ pub fn parse_dscan(raw_text: &str) -> DScanAnalysis {
     // Compute 5-tier overall threat verdict
     analysis.threat_verdict = if analysis.total_ships == 0 {
         DScanThreatVerdict::Clear
-    } else if has_capital || analysis.total_ships >= 35 {
+    } else if threat_flags.has_capital || analysis.total_ships >= 35 {
         DScanThreatVerdict::Critical
-    } else if has_high_combat_or_tackle || analysis.on_grid_count >= 5 || analysis.total_ships >= 15 {
+    } else if threat_flags.has_high_combat_or_tackle
+        || analysis.on_grid_count >= 5
+        || analysis.total_ships >= 15
+    {
         DScanThreatVerdict::Red
-    } else if has_ewar_or_logi || analysis.total_ships >= 5 {
+    } else if threat_flags.has_ewar_or_logi || analysis.total_ships >= 5 {
         DScanThreatVerdict::Amber
     } else {
         DScanThreatVerdict::Yellow
@@ -420,26 +438,42 @@ pub fn parse_dscan(raw_text: &str) -> DScanAnalysis {
             }
         })
         .collect();
-    summaries.sort_by(|a, b| b.total_count.cmp(&a.total_count));
+    summaries.sort_by_key(|a| std::cmp::Reverse(a.total_count));
     analysis.class_summaries = summaries;
 
     analysis
 }
 
-#[allow(clippy::too_many_arguments)]
-fn record_ship(
-    analysis: &mut DScanAnalysis,
-    by_class: &mut BTreeMap<String, BTreeMap<String, usize>>,
-    name: &str,
-    class: &str,
-    threat: &str,
+struct ShipRecordEntry<'a> {
+    name: &'a str,
+    class: &'a str,
+    threat: &'a str,
     qty: usize,
     dist_au: Option<f64>,
     on_grid: bool,
-    has_capital: &mut bool,
-    has_high_combat_or_tackle: &mut bool,
-    has_ewar_or_logi: &mut bool,
+}
+
+#[derive(Default)]
+struct DScanThreatFlags {
+    has_capital: bool,
+    has_high_combat_or_tackle: bool,
+    has_ewar_or_logi: bool,
+}
+
+fn record_ship(
+    analysis: &mut DScanAnalysis,
+    by_class: &mut BTreeMap<String, BTreeMap<String, usize>>,
+    entry: &ShipRecordEntry<'_>,
+    flags: &mut DScanThreatFlags,
 ) {
+    let ShipRecordEntry {
+        name,
+        class,
+        threat,
+        qty,
+        dist_au,
+        on_grid,
+    } = *entry;
     analysis.total_ships += qty;
     if on_grid {
         analysis.on_grid_count += qty;
@@ -471,7 +505,7 @@ fn record_ship(
         || c_low.contains("carrier")
         || c_low.contains("force auxiliary")
     {
-        *has_capital = true;
+        flags.has_capital = true;
     } else if c_low.contains("interdictor")
         || c_low.contains("heavy interdiction")
         || c_low.contains("strategic cruiser")
@@ -479,9 +513,12 @@ fn record_ship(
         || c_low.contains("marauder")
         || c_low.contains("black ops")
     {
-        *has_high_combat_or_tackle = true;
-    } else if c_low.contains("recon") || c_low.contains("electronic attack") || c_low.contains("logistics") {
-        *has_ewar_or_logi = true;
+        flags.has_high_combat_or_tackle = true;
+    } else if c_low.contains("recon")
+        || c_low.contains("electronic attack")
+        || c_low.contains("logistics")
+    {
+        flags.has_ewar_or_logi = true;
     }
 
     *analysis.ship_counts.entry(name.to_string()).or_insert(0) += qty;
@@ -492,7 +529,10 @@ fn record_ship(
         .entry(name.to_string())
         .or_insert(0) += qty;
     if !threat.is_empty() {
-        *analysis.threat_counts.entry(threat.to_string()).or_insert(0) += qty;
+        *analysis
+            .threat_counts
+            .entry(threat.to_string())
+            .or_insert(0) += qty;
     }
 }
 
@@ -519,7 +559,9 @@ pub fn diff_snapshots(prev: &DScanAnalysis, curr: &DScanAnalysis) -> DScanSnapsh
             diff.removed.push((ship.clone(), p_qty - c_qty));
         }
     }
-    diff.added.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    diff.removed.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    diff.added
+        .sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    diff.removed
+        .sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     diff
 }

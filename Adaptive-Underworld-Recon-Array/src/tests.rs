@@ -7,19 +7,27 @@
 //
 // Unit and regression tests for core parsers and tactical subsystems.
 
+#![allow(clippy::unwrap_used)]
+
 use crate::core::eve_data::eve_data;
-use crate::core::input_safety::{parse_float_safe, parse_int_eu_safe, IncrementalLogDecoder};
-use crate::subsystems::combat::{parse_combat_line, CombatEvent, DamageType};
+use crate::core::input_safety::{IncrementalLogDecoder, parse_float_safe, parse_int_eu_safe};
+use crate::subsystems::combat::{CombatEvent, DamageType, parse_combat_line};
 use crate::subsystems::dscan::{diff_snapshots, parse_dscan};
-use crate::subsystems::fitting::{calculate_fit_stats, export_eft, parse_eft, stacking_penalty_factor};
+use crate::subsystems::fitting::{
+    calculate_fit_stats, export_eft, parse_eft, stacking_penalty_factor,
+};
 use crate::subsystems::fleet_comp::evaluate_matchup;
-use crate::subsystems::intel::{extract_channel_name, parse_intel_line, parse_location_line, ThreatLevel};
-use crate::subsystems::map::{eve_map, RouteMode};
-use crate::subsystems::utilities::{appraise_cargo, calculate_pi, calculate_reprocessing, parse_killmail};
+use crate::subsystems::intel::{
+    ThreatLevel, extract_channel_name, parse_intel_line, parse_location_line,
+};
+use crate::subsystems::map::{RouteMode, eve_map};
+use crate::subsystems::utilities::{
+    appraise_cargo, calculate_pi, calculate_reprocessing, parse_killmail,
+};
 use crate::subsystems::wormhole::WormholeChain;
 use crate::subsystems::xmpp_chat::{
-    classify_ping_urgency, contains_forbidden_xml_decl, extract_next_message_stanza,
-    is_authorized_roster_push, PingUrgency,
+    PingUrgency, classify_ping_urgency, contains_forbidden_xml_decl, extract_next_message_stanza,
+    is_authorized_roster_push,
 };
 use std::path::Path;
 
@@ -55,7 +63,11 @@ fn test_intel_channel_name_preserves_underscores_and_negative_ids() {
 #[test]
 fn test_intel_parser_multiword_and_eve_system_noise_filter() {
     // EVE System session notice must be ignored
-    let noise = parse_intel_line("[ 2026.11.28 12:00:00 ] EVE System > Channel changed to Local : Jita", "Local", "Jita");
+    let noise = parse_intel_line(
+        "[ 2026.11.28 12:00:00 ] EVE System > Channel changed to Local : Jita",
+        "Local",
+        "Jita",
+    );
     assert!(noise.is_none());
 
     // Multi-word solar system with cyno -> CRITICAL
@@ -85,7 +97,8 @@ fn test_combat_parser_hyphenated_names_and_ewar_direction() {
         other => panic!("expected DamageVolley, got {:?}", other),
     }
 
-    let out_ewar = "[ 2026.11.28 12:02:05 ] (combat) Warp scramble attempt from you to Hostile Pilot";
+    let out_ewar =
+        "[ 2026.11.28 12:02:05 ] (combat) Warp scramble attempt from you to Hostile Pilot";
     match parse_combat_line(out_ewar) {
         Some(CombatEvent::Ewar(e)) => {
             assert!(!e.is_incoming, "outgoing EWAR must not be marked incoming");
@@ -98,21 +111,32 @@ fn test_combat_parser_hyphenated_names_and_ewar_direction() {
 #[test]
 fn test_search_guards_and_compressed_enhanced_ore_reprocessing() {
     let data = eve_data();
-    assert!(data.lookup_module("   ").is_none(), "whitespace query must return None");
+    assert!(
+        data.lookup_module("   ").is_none(),
+        "whitespace query must return None"
+    );
 
     let base = calculate_reprocessing("Veldspar", 10_000, 100.0, 0.0).unwrap();
-    let enhanced = calculate_reprocessing("Compressed Concentrated Veldspar", 100, 100.0, 0.0).unwrap();
+    let enhanced =
+        calculate_reprocessing("Compressed Concentrated Veldspar", 100, 100.0, 0.0).unwrap();
     assert!(enhanced.ore_matched.contains("Concentrated Veldspar"));
-    assert!(enhanced.gross_isk > base.gross_isk, "Concentrated variant should yield more than base Veldspar");
+    assert!(
+        enhanced.gross_isk > base.gross_isk,
+        "Concentrated variant should yield more than base Veldspar"
+    );
 }
 
 #[test]
 fn test_dscan_and_fleet_composition_and_map_router() {
-    let scan1 = parse_dscan("11987\tPilot A\tSabre\t50 km\n22456\tPilot B\tSabre\t1.2 AU\n11985\tLogi\tBasilisk\t3.0 AU");
+    let scan1 = parse_dscan(
+        "11987\tPilot A\tSabre\t50 km\n22456\tPilot B\tSabre\t1.2 AU\n11985\tLogi\tBasilisk\t3.0 AU",
+    );
     assert_eq!(scan1.total_ships, 3);
     assert_eq!(scan1.on_grid_count, 1);
 
-    let scan2 = parse_dscan("11987\tPilot A\tSabre\t50 km\n11985\tLogi\tBasilisk\t3.0 AU\n17932\tBoss\tDramiel\t100 km");
+    let scan2 = parse_dscan(
+        "11987\tPilot A\tSabre\t50 km\n11985\tLogi\tBasilisk\t3.0 AU\n17932\tBoss\tDramiel\t100 km",
+    );
     let diff = diff_snapshots(&scan1, &scan2);
     assert_eq!(diff.added, vec![("Dramiel".to_string(), 1)]);
     assert_eq!(diff.removed, vec![("Sabre".to_string(), 1)]);
@@ -141,7 +165,10 @@ fn test_fitting_dogma_and_wormhole_and_utilities_and_xmpp() {
     assert!(export_eft(&fit).contains("[Dramiel, Test]"));
 
     let mut wh = WormholeChain::default();
-    let added = wh.ingest_probe_scanner(1, "ABC-123\tCosmic Signature\tWormhole\tUnstable Wormhole\t100.0%");
+    let added = wh.ingest_probe_scanner(
+        1,
+        "ABC-123\tCosmic Signature\tWormhole\tUnstable Wormhole\t100.0%",
+    );
     assert_eq!(added, 1);
 
     let val = appraise_cargo("Tritanium\t10000");
@@ -150,12 +177,26 @@ fn test_fitting_dogma_and_wormhole_and_utilities_and_xmpp() {
     let pi = calculate_pi("Water", 1000, 10.0);
     assert!(pi.poco_export_tax_isk > 0.0);
 
-    let km = parse_killmail("Victim: TestPilot\nDestroyed: Dramiel\nSystem: Jita\nDestroyed items:\nDamage Control II");
-    assert!(km.eft_export.contains("[Dramiel, TestPilot's Killmail Fit]"));
+    let km = parse_killmail(
+        "Victim: TestPilot\nDestroyed: Dramiel\nSystem: Jita\nDestroyed items:\nDamage Control II",
+    );
+    assert!(
+        km.eft_export
+            .contains("[Dramiel, TestPilot's Killmail Fit]")
+    );
 
-    assert_eq!(classify_ping_urgency("MAX DUDES CTA RED PEN NOW"), PingUrgency::Cta);
-    assert_eq!(classify_ping_urgency("Stratop armor timer in 30m"), PingUrgency::StratOp);
-    assert_eq!(classify_ping_urgency("Formup in staging, x up"), PingUrgency::Formup);
+    assert_eq!(
+        classify_ping_urgency("MAX DUDES CTA RED PEN NOW"),
+        PingUrgency::Cta
+    );
+    assert_eq!(
+        classify_ping_urgency("Stratop armor timer in 30m"),
+        PingUrgency::StratOp
+    );
+    assert_eq!(
+        classify_ping_urgency("Formup in staging, x up"),
+        PingUrgency::Formup
+    );
 }
 
 #[test]
@@ -175,7 +216,12 @@ fn test_v1_beta_hardening_utf8_numeric_intel_fitting_xmpp() {
     assert_eq!(parse_int_eu_safe("1.200"), Some(1200));
 
     // 3. Intel clear negation & hostile override + location anti-spoofing
-    let neg = parse_intel_line("[ 2026.11.29 12:00:00 ] Scout > Jita not clear", "Intel", "Jita").unwrap();
+    let neg = parse_intel_line(
+        "[ 2026.11.29 12:00:00 ] Scout > Jita not clear",
+        "Intel",
+        "Jita",
+    )
+    .unwrap();
     assert!(!neg.is_clear);
     let override_hostile = parse_intel_line(
         "[ 2026.11.29 12:00:05 ] Scout > Jita clear except Sabre on gate",
@@ -185,19 +231,25 @@ fn test_v1_beta_hardening_utf8_numeric_intel_fitting_xmpp() {
     .unwrap();
     assert!(!override_hostile.is_clear);
     assert!(
-        parse_location_line("[ 2026.11.29 12:00:10 ] TrollPilot > Channel changed to Local : Amarr").is_none(),
+        parse_location_line(
+            "[ 2026.11.29 12:00:10 ] TrollPilot > Channel changed to Local : Amarr"
+        )
+        .is_none(),
         "Player chat must not spoof pilot location"
     );
     assert_eq!(
-        parse_location_line("[ 2026.11.29 12:00:10 ] EVE System > Channel changed to Local : Amarr")
-            .map(|(s, _)| s),
+        parse_location_line(
+            "[ 2026.11.29 12:00:10 ] EVE System > Channel changed to Local : Amarr"
+        )
+        .map(|(s, _)| s),
         Some("Amarr".to_string())
     );
 
     // 4. Fitting: Dread Guristas Co-Processor (+11.5% CPU) & Wolf-Rayet weather EHP
     let base_fit = parse_eft("[Dramiel, Base]\n\nDamage Control II");
     let base_stats = calculate_fit_stats(&base_fit);
-    let coproc_fit = parse_eft("[Dramiel, CoProc]\n\nDamage Control II\nDread Guristas Co-Processor");
+    let coproc_fit =
+        parse_eft("[Dramiel, CoProc]\n\nDamage Control II\nDread Guristas Co-Processor");
     let coproc_stats = calculate_fit_stats(&coproc_fit);
     assert!(coproc_stats.cpu_max > base_stats.cpu_max * 1.10);
 
@@ -208,13 +260,22 @@ fn test_v1_beta_hardening_utf8_numeric_intel_fitting_xmpp() {
     assert!(wr_stats.armor_ehp > base_stats.armor_ehp);
 
     // 5. XMPP: DOCTYPE rejection, nested <message> (Carbons/MAM), RFC 6121 roster push validation
-    assert!(contains_forbidden_xml_decl("<!DOCTYPE foo [<!ENTITY xxe SYSTEM 'file:///etc/passwd'>]>"));
+    assert!(contains_forbidden_xml_decl(
+        "<!DOCTYPE foo [<!ENTITY xxe SYSTEM 'file:///etc/passwd'>]>"
+    ));
     let mut buf = "<message from='a@b'><received xmlns='urn:xmpp:carbons:2'><forwarded><message from='c@d'><body>Inner</body></message></forwarded></received></message>".to_string();
-    let extracted = extract_next_message_stanza(&mut buf).expect("should extract full nested message");
+    let extracted =
+        extract_next_message_stanza(&mut buf).expect("should extract full nested message");
     assert!(extracted.ends_with("</received></message>"));
     assert!(buf.is_empty());
-    assert!(is_authorized_roster_push("<iq type='set' id='1'><query xmlns='jabber:iq:roster'/></iq>", "me@alliance.org"));
-    assert!(!is_authorized_roster_push("<iq type='set' from='evil@attacker.org' id='2'><query xmlns='jabber:iq:roster'/></iq>", "me@alliance.org"));
+    assert!(is_authorized_roster_push(
+        "<iq type='set' id='1'><query xmlns='jabber:iq:roster'/></iq>",
+        "me@alliance.org"
+    ));
+    assert!(!is_authorized_roster_push(
+        "<iq type='set' from='evil@attacker.org' id='2'><query xmlns='jabber:iq:roster'/></iq>",
+        "me@alliance.org"
+    ));
 }
 
 #[test]
@@ -253,10 +314,19 @@ fn test_real_sde_dogma_engine_accuracy() {
         "[Drake, 2 BCS]\n\nBallistic Control System II\nBallistic Control System II\n\n[Empty Med slot]\n\nHeavy Missile Launcher II, Scourge Fury Heavy Missile",
     ));
     let gain1 = one_bcs.missile_dps / base_drake.missile_dps;
-    assert!((gain1 - (1.10 / 0.895)).abs() < 0.005, "1st BCS II DPS gain mismatch: {}", gain1);
+    assert!(
+        (gain1 - (1.10 / 0.895)).abs() < 0.005,
+        "1st BCS II DPS gain mismatch: {}",
+        gain1
+    );
     let gain2 = two_bcs.missile_dps / one_bcs.missile_dps;
-    let exp2 = (1.0 + 0.10 * stacking_penalty_factor(2)) / (1.0 - 0.105 * stacking_penalty_factor(2));
-    assert!((gain2 - exp2).abs() < 0.005, "2nd BCS II stacking penalty mismatch: {}", gain2);
+    let exp2 =
+        (1.0 + 0.10 * stacking_penalty_factor(2)) / (1.0 - 0.105 * stacking_penalty_factor(2));
+    assert!(
+        (gain2 - exp2).abs() < 0.005,
+        "2nd BCS II stacking penalty mismatch: {}",
+        gain2
+    );
     assert!((base_drake.shield_resists.em - 0.20).abs() < 0.002);
     assert!((base_drake.shield_resists.kinetic - 0.52).abs() < 0.002);
 
@@ -286,13 +356,25 @@ fn test_real_sde_dogma_engine_accuracy() {
     let bad_rig = calculate_fit_stats(&parse_eft(
         "[Rifter, BadRig]\n\nDamage Control II\nDamage Control II\n\n[Empty Med slot]\n\n[Empty High slot]\n\nLarge Core Defense Field Extender II",
     ));
-    assert!(bad_rig.warnings.iter().any(|w| w.contains("Rig size mismatch")));
-    assert!(bad_rig.warnings.iter().any(|w| w.contains("Damage Control")));
+    assert!(
+        bad_rig
+            .warnings
+            .iter()
+            .any(|w| w.contains("Rig size mismatch"))
+    );
+    assert!(
+        bad_rig
+            .warnings
+            .iter()
+            .any(|w| w.contains("Damage Control"))
+    );
 }
 
 #[test]
 fn test_fitting_slot_and_hardpoint_limits() {
-    use crate::subsystems::fitting::{calculate_fit_stats, parse_eft, validate_module_addition, FittedModule};
+    use crate::subsystems::fitting::{
+        FittedModule, calculate_fit_stats, parse_eft, validate_module_addition,
+    };
 
     // Cynabal: 5 High, 5 Med, 5 Low, 3 Rig, 0 Sub, 4 Turrets, 0 Launchers
     let mut fit = parse_eft(
@@ -308,11 +390,20 @@ fn test_fitting_slot_and_hardpoint_limits() {
 
     // 4/4 Turrets fitted, 4/5 High slots -> 5th turret must be blocked by Turret hardpoint limit
     let err_turret = validate_module_addition(&fit, &stats, "425mm AutoCannon II").unwrap_err();
-    assert!(err_turret.contains("Turret hardpoints"), "Unexpected error: {}", err_turret);
+    assert!(
+        err_turret.contains("Turret hardpoints"),
+        "Unexpected error: {}",
+        err_turret
+    );
 
     // 0/0 Launchers on Cynabal -> fitting a launcher must be blocked by Launcher hardpoints
-    let err_no_launcher = validate_module_addition(&fit, &stats, "Heavy Assault Missile Launcher II").unwrap_err();
-    assert!(err_no_launcher.contains("no Launcher hardpoints"), "Unexpected error: {}", err_no_launcher);
+    let err_no_launcher =
+        validate_module_addition(&fit, &stats, "Heavy Assault Missile Launcher II").unwrap_err();
+    assert!(
+        err_no_launcher.contains("no Launcher hardpoints"),
+        "Unexpected error: {}",
+        err_no_launcher
+    );
 
     // Utility high fits in the 5th high slot
     assert_eq!(
@@ -333,24 +424,49 @@ fn test_fitting_slot_and_hardpoint_limits() {
     assert_eq!(fit.high_slots.len(), 5);
 
     // 5/5 High slots -> any additional High module must alert no more High slots
-    let err_high = validate_module_addition(&fit, &stats_full, "Medium Energy Neutralizer II").unwrap_err();
-    assert!(err_high.contains("No more High slots available"), "Unexpected error: {}", err_high);
+    let err_high =
+        validate_module_addition(&fit, &stats_full, "Medium Energy Neutralizer II").unwrap_err();
+    assert!(
+        err_high.contains("No more High slots available"),
+        "Unexpected error: {}",
+        err_high
+    );
 
     // 5/5 Med slots -> additional Med module blocked
     let err_med = validate_module_addition(&fit, &stats_full, "Warp Scrambler II").unwrap_err();
-    assert!(err_med.contains("No more Med slots available"), "Unexpected error: {}", err_med);
+    assert!(
+        err_med.contains("No more Med slots available"),
+        "Unexpected error: {}",
+        err_med
+    );
 
     // 5/5 Low slots -> additional Low module blocked
     let err_low = validate_module_addition(&fit, &stats_full, "Tracking Enhancer II").unwrap_err();
-    assert!(err_low.contains("No more Low slots available"), "Unexpected error: {}", err_low);
+    assert!(
+        err_low.contains("No more Low slots available"),
+        "Unexpected error: {}",
+        err_low
+    );
 
     // 3/3 Rig slots -> additional Rig blocked
-    let err_rig = validate_module_addition(&fit, &stats_full, "Medium Core Defense Field Extender I").unwrap_err();
-    assert!(err_rig.contains("No more Rig slots available"), "Unexpected error: {}", err_rig);
+    let err_rig =
+        validate_module_addition(&fit, &stats_full, "Medium Core Defense Field Extender I")
+            .unwrap_err();
+    assert!(
+        err_rig.contains("No more Rig slots available"),
+        "Unexpected error: {}",
+        err_rig
+    );
 
     // 0/0 Subsystem slots on non-T3C hull -> Subsystem blocked
-    let err_sub = validate_module_addition(&fit, &stats_full, "Tengu Core - Augmented Graviton Reactor").unwrap_err();
-    assert!(err_sub.contains("No Subsystem slots available"), "Unexpected error: {}", err_sub);
+    let err_sub =
+        validate_module_addition(&fit, &stats_full, "Tengu Core - Augmented Graviton Reactor")
+            .unwrap_err();
+    assert!(
+        err_sub.contains("No Subsystem slots available"),
+        "Unexpected error: {}",
+        err_sub
+    );
 
     // Drake: 7 High, 6 Launchers, 0 Turrets -> 7th launcher blocked by Launcher hardpoints, turret blocked by 0/0 Turrets
     let drake = parse_eft(
@@ -360,24 +476,46 @@ fn test_fitting_slot_and_hardpoint_limits() {
     assert_eq!(drake_stats.high_slots_max, 7);
     assert_eq!(drake_stats.launchers_max, 6);
     assert_eq!(drake_stats.turrets_max, 0);
-    let err_launcher = validate_module_addition(&drake, &drake_stats, "Heavy Missile Launcher II").unwrap_err();
-    assert!(err_launcher.contains("Launcher hardpoints"), "Unexpected error: {}", err_launcher);
-    let err_no_turret = validate_module_addition(&drake, &drake_stats, "425mm AutoCannon II").unwrap_err();
-    assert!(err_no_turret.contains("no Turret hardpoints"), "Unexpected error: {}", err_no_turret);
+    let err_launcher =
+        validate_module_addition(&drake, &drake_stats, "Heavy Missile Launcher II").unwrap_err();
+    assert!(
+        err_launcher.contains("Launcher hardpoints"),
+        "Unexpected error: {}",
+        err_launcher
+    );
+    let err_no_turret =
+        validate_module_addition(&drake, &drake_stats, "425mm AutoCannon II").unwrap_err();
+    assert!(
+        err_no_turret.contains("no Turret hardpoints"),
+        "Unexpected error: {}",
+        err_no_turret
+    );
 }
 
 #[test]
 fn test_mumble_pure_rust_opus_audio_framing_and_resampler() {
     use crate::subsystems::voip_mumble::{
-        decode_mumble_opus_packet, encode_mumble_opus_packet, mumble_varint_decode, mumble_varint_encode,
-        resolve_channel_path, split_channel_path, LinearResampler, MumbleChannel, OPUS_FRAME_SAMPLES,
-        OPUS_SAMPLE_RATE,
+        LinearResampler, MumbleChannel, OPUS_FRAME_SAMPLES, OPUS_SAMPLE_RATE,
+        decode_mumble_opus_packet, encode_mumble_opus_packet, mumble_varint_decode,
+        mumble_varint_encode, resolve_channel_path, split_channel_path,
     };
     use rusty_opus::{Application, OpusDecoder, OpusEncoder};
     use std::collections::BTreeMap;
 
     // 1. Mumble varint roundtrip across 7/14/21/28/32/64-bit boundaries
-    for &val in &[0u64, 1, 127, 128, 16_383, 16_384, 2_097_151, 2_097_152, 0x0FFF_FFFF, 0x1000_0000, 0x1_2345_6789] {
+    for &val in &[
+        0u64,
+        1,
+        127,
+        128,
+        16_383,
+        16_384,
+        2_097_151,
+        2_097_152,
+        0x0FFF_FFFF,
+        0x1000_0000,
+        0x1_2345_6789,
+    ] {
         let mut buf = Vec::new();
         mumble_varint_encode(&mut buf, val);
         let mut pos = 0;
@@ -399,7 +537,9 @@ fn test_mumble_pure_rust_opus_audio_framing_and_resampler() {
     }
 
     let mut opus_out = [0u8; 1500];
-    let encoded_len = enc.encode(&pcm_in, OPUS_FRAME_SAMPLES, &mut opus_out).expect("opus encode");
+    let encoded_len = enc
+        .encode(&pcm_in, OPUS_FRAME_SAMPLES, &mut opus_out)
+        .expect("opus encode");
     assert!(encoded_len > 0 && encoded_len < 400);
 
     // Outbound client packet (no session field); simulate server rebroadcasting with speaker session=42
@@ -420,10 +560,16 @@ fn test_mumble_pure_rust_opus_audio_framing_and_resampler() {
     assert_eq!(parsed.opus_payload.len(), encoded_len);
 
     let mut pcm_out = vec![0.0f32; 5760];
-    let decoded_samples = dec.decode(&parsed.opus_payload, 5760, &mut pcm_out).expect("opus decode");
+    let decoded_samples = dec
+        .decode(&parsed.opus_payload, 5760, &mut pcm_out)
+        .expect("opus decode");
     assert_eq!(decoded_samples, OPUS_FRAME_SAMPLES);
     let energy: f32 = pcm_out[..decoded_samples].iter().map(|s| s * s).sum();
-    assert!(energy > 1.0, "Decoded 440 Hz tone should have non-trivial energy, got {}", energy);
+    assert!(
+        energy > 1.0,
+        "Decoded 440 Hz tone should have non-trivial energy, got {}",
+        energy
+    );
 
     // Terminator packet flag
     let mut term_pkt = Vec::new();
@@ -440,14 +586,45 @@ fn test_mumble_pure_rust_opus_audio_framing_and_resampler() {
     let in_44k = vec![0.25f32; 441]; // 10 ms at 44.1 kHz
     let mut out_48k = Vec::new();
     rs.process(&in_44k, &mut out_48k);
-    assert!((out_48k.len() as isize - 480).abs() <= 2, "Expected ~480 samples, got {}", out_48k.len());
+    assert!(
+        (out_48k.len() as isize - 480).abs() <= 2,
+        "Expected ~480 samples, got {}",
+        out_48k.len()
+    );
 
     // 4. Hierarchical channel path resolution
-    assert_eq!(split_channel_path("Fleet 1 / Alpha > Logi"), vec!["Fleet 1", "Alpha", "Logi"]);
+    assert_eq!(
+        split_channel_path("Fleet 1 / Alpha > Logi"),
+        vec!["Fleet 1", "Alpha", "Logi"]
+    );
     let mut channels = BTreeMap::new();
-    channels.insert(0, MumbleChannel { id: 0, parent_id: None, name: "Root".into(), description: String::new() });
-    channels.insert(1, MumbleChannel { id: 1, parent_id: Some(0), name: "Fleet 1".into(), description: String::new() });
-    channels.insert(2, MumbleChannel { id: 2, parent_id: Some(1), name: "Alpha".into(), description: String::new() });
+    channels.insert(
+        0,
+        MumbleChannel {
+            id: 0,
+            parent_id: None,
+            name: "Root".into(),
+            description: String::new(),
+        },
+    );
+    channels.insert(
+        1,
+        MumbleChannel {
+            id: 1,
+            parent_id: Some(0),
+            name: "Fleet 1".into(),
+            description: String::new(),
+        },
+    );
+    channels.insert(
+        2,
+        MumbleChannel {
+            id: 2,
+            parent_id: Some(1),
+            name: "Alpha".into(),
+            description: String::new(),
+        },
+    );
     assert_eq!(resolve_channel_path(&channels, "Fleet 1 / Alpha"), Some(2));
     assert_eq!(resolve_channel_path(&channels, "alpha"), Some(2));
 }
@@ -455,7 +632,8 @@ fn test_mumble_pure_rust_opus_audio_framing_and_resampler() {
 #[test]
 fn test_xmpp_full_stanza_dispatcher_and_broadcast_ping_parser() {
     use crate::subsystems::xmpp_chat::{
-        classify_ping_urgency, extract_next_stanza, extract_xml_tag_body, parse_broadcast_ping, PingUrgency,
+        PingUrgency, classify_ping_urgency, extract_next_stanza, extract_xml_tag_body,
+        parse_broadcast_ping,
     };
 
     // 1. General stanza extraction across <iq>, <presence/>, and <message> with xml:lang body
@@ -476,7 +654,10 @@ fn test_xmpp_full_stanza_dispatcher_and_broadcast_ping_parser() {
 
     let (t3, s3) = extract_next_stanza(&mut stream).expect("message stanza");
     assert_eq!(t3, "message");
-    assert_eq!(extract_xml_tag_body(&s3, "body").as_deref(), Some("STRATOP & Formup"));
+    assert_eq!(
+        extract_xml_tag_body(&s3, "body").as_deref(),
+        Some("STRATOP & Formup")
+    );
     assert!(stream.is_empty());
 
     // 2. Structured broadcast ping extraction
@@ -490,16 +671,19 @@ fn test_xmpp_full_stanza_dispatcher_and_broadcast_ping_parser() {
     assert_eq!(parsed.pap_link, "https://auth.alliance.net/pap/99");
 
     // 3. Stand down classification
-    assert_eq!(classify_ping_urgency("STAND DOWN — hostile fleet went home"), PingUrgency::StandDown);
+    assert_eq!(
+        classify_ping_urgency("STAND DOWN — hostile fleet went home"),
+        PingUrgency::StandDown
+    );
 }
 
 #[test]
 fn test_full_feature_parity_alerts_wormhole_combat_map_dscan_comp() {
     use crate::core::alerts::AlertManager;
-    use crate::subsystems::combat::{parse_combat_line, CombatEvent, CombatService};
+    use crate::subsystems::combat::{CombatEvent, CombatService, parse_combat_line};
     use crate::subsystems::dscan::parse_dscan;
     use crate::subsystems::fleet_comp::evaluate_matchup;
-    use crate::subsystems::map::{eve_map, RouteMode};
+    use crate::subsystems::map::{RouteMode, eve_map};
     use crate::subsystems::wormhole::{MassState, WormholeChain};
 
     // 1. AlertManager cooldown deduplication
@@ -516,12 +700,20 @@ fn test_full_feature_parity_alerts_wormhole_combat_map_dscan_comp() {
     let half = (node.max_mass_kg / 2) + 10_000_000;
     wh.log_mass_jump(child_id, half);
     assert_eq!(
-        wh.nodes.iter().find(|n| n.id == child_id).unwrap().mass_state,
+        wh.nodes
+            .iter()
+            .find(|n| n.id == child_id)
+            .unwrap()
+            .mass_state,
         MassState::Reduced
     );
     wh.log_mass_jump(child_id, half);
     assert_eq!(
-        wh.nodes.iter().find(|n| n.id == child_id).unwrap().mass_state,
+        wh.nodes
+            .iter()
+            .find(|n| n.id == child_id)
+            .unwrap()
+            .mass_state,
         MassState::Critical
     );
     let tracked = wh.track_pilot_jump("Jita", child_id);
@@ -529,9 +721,15 @@ fn test_full_feature_parity_alerts_wormhole_combat_map_dscan_comp() {
 
     // 3. Combat Repairs, Cap Warfare, Mining Ledger & CSV export
     let rep_line = "[ 2026.11.30 12:00:03 ] (combat) 360 remote shield boosted to you by LogiWing - Large Remote Shield Booster II";
-    assert!(matches!(parse_combat_line(rep_line), Some(CombatEvent::Repair(_))));
+    assert!(matches!(
+        parse_combat_line(rep_line),
+        Some(CombatEvent::Repair(_))
+    ));
     let cap_line = "[ 2026.11.30 12:00:04 ] (combat) 240 GJ energy neutralized from BhaalgornPilot - Heavy Energy Neutralizer II";
-    assert!(matches!(parse_combat_line(cap_line), Some(CombatEvent::Cap(_))));
+    assert!(matches!(
+        parse_combat_line(cap_line),
+        Some(CombatEvent::Cap(_))
+    ));
 
     let mut cs = CombatService::new();
     cs.ingest_text_block("[ 2026.11.30 12:00:01 ] (mining) You mined 1000 units of Veldspar\n[ 2026.11.30 12:00:02 ] (combat) 500 from Hostile [Sabre] - 200mm AutoCannon II - Hits");
@@ -543,7 +741,9 @@ fn test_full_feature_parity_alerts_wormhole_combat_map_dscan_comp() {
     assert!(cs.export_session_csv().contains("Hostile"));
 
     // 4. Map Ansiblex Jump Bridge shortcut
-    let normal = eve_map().find_route("Jita", "Amarr", &[], RouteMode::Shortest).unwrap();
+    let normal = eve_map()
+        .find_route("Jita", "Amarr", &[], RouteMode::Shortest)
+        .unwrap();
     let bridged = eve_map()
         .find_route_with_bridges(
             "Jita",
@@ -557,14 +757,19 @@ fn test_full_feature_parity_alerts_wormhole_combat_map_dscan_comp() {
     assert!(normal.total_jumps > 1);
 
     // 5. D-Scan closest distance & tactical non-ship objects
-    let scan = parse_dscan("11987\tPilot\tSabre\t50 km\n30488\tProbe\tCombat Scanner Probe I\t2.5 AU\n26888\tBubble\tMobile Warp Disruptor II\t15 km");
+    let scan = parse_dscan(
+        "11987\tPilot\tSabre\t50 km\n30488\tProbe\tCombat Scanner Probe I\t2.5 AU\n26888\tBubble\tMobile Warp Disruptor II\t15 km",
+    );
     assert_eq!(scan.total_ships, 1);
     assert!(scan.closest_ship_au.is_some());
     assert!(scan.tactical_objects.contains_key("Combat Scanner Probes"));
     assert!(scan.tactical_objects.contains_key("Warp Disruption Bubble"));
 
     // 6. Fleet Comp columnar overview + primary priority + per-role hulls
-    let comp = evaluate_matchup("5x Muninn\n2x Scimitar", "100 km\tHostilePilot\tBasilisk\n120 km\tBadGuy\tHuginn\n150 km\tMainline\tMuninn");
+    let comp = evaluate_matchup(
+        "5x Muninn\n2x Scimitar",
+        "100 km\tHostilePilot\tBasilisk\n120 km\tBadGuy\tHuginn\n150 km\tMainline\tMuninn",
+    );
     assert_eq!(comp.hostile.logistics, 1);
     assert_eq!(comp.hostile.recons_ewar, 1);
     assert!(!comp.primary_order.is_empty());
@@ -608,16 +813,16 @@ fn test_mumble_frame_reader_survives_split_segments_and_timeouts() {
 
     let mut stream = FragmentedReader {
         chunks: std::collections::VecDeque::from(vec![
-            Ok(frame1[0..2].to_vec()),      // partial header
-            Err(ErrorKind::TimedOut),       // 10ms timeout mid-header
-            Ok(frame1[2..6].to_vec()),      // rest of header
-            Err(ErrorKind::WouldBlock),     // timeout before payload
-            Ok(frame1[6..8].to_vec()),      // partial payload
-            Err(ErrorKind::TimedOut),       // timeout mid-payload
-            Ok(frame1[8..10].to_vec()),     // rest of payload
-            Ok(frame2[0..3].to_vec()),      // next frame partial header
+            Ok(frame1[0..2].to_vec()),  // partial header
+            Err(ErrorKind::TimedOut),   // 10ms timeout mid-header
+            Ok(frame1[2..6].to_vec()),  // rest of header
+            Err(ErrorKind::WouldBlock), // timeout before payload
+            Ok(frame1[6..8].to_vec()),  // partial payload
+            Err(ErrorKind::TimedOut),   // timeout mid-payload
+            Ok(frame1[8..10].to_vec()), // rest of payload
+            Ok(frame2[0..3].to_vec()),  // next frame partial header
             Err(ErrorKind::TimedOut),
-            Ok(frame2[3..6].to_vec()),      // zero-length frame complete
+            Ok(frame2[3..6].to_vec()), // zero-length frame complete
         ]),
     };
 
@@ -644,7 +849,7 @@ fn test_mumble_frame_reader_survives_split_segments_and_timeouts() {
 #[test]
 fn test_xmpp_utf8_stream_decoder_and_xml_parser_edge_cases() {
     use crate::subsystems::xmpp_chat::{
-        extract_next_stanza, extract_xml_tag_body, Utf8StreamDecoder,
+        Utf8StreamDecoder, extract_next_stanza, extract_xml_tag_body,
     };
 
     // 4-byte emoji + 2-byte Cyrillic split across chunk boundaries
@@ -655,7 +860,10 @@ fn test_xmpp_utf8_stream_decoder_and_xml_parser_edge_cases() {
     for chunk in bytes.chunks(3) {
         dec.decode_chunk(chunk, &mut out);
     }
-    assert_eq!(out, original, "Split multi-byte UTF-8 must reassemble without U+FFFD");
+    assert_eq!(
+        out, original,
+        "Split multi-byte UTF-8 must reassemble without U+FFFD"
+    );
 
     // Quotes containing '>', XML comments, CDATA, and namespaces
     let mut xml_buf = String::from(
@@ -674,11 +882,13 @@ fn test_map_hydrate_from_config_and_bridge_preservation() {
     use crate::core::config::AppConfig;
     use crate::ui::tabs::map_tab::MapTabState;
 
-    let mut cfg = AppConfig::default();
-    cfg.current_system = "Jita".to_string();
-    cfg.map_max_hops = 2;
-    cfg.avoided_systems = vec!["Tama".to_string(), "Rancer".to_string()];
-    cfg.ansiblex_bridges = vec![("Jita".to_string(), "Perimeter".to_string())];
+    let cfg = AppConfig {
+        current_system: "Jita".to_string(),
+        map_max_hops: 2,
+        avoided_systems: vec!["Tama".to_string(), "Rancer".to_string()],
+        ansiblex_bridges: vec![("Jita".to_string(), "Perimeter".to_string())],
+        ..Default::default()
+    };
 
     let mut map_ui = MapTabState::default();
     map_ui.hydrate_from_config(&cfg);

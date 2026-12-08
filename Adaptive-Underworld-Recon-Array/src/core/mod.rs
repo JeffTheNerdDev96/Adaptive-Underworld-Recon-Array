@@ -5,6 +5,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // ==============================================================================
 
+//! Shared application infrastructure: configuration, paths, events, alerts, diagnostics, SDE data, and XML parsing.
+
 pub mod alerts;
 pub mod config;
 pub mod error_handler;

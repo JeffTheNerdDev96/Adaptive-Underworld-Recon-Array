@@ -5,6 +5,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // ==============================================================================
 
+//! Canonical application version, edition metadata, license identifier, and repository URL constants.
+
 pub const APP_NAME: &str = "A.U.R.A.";
 pub const APP_FULL_NAME: &str = "Adaptive Underworld Recon Array";
 pub const APP_VERSION: &str = "1.0.0-beta";

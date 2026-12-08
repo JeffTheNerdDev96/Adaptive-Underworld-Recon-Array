@@ -12,6 +12,8 @@
 // - Logi-to-DPS ratio, Recon Threat Level, named hull callouts, doctrine/tank
 //   counter advice, sequential primary-calling priority order
 
+//! Friendly vs. hostile fleet composition parser, role breakdown, doctrine/tank detection, and primary-calling priority engine.
+
 use crate::core::eve_data::eve_data;
 use regex::Regex;
 use std::collections::{BTreeMap, HashMap};
@@ -55,9 +57,9 @@ struct CompRegexes {
 fn comp_re() -> &'static CompRegexes {
     static RE: OnceLock<CompRegexes> = OnceLock::new();
     RE.get_or_init(|| CompRegexes {
-        col_split: Regex::new(r"\t+|\s{2,}").unwrap(),
-        seg_split: Regex::new(r"[,;|]+").unwrap(),
-        chat_prefix: Regex::new(r"^\[\s*[\d.\s:]+\s*\]\s*[^>]+>\s*").unwrap(),
+        col_split: Regex::new(r"\t+|\s{2,}").expect("valid static regex"),
+        seg_split: Regex::new(r"[,;|]+").expect("valid static regex"),
+        chat_prefix: Regex::new(r"^\[\s*[\d.\s:]+\s*\]\s*[^>]+>\s*").expect("valid static regex"),
     })
 }
 
@@ -107,11 +109,11 @@ fn consume_ships(segment: &str, counts: &mut HashMap<String, usize>) -> usize {
             if let Some((canon, _)) = data.lookup_ship(&phrase) {
                 let mut qty = pending_qty.take().unwrap_or(1);
                 // Check trailing `xN` token immediately after ship name
-                if i + n < tokens.len() {
-                    if let Some(tq) = parse_trailing_x_token(&tokens[i + n]) {
-                        qty = tq;
-                        i += 1;
-                    }
+                if i + n < tokens.len()
+                    && let Some(tq) = parse_trailing_x_token(&tokens[i + n])
+                {
+                    qty = tq;
+                    i += 1;
                 }
                 *counts.entry(canon.to_string()).or_insert(0) += qty;
                 matched_total += qty;
@@ -134,7 +136,11 @@ fn parse_qty_token(tok: &str) -> Option<usize> {
         let n = rest.parse::<usize>().ok()?;
         return (1..200).contains(&n).then_some(n);
     }
-    if let Some(rest) = t.strip_suffix('x').or_else(|| t.strip_suffix('X')).or_else(|| t.strip_suffix('*')) {
+    if let Some(rest) = t
+        .strip_suffix('x')
+        .or_else(|| t.strip_suffix('X'))
+        .or_else(|| t.strip_suffix('*'))
+    {
         let n = rest.parse::<usize>().ok()?;
         return (1..=500).contains(&n).then_some(n);
     }
@@ -152,7 +158,11 @@ fn parse_qty_token(tok: &str) -> Option<usize> {
 
 fn parse_trailing_x_token(tok: &str) -> Option<usize> {
     let t = tok.trim();
-    if let Some(rest) = t.strip_prefix('x').or_else(|| t.strip_prefix('X')).or_else(|| t.strip_prefix('*')) {
+    if let Some(rest) = t
+        .strip_prefix('x')
+        .or_else(|| t.strip_prefix('X'))
+        .or_else(|| t.strip_prefix('*'))
+    {
         let n = rest.parse::<usize>().ok()?;
         return (1..=500).contains(&n).then_some(n);
     }
@@ -177,12 +187,11 @@ fn extract_fleet_ship_counts(raw_text: &str) -> (HashMap<String, usize>, usize) 
         let cols: Vec<&str> = rx.col_split.split(trimmed).map(|s| s.trim()).collect();
         if cols.len() >= 2 && trimmed.contains('\t') {
             let mut matched = None;
-            if let Some(c2) = cols.get(2) {
-                if !is_distance_cell(c2) {
-                    if let Some((canon, _)) = data.lookup_ship(c2) {
-                        matched = Some(canon);
-                    }
-                }
+            if let Some(c2) = cols.get(2)
+                && !is_distance_cell(c2)
+                && let Some((canon, _)) = data.lookup_ship(c2)
+            {
+                matched = Some(canon);
             }
             if matched.is_none() {
                 for col in cols.iter().rev() {
@@ -381,18 +390,18 @@ pub fn classify_fleet(raw_text: &str) -> FleetBreakdown {
         String::new()
     };
 
-    if let Some((hull, qty)) = top_mainline {
-        if qty >= 2 || total_ships <= 3 {
-            fb.detected_doctrine = format!(
-                "{} Core{}",
-                hull,
-                if fb.dominant_tank.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({})", fb.dominant_tank)
-                }
-            );
-        }
+    if let Some((hull, qty)) = top_mainline
+        && (qty >= 2 || total_ships <= 3)
+    {
+        fb.detected_doctrine = format!(
+            "{} Core{}",
+            hull,
+            if fb.dominant_tank.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", fb.dominant_tank)
+            }
+        );
     }
 
     fb
@@ -465,9 +474,15 @@ pub fn evaluate_matchup(friendly_text: &str, hostile_text: &str) -> MatchupAsses
 
     // Tank counter advice
     if hostile.dominant_tank == "Shield" {
-        notes.push("Hostile Tank: Predominantly SHIELD — prioritize EM / Thermal damage profiles.".to_string());
+        notes.push(
+            "Hostile Tank: Predominantly SHIELD — prioritize EM / Thermal damage profiles."
+                .to_string(),
+        );
     } else if hostile.dominant_tank == "Armor" {
-        notes.push("Hostile Tank: Predominantly ARMOR — prioritize Explosive / Kinetic damage profiles.".to_string());
+        notes.push(
+            "Hostile Tank: Predominantly ARMOR — prioritize Explosive / Kinetic damage profiles."
+                .to_string(),
+        );
     }
 
     notes.push(format!(
@@ -533,9 +548,15 @@ pub fn evaluate_matchup(friendly_text: &str, hostile_text: &str) -> MatchupAsses
     let h_score = score(&hostile);
 
     let verdict = if hostile.total_ships == 0 {
-        format!("Friendly fleet analyzed ({} hulls ready).", friendly.total_ships)
+        format!(
+            "Friendly fleet analyzed ({} hulls ready).",
+            friendly.total_ships
+        )
     } else if friendly.total_ships == 0 {
-        format!("Hostile fleet analyzed ({} hulls spotted).", hostile.total_ships)
+        format!(
+            "Hostile fleet analyzed ({} hulls spotted).",
+            hostile.total_ships
+        )
     } else if f_score >= h_score * 1.25 {
         "FAVORABLE ENGAGEMENT — Friendly fleet holds combat power advantage.".to_string()
     } else if h_score >= f_score * 1.25 {

@@ -13,6 +13,8 @@
 //   before any diagnostic entry is written to disk.
 // - Global `std::panic::set_hook` capturing unhandled panics + backtraces.
 
+//! Standardized `AURA-ERR-xxxx` diagnostic taxonomy, rotating `crash.log` writer with OPSEC redaction, and global panic hook.
+
 use crate::core::paths;
 use chrono::Utc;
 use regex::Regex;
@@ -109,16 +111,15 @@ pub fn redact_sensitive(input: &str) -> String {
 
     let re_jid = RE_JID.get_or_init(|| {
         Regex::new(r"(?i)\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}(?:/[^\s,;'\x22<>]+)?")
-            .unwrap()
+            .expect("valid static regex")
     });
     let re_secret = RE_SECRET.get_or_init(|| {
-        Regex::new(r"(?i)\b(password|passwd|pwd|token|secret)\s*[:=]\s*[^\s,;]+").unwrap()
+        Regex::new(r"(?i)\b(password|passwd|pwd|token|secret)\s*[:=]\s*[^\s,;]+")
+            .expect("valid static regex")
     });
 
     let step1 = re_jid.replace_all(input, "[REDACTED-JID]");
-    re_secret
-        .replace_all(&step1, "$1=[REDACTED]")
-        .into_owned()
+    re_secret.replace_all(&step1, "$1=[REDACTED]").into_owned()
 }
 
 /// Write a redacted diagnostic entry to `<logs_dir>/crash.log`, rotating at 5 MiB.
@@ -142,12 +143,12 @@ pub fn write_diagnostic_entry(
     }
 
     // Rotate if active log meets or exceeds max_bytes
-    if let Ok(meta) = fs::metadata(log_path) {
-        if meta.len() >= max_bytes {
-            let rotated = log_path.with_extension("log.1");
-            let _ = fs::remove_file(&rotated);
-            let _ = fs::rename(log_path, &rotated);
-        }
+    if let Ok(meta) = fs::metadata(log_path)
+        && meta.len() >= max_bytes
+    {
+        let rotated = log_path.with_extension("log.1");
+        let _ = fs::remove_file(&rotated);
+        let _ = fs::rename(log_path, &rotated);
     }
 
     let safe_ctx = redact_sensitive(context);

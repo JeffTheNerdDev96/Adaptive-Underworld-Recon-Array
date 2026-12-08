@@ -11,6 +11,8 @@
 // - In-app tactical toast banner queue + optional Windows desktop toast
 // - Global Push-to-Talk key state polling (works while EVE Online has focus)
 
+//! Synthesized pure-Rust `cpal` audio chimes, debounced in-app toast banners, OS desktop notifications, clipboard access, and global PTT polling.
+
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::collections::{HashMap, VecDeque};
 use std::thread;
@@ -43,6 +45,18 @@ impl Default for AlertManager {
     }
 }
 
+/// Parameters for triggering a debounced tactical alert.
+pub struct AlertRequest<'a> {
+    pub dedup_key: &'a str,
+    pub title: String,
+    pub body: String,
+    pub tone: AlertTone,
+    pub debounce_sec: u64,
+    pub sound_enabled: bool,
+    pub volume_pct: u32,
+    pub desktop_enabled: bool,
+}
+
 impl AlertManager {
     pub fn new() -> Self {
         Self {
@@ -57,51 +71,41 @@ impl AlertManager {
         let now = Instant::now();
         if debounce_sec > 0 {
             let cooldown = Duration::from_secs(debounce_sec);
-            if let Some(&prev) = self.last_fired.get(key) {
-                if now.duration_since(prev) < cooldown {
-                    return false;
-                }
+            if let Some(&prev) = self.last_fired.get(key)
+                && now.duration_since(prev) < cooldown
+            {
+                return false;
             }
         }
         self.last_fired.insert(key.to_string(), now);
         // Bound map size
         if self.last_fired.len() > 256 {
-            self.last_fired.retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(300));
+            self.last_fired
+                .retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(300));
         }
         true
     }
 
     /// Trigger an alert with optional synthesized audio chime, in-app toast banner, and OS notification.
-    #[allow(clippy::too_many_arguments)]
-    pub fn trigger(
-        &mut self,
-        dedup_key: &str,
-        title: String,
-        body: String,
-        tone: AlertTone,
-        debounce_sec: u64,
-        sound_enabled: bool,
-        volume_pct: u32,
-        desktop_enabled: bool,
-    ) -> bool {
-        if !self.should_fire(dedup_key, debounce_sec) {
+    pub fn trigger(&mut self, req: AlertRequest<'_>) -> bool {
+        if !self.should_fire(req.dedup_key, req.debounce_sec) {
             return false;
         }
-        let is_critical = matches!(tone, AlertTone::IntelCritical | AlertTone::XmppCta);
+        let is_critical = matches!(req.tone, AlertTone::IntelCritical | AlertTone::XmppCta);
         self.toasts.push_front(ToastBanner {
-            title: title.clone(),
-            body: body.clone(),
+            title: req.title.clone(),
+            body: req.body.clone(),
             is_critical,
             created_at: Instant::now(),
         });
         while self.toasts.len() > 4 {
             self.toasts.pop_back();
         }
-        if sound_enabled && volume_pct > 0 {
-            play_alert_tone(tone, volume_pct);
+        if req.sound_enabled && req.volume_pct > 0 {
+            play_alert_tone(req.tone, req.volume_pct);
         }
-        if desktop_enabled {
-            dispatch_os_notification(&title, &body);
+        if req.desktop_enabled {
+            dispatch_os_notification(&req.title, &req.body);
         }
         true
     }
@@ -197,10 +201,10 @@ pub fn play_alert_tone(tone: AlertTone, volume_pct: u32) {
             _ => return,
         };
 
-        if let Ok(st) = stream {
-            if st.play().is_ok() {
-                thread::sleep(Duration::from_millis(total_ms));
-            }
+        if let Ok(st) = stream
+            && st.play().is_ok()
+        {
+            thread::sleep(Duration::from_millis(total_ms));
         }
     });
 }
@@ -280,9 +284,21 @@ fn dispatch_os_notification(title: &str, body: &str) {
         const NIIF_WARNING: u32 = 0x0000_0002;
         const IDI_WARNING: *const u16 = 32515 as *const u16;
 
-        let class_static: [u16; 7] = [b'S' as u16, b'T' as u16, b'A' as u16, b'T' as u16, b'I' as u16, b'C' as u16, 0];
+        let class_static: [u16; 7] = [
+            b'S' as u16,
+            b'T' as u16,
+            b'A' as u16,
+            b'T' as u16,
+            b'I' as u16,
+            b'C' as u16,
+            0,
+        ];
         let win_name: [u16; 5] = [b'A' as u16, b'U' as u16, b'R' as u16, b'A' as u16, 0];
 
+        // SAFETY: `class_static` and `win_name` are NUL-terminated UTF-16 buffers valid for the
+        // duration of `CreateWindowExW`, and `nid` is a stack-allocated, fully initialized
+        // `NotifyIconDataW` whose `cb_size` matches its exact layout. The created message-only
+        // window and tray icon are cleaned up before the thread exits.
         unsafe {
             let hwnd = CreateWindowExW(
                 0,
@@ -385,6 +401,9 @@ pub fn read_system_clipboard_text() -> Option<String> {
             fn GlobalUnlock(h_mem: isize) -> i32;
         }
 
+        // SAFETY: Win32 clipboard API calls are paired (`OpenClipboard`/`CloseClipboard` and
+        // `GlobalLock`/`GlobalUnlock`), `ptr` is checked for null, and the UTF-16 scan is capped
+        // at 4M code units before constructing the slice via `from_raw_parts`.
         unsafe {
             if OpenClipboard(0) == 0 {
                 return None;
@@ -469,6 +488,7 @@ mod win_ptt {
     }
 
     pub fn is_vk_pressed(vk: i32) -> bool {
+        // SAFETY: `GetAsyncKeyState` is a stateless Win32 query taking a virtual-key code `i32`.
         unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
     }
 }
@@ -484,9 +504,13 @@ mod macos_ptt {
     const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION: i32 = 0;
 
     pub fn is_key_pressed(key_name: &str) -> bool {
+        // SAFETY: `CGEventSourceKeyState` and `CGEventSourceButtonState` are read-only
+        // CoreGraphics queries taking integer key/button codes.
         unsafe {
             match key_name {
-                "RightCtrl" => CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, 0x3E),
+                "RightCtrl" => {
+                    CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, 0x3E)
+                }
                 "LeftAlt" => CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, 0x3A),
                 "CapsLock" => CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, 0x39),
                 "V" => CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, 0x09),
@@ -531,6 +555,9 @@ mod linux_ptt {
     fn x11_api() -> &'static Mutex<Option<X11Api>> {
         static API: OnceLock<Mutex<Option<X11Api>>> = OnceLock::new();
         API.get_or_init(|| {
+            // SAFETY: `dlopen`/`dlsym` are called with static NUL-terminated C strings, every
+            // returned pointer is null-checked before `transmute` to its exact X11 C signature,
+            // and `open_display(NULL)` is checked for null before storing in `X11Api`.
             let api = unsafe {
                 let handle = dlopen(c"libX11.so.6".as_ptr(), RTLD_LAZY);
                 if handle.is_null() {
@@ -577,6 +604,9 @@ mod linux_ptt {
         let Some(ref api) = *guard else {
             return false;
         };
+        // SAFETY: `api.display` is a valid X11 `Display*` serialized by the `Mutex` guard,
+        // and `keymap` is a 32-byte stack buffer matching `XQueryKeymap`'s fixed `[c_char; 32]`
+        // output contract.
         unsafe {
             let kc = (api.keysym_to_keycode)(api.display, keysym);
             if kc == 0 {
@@ -596,13 +626,13 @@ pub fn is_global_ptt_key_pressed(key_name: &str) -> bool {
     #[cfg(target_os = "windows")]
     {
         let vk = match key_name {
-            "RightCtrl" => 0xA3,          // VK_RCONTROL
-            "LeftAlt" => 0xA4,            // VK_LMENU
-            "CapsLock" => 0x14,           // VK_CAPITAL
-            "V" => 0x56,                  // 'V'
-            "F13" => 0x7C,                // VK_F13
-            "Mouse4 (XButton1)" => 0x05,  // VK_XBUTTON1
-            "Mouse5 (XButton2)" => 0x06,  // VK_XBUTTON2
+            "RightCtrl" => 0xA3,         // VK_RCONTROL
+            "LeftAlt" => 0xA4,           // VK_LMENU
+            "CapsLock" => 0x14,          // VK_CAPITAL
+            "V" => 0x56,                 // 'V'
+            "F13" => 0x7C,               // VK_F13
+            "Mouse4 (XButton1)" => 0x05, // VK_XBUTTON1
+            "Mouse5 (XButton2)" => 0x06, // VK_XBUTTON2
             _ => return false,
         };
         win_ptt::is_vk_pressed(vk)

@@ -16,7 +16,9 @@
 //      subsystems, `[Empty ... slot]` placeholders, Drone Bay)
 //   5. Planetary Industry (PI) recursive P0-P4 quantity/volume tree + POCO tax
 
-use crate::core::eve_data::{eve_data, EveData};
+//! Offline EVE industrial utilities: cargo valuation, ore reprocessing, survey scan / mining ledger, killmail-to-EFT extraction, and PI supply-chain trees.
+
+use crate::core::eve_data::{EveData, eve_data};
 use crate::core::input_safety::{parse_float_safe, parse_u64_safe};
 use regex::Regex;
 use std::collections::BTreeMap;
@@ -66,10 +68,13 @@ pub fn appraise_cargo_with_options(raw_text: &str, use_tier_fallback: bool) -> V
     static RE_LEAD_BARE: OnceLock<Regex> = OnceLock::new();
     static RE_CALIBER: OnceLock<Regex> = OnceLock::new();
 
-    let re_lead_x = RE_LEAD_X.get_or_init(|| Regex::new(r"^([\d,.\s]+?)\s*[xX*]\s+(.+)$").unwrap());
-    let re_lead_bare = RE_LEAD_BARE.get_or_init(|| Regex::new(r"^([\d,.]+)\s+(.+)$").unwrap());
-    let re_caliber =
-        RE_CALIBER.get_or_init(|| Regex::new(r"(?i)^(?:mm|mn|gj|km|m3|w|kw|mw)\b").unwrap());
+    let re_lead_x = RE_LEAD_X
+        .get_or_init(|| Regex::new(r"^([\d,.\s]+?)\s*[xX*]\s+(.+)$").expect("valid static regex"));
+    let re_lead_bare =
+        RE_LEAD_BARE.get_or_init(|| Regex::new(r"^([\d,.]+)\s+(.+)$").expect("valid static regex"));
+    let re_caliber = RE_CALIBER.get_or_init(|| {
+        Regex::new(r"(?i)^(?:mm|mn|gj|km|m3|w|kw|mw)\b").expect("valid static regex")
+    });
 
     let data = eve_data();
     let mut report = ValuationReport::default();
@@ -112,19 +117,11 @@ pub fn appraise_cargo_with_options(raw_text: &str, use_tier_fallback: bool) -> V
         } else {
             // Trailing quantity ("Item Name x10" or "Item Name 10")
             let parts: Vec<&str> = trimmed.split_whitespace().collect();
-            if parts.len() >= 2 {
-                if let Some(q) =
-                    parse_u64_safe(parts.last().unwrap().trim_start_matches(['x', 'X', '*']))
-                {
-                    (
-                        parts[..parts.len() - 1].join(" "),
-                        q.max(1),
-                        None,
-                        String::new(),
-                    )
-                } else {
-                    (trimmed.to_string(), 1, None, String::new())
-                }
+            if let Some((&last, init)) = parts.split_last()
+                && !init.is_empty()
+                && let Some(q) = parse_u64_safe(last.trim_start_matches(['x', 'X', '*']))
+            {
+                (init.join(" "), q.max(1), None, String::new())
             } else {
                 (trimmed.to_string(), 1, None, String::new())
             }
@@ -217,9 +214,16 @@ pub fn appraise_cargo_with_options(raw_text: &str, use_tier_fallback: bool) -> V
         .find(|(_, cap)| *cap >= report.total_m3)
         .map(|(name, cap)| format!("{} ({:.0} m³)", name, cap))
         .unwrap_or_else(|| {
-            let max_cap = haulers.last().map(|(_, c)| *c).unwrap_or(880_000.0).max(1.0);
+            let max_cap = haulers
+                .last()
+                .map(|(_, c)| *c)
+                .unwrap_or(880_000.0)
+                .max(1.0);
             let trips = (report.total_m3 / max_cap).ceil() as u64;
-            format!("Standard Freighter ({:.0} m³) — {} trips needed", max_cap, trips)
+            format!(
+                "Standard Freighter ({:.0} m³) — {} trips needed",
+                max_cap, trips
+            )
         });
 
     report
@@ -338,10 +342,12 @@ pub struct SurveyScanReport {
 
 fn clean_asteroid_name(raw: &str) -> String {
     let t = raw.trim();
-    if let Some(rest) = t.strip_prefix("Asteroid (").or_else(|| t.strip_prefix("asteroid (")) {
-        if let Some(inner) = rest.strip_suffix(')') {
-            return inner.trim().to_string();
-        }
+    if let Some(rest) = t
+        .strip_prefix("Asteroid (")
+        .or_else(|| t.strip_prefix("asteroid ("))
+        && let Some(inner) = rest.strip_suffix(')')
+    {
+        return inner.trim().to_string();
     }
     t.to_string()
 }
@@ -349,10 +355,11 @@ fn clean_asteroid_name(raw: &str) -> String {
 fn normalize_survey_distance(raw: &str) -> String {
     let t = raw.trim();
     let low = t.to_ascii_lowercase();
-    if low.ends_with(" m") && !low.ends_with(" km") {
-        if let Some(m) = parse_float_safe(low.trim_end_matches(" m")) {
-            return format!("{:.2} km", m / 1000.0);
-        }
+    if low.ends_with(" m")
+        && !low.ends_with(" km")
+        && let Some(m) = parse_float_safe(low.trim_end_matches(" m"))
+    {
+        return format!("{:.2} km", m / 1000.0);
     }
     t.to_string()
 }
@@ -365,7 +372,8 @@ pub fn parse_survey_scan(
 ) -> SurveyScanReport {
     static RE_WS_ROW: OnceLock<Regex> = OnceLock::new();
     let re_ws = RE_WS_ROW.get_or_init(|| {
-        Regex::new(r"(?i)^(.+?)\s+([\d,.]+)\s*(?:units)?\s+([\d,.]+)\s*m[3³](?:\s+(.+))?$").unwrap()
+        Regex::new(r"(?i)^(.+?)\s+([\d,.]+)\s*(?:units)?\s+([\d,.]+)\s*m[3³](?:\s+(.+))?$")
+            .expect("valid static regex")
     });
 
     let mut report = SurveyScanReport::default();
@@ -387,8 +395,8 @@ pub fn parse_survey_scan(
             let cols: Vec<&str> = trimmed.split('\t').map(|s| s.trim()).collect();
             if cols.len() >= 3 {
                 let ore_name = clean_asteroid_name(cols[0]);
-                let units = parse_u64_safe(&cols[1].to_ascii_lowercase().replace("units", ""))
-                    .unwrap_or(0);
+                let units =
+                    parse_u64_safe(&cols[1].to_ascii_lowercase().replace("units", "")).unwrap_or(0);
                 let vol_str = cols[2].replace("m3", "").replace("m³", "");
                 let volume_m3 = parse_float_safe(&vol_str).unwrap_or(units as f64 * 0.1);
                 let distance = normalize_survey_distance(cols.get(3).copied().unwrap_or(""));
@@ -479,11 +487,17 @@ pub fn parse_killmail(raw_text: &str) -> KillmailReport {
         }
         let low = t.to_ascii_lowercase();
 
-        if let Some(rest) = t.strip_prefix("Victim:").or_else(|| t.strip_prefix("Character:")) {
+        if let Some(rest) = t
+            .strip_prefix("Victim:")
+            .or_else(|| t.strip_prefix("Character:"))
+        {
             km.victim = rest.trim().to_string();
             continue;
         }
-        if let Some(rest) = t.strip_prefix("Destroyed:").or_else(|| t.strip_prefix("Ship:")) {
+        if let Some(rest) = t
+            .strip_prefix("Destroyed:")
+            .or_else(|| t.strip_prefix("Ship:"))
+        {
             km.ship_hull = rest.trim().to_string();
             continue;
         }
@@ -495,7 +509,10 @@ pub fn parse_killmail(raw_text: &str) -> KillmailReport {
             km.total_damage = rest.trim().to_string();
             continue;
         }
-        if let Some(rest) = t.strip_prefix("Total Value:").or_else(|| t.strip_prefix("Value:")) {
+        if let Some(rest) = t
+            .strip_prefix("Total Value:")
+            .or_else(|| t.strip_prefix("Value:"))
+        {
             km.total_value_isk = rest.trim().to_string();
             continue;
         }
@@ -529,7 +546,8 @@ pub fn parse_killmail(raw_text: &str) -> KillmailReport {
             section = KmSection::Drone;
             continue;
         }
-        if low.starts_with("cargo") || low.starts_with("[cargo") || low.starts_with("fleet hangar") {
+        if low.starts_with("cargo") || low.starts_with("[cargo") || low.starts_with("fleet hangar")
+        {
             section = KmSection::Cargo;
             continue;
         }
@@ -721,28 +739,36 @@ pub fn calculate_pi(commodity: &str, units: u64, poco_tax_pct: f64) -> PiCalcula
         let pi = &eve_data().pi;
         if let Some(ins) = pi.p4_recipes.get(name) {
             if !is_root {
-                *inter.entry((name.to_string(), "P4".to_string())).or_insert(0.0) += mult;
+                *inter
+                    .entry((name.to_string(), "P4".to_string()))
+                    .or_insert(0.0) += mult;
             }
             for child in ins {
                 walk_pi(child, mult * 2.0, false, inter, raw);
             }
         } else if let Some(ins) = pi.p3_recipes.get(name) {
             if !is_root {
-                *inter.entry((name.to_string(), "P3".to_string())).or_insert(0.0) += mult;
+                *inter
+                    .entry((name.to_string(), "P3".to_string()))
+                    .or_insert(0.0) += mult;
             }
             for child in ins {
                 walk_pi(child, mult * 2.0, false, inter, raw);
             }
         } else if let Some(ins) = pi.p2_recipes.get(name) {
             if !is_root {
-                *inter.entry((name.to_string(), "P2".to_string())).or_insert(0.0) += mult;
+                *inter
+                    .entry((name.to_string(), "P2".to_string()))
+                    .or_insert(0.0) += mult;
             }
             for child in ins {
                 walk_pi(child, mult * 2.0, false, inter, raw);
             }
         } else if let Some(p0) = pi.p1_to_p0_map.get(name) {
             if !is_root {
-                *inter.entry((name.to_string(), "P1".to_string())).or_insert(0.0) += mult;
+                *inter
+                    .entry((name.to_string(), "P1".to_string()))
+                    .or_insert(0.0) += mult;
             }
             *raw.entry(p0.clone()).or_insert(0.0) += mult * 150.0;
         } else {

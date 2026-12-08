@@ -14,7 +14,9 @@
 // - Probe Scanner parser supporting multi-line AND collapsed single-line pastes
 // - Rolling mass jump logger, static exits, weather effects, JSON save/load
 
-use crate::core::eve_data::{eve_data, WormholeTypeInfo};
+//! Anokis wormhole chain mapper: 2D chain graph, mass/lifetime tracking, rolling mass jump logger, Probe Scanner signature parser, and JSON persistence.
+
+use crate::core::eve_data::{WormholeTypeInfo, eve_data};
 use chrono::Utc;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -84,18 +86,7 @@ pub const SIGNATURE_GROUPS: &[&str] = &[
 ];
 
 pub const WH_CLASS_OPTIONS: &[&str] = &[
-    "Auto",
-    "C1",
-    "C2",
-    "C3",
-    "C4",
-    "C5",
-    "C6",
-    "Thera",
-    "Pochven",
-    "Highsec",
-    "Lowsec",
-    "Nullsec",
+    "Auto", "C1", "C2", "C3", "C4", "C5", "C6", "Thera", "Pochven", "Highsec", "Lowsec", "Nullsec",
 ];
 
 fn default_updated_at() -> String {
@@ -240,6 +231,26 @@ fn normalize_sig_group(raw: &str) -> String {
     }
 }
 
+/// Optional metadata overrides when inserting a system into a wormhole chain.
+#[derive(Debug, Clone, Copy)]
+pub struct WormholeSystemOptions<'a> {
+    pub class_override: Option<&'a str>,
+    pub mass_state: MassState,
+    pub lifetime_state: LifetimeState,
+    pub lifetime_hours_override: Option<u32>,
+}
+
+impl Default for WormholeSystemOptions<'_> {
+    fn default() -> Self {
+        Self {
+            class_override: None,
+            mass_state: MassState::Fresh,
+            lifetime_state: LifetimeState::Stable,
+            lifetime_hours_override: None,
+        }
+    }
+}
+
 impl WormholeChain {
     pub fn lookup_wormhole_type(code: &str) -> Option<&'static WormholeTypeInfo> {
         let key = code.trim().to_uppercase();
@@ -283,31 +294,28 @@ impl WormholeChain {
     }
 
     pub fn add_system(&mut self, name: &str, parent_id: Option<usize>, wh_type: &str) -> usize {
-        self.add_system_with_options(name, parent_id, wh_type, None, MassState::Fresh, LifetimeState::Stable, None)
+        self.add_system_with_options(name, parent_id, wh_type, WormholeSystemOptions::default())
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn add_system_with_options(
         &mut self,
         name: &str,
         parent_id: Option<usize>,
         wh_type: &str,
-        class_override: Option<&str>,
-        mass_state: MassState,
-        lifetime_state: LifetimeState,
-        lifetime_hours_override: Option<u32>,
+        opts: WormholeSystemOptions<'_>,
     ) -> usize {
         let trimmed = name.trim();
         let wh_code = wh_type.trim().to_uppercase();
         let (auto_class, effect, statics) = Self::lookup_system_metadata(trimmed);
-        let wh_class = match class_override {
+        let wh_class = match opts.class_override {
             Some(c) if !c.is_empty() && !c.eq_ignore_ascii_case("Auto") => c.to_string(),
             _ => auto_class,
         };
         let wh_info = Self::lookup_wormhole_type(&wh_code);
         let max_mass_kg = wh_info.map(|w| w.max_mass_kg).unwrap_or(2_000_000_000);
         let jump_mass_kg = wh_info.map(|w| w.jump_mass_kg).unwrap_or(300_000_000);
-        let lifetime_hours = lifetime_hours_override
+        let lifetime_hours = opts
+            .lifetime_hours_override
             .unwrap_or_else(|| wh_info.map(|w| w.lifetime_hours).unwrap_or(24));
 
         let id = self.next_id;
@@ -320,8 +328,8 @@ impl WormholeChain {
             statics,
             parent_id,
             incoming_wh_type: wh_code,
-            mass_state,
-            lifetime_state,
+            mass_state: opts.mass_state,
+            lifetime_state: opts.lifetime_state,
             created_at_utc: Utc::now().timestamp(),
             max_mass_kg,
             jump_mass_kg,
@@ -343,7 +351,11 @@ impl WormholeChain {
             .position(|n| n.system_name.eq_ignore_ascii_case(trimmed))
         {
             let target_id = self.nodes[idx].id;
-            if let Some(old_root) = self.nodes.iter_mut().find(|n| n.parent_id.is_none() && n.id != target_id) {
+            if let Some(old_root) = self
+                .nodes
+                .iter_mut()
+                .find(|n| n.parent_id.is_none() && n.id != target_id)
+            {
                 old_root.parent_id = Some(target_id);
                 if old_root.incoming_wh_type == "HOME" {
                     old_root.incoming_wh_type = "K162".to_string();
@@ -352,10 +364,11 @@ impl WormholeChain {
             let node = &mut self.nodes[idx];
             node.parent_id = None;
             node.incoming_wh_type = "HOME".to_string();
-            if let Some(c) = class_override {
-                if !c.is_empty() && !c.eq_ignore_ascii_case("Auto") {
-                    node.wh_class = c.to_string();
-                }
+            if let Some(c) = class_override
+                && !c.is_empty()
+                && !c.eq_ignore_ascii_case("Auto")
+            {
+                node.wh_class = c.to_string();
             }
             return target_id;
         }
@@ -376,10 +389,12 @@ impl WormholeChain {
             trimmed,
             None,
             "HOME",
-            class_override,
-            MassState::Fresh,
-            LifetimeState::Stable,
-            Some(0),
+            WormholeSystemOptions {
+                class_override,
+                mass_state: MassState::Fresh,
+                lifetime_state: LifetimeState::Stable,
+                lifetime_hours_override: Some(0),
+            },
         )
     }
 
@@ -561,10 +576,13 @@ impl WormholeChain {
         static RE_PCT: OnceLock<Regex> = OnceLock::new();
         static RE_DIST: OnceLock<Regex> = OnceLock::new();
 
-        let re_sig = RE_SIG.get_or_init(|| Regex::new(r"\b([A-Za-z]{3}-\d{3})\b").unwrap());
-        let re_pct = RE_PCT.get_or_init(|| Regex::new(r"(\d{1,3}(?:[.,]\d+)?\s*%)").unwrap());
-        let re_dist = RE_DIST
-            .get_or_init(|| Regex::new(r"(?i)\b\d+(?:[.,]\d+)?\s*(?:au|km|m)\b").unwrap());
+        let re_sig = RE_SIG
+            .get_or_init(|| Regex::new(r"\b([A-Za-z]{3}-\d{3})\b").expect("valid static regex"));
+        let re_pct = RE_PCT
+            .get_or_init(|| Regex::new(r"(\d{1,3}(?:[.,]\d+)?\s*%)").expect("valid static regex"));
+        let re_dist = RE_DIST.get_or_init(|| {
+            Regex::new(r"(?i)\b\d+(?:[.,]\d+)?\s*(?:au|km|m)\b").expect("valid static regex")
+        });
 
         if !self.nodes.iter().any(|n| n.id == node_id) {
             return 0;
@@ -656,7 +674,10 @@ impl WormholeChain {
         added
     }
 
-    pub fn weather_effects(effect_name: &str, wh_class: &str) -> Option<(String, HashMap<String, f64>)> {
+    pub fn weather_effects(
+        effect_name: &str,
+        wh_class: &str,
+    ) -> Option<(String, HashMap<String, f64>)> {
         let phenom = eve_data().wormhole.weather_phenomena.get(effect_name)?;
         let tier = wh_class
             .trim_start_matches(['C', 'c'])

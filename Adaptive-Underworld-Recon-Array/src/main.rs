@@ -27,7 +27,11 @@ fn main() -> eframe::Result<()> {
     std::thread::spawn(|| paths::cleanup_old_logs(3));
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title(format!("{} — {}", version::APP_NAME, version::APP_FULL_NAME))
+        .with_title(format!(
+            "{} — {}",
+            version::APP_NAME,
+            version::APP_FULL_NAME
+        ))
         .with_inner_size([1360.0, 840.0])
         .with_min_inner_size([1024.0, 680.0]);
 

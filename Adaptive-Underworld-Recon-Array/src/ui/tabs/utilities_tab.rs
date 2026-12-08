@@ -11,9 +11,9 @@ use crate::core::eve_data::eve_data;
 use crate::core::events::{AppEvent, EventBus};
 use crate::subsystems::combat::CombatService;
 use crate::subsystems::utilities::{
+    KillmailReport, PiCalculation, ReprocessingReport, SurveyScanReport, ValuationReport,
     appraise_cargo_with_options, calculate_pi, calculate_reprocessing, list_pi_commodities,
-    parse_killmail, parse_survey_scan, KillmailReport, PiCalculation, ReprocessingReport,
-    SurveyScanReport, ValuationReport,
+    parse_killmail, parse_survey_scan,
 };
 use crate::ui::theme;
 use egui::{CornerRadius, RichText, ScrollArea, Stroke};
@@ -105,16 +105,33 @@ pub fn show(
             let sel = state.active_sub == sub;
             let btn = egui::Button::new(
                 RichText::new(label)
-                    .color(if sel { theme::BONE_WHITE } else { theme::BONE_MUTED })
+                    .color(if sel {
+                        theme::BONE_WHITE
+                    } else {
+                        theme::BONE_MUTED
+                    })
                     .size(12.0)
                     .strong(),
             )
-            .fill(if sel { theme::BURNT_IRON_LIGHT } else { theme::BLACKENED_METAL })
+            .fill(if sel {
+                theme::BURNT_IRON_LIGHT
+            } else {
+                theme::BLACKENED_METAL
+            })
             .stroke(Stroke::new(
                 1.0_f32,
-                if sel { theme::BURNT_IRON_BORDER } else { theme::GRAPHITE },
+                if sel {
+                    theme::BURNT_IRON_BORDER
+                } else {
+                    theme::GRAPHITE
+                },
             ))
-            .corner_radius(CornerRadius { nw: 5, ne: 5, sw: 0, se: 0 });
+            .corner_radius(CornerRadius {
+                nw: 5,
+                ne: 5,
+                sw: 0,
+                se: 0,
+            });
             if ui.add(btn).clicked() {
                 state.active_sub = sub;
             }
@@ -154,7 +171,8 @@ fn show_valuation(ui: &mut egui::Ui, state: &mut UtilitiesTabState) {
 
     ui.horizontal_wrapped(|ui| {
         if ui.add(theme::crimson_button("Appraise Cargo")).clicked() {
-            state.valuation = appraise_cargo_with_options(&state.cargo_input, state.use_tier_fallback);
+            state.valuation =
+                appraise_cargo_with_options(&state.cargo_input, state.use_tier_fallback);
         }
         if ui.add(theme::slate_button("Clear")).clicked() {
             state.cargo_input.clear();
@@ -164,7 +182,8 @@ fn show_valuation(ui: &mut egui::Ui, state: &mut UtilitiesTabState) {
             .checkbox(&mut state.use_tier_fallback, "Estimate Unknown Tiers")
             .changed()
         {
-            state.valuation = appraise_cargo_with_options(&state.cargo_input, state.use_tier_fallback);
+            state.valuation =
+                appraise_cargo_with_options(&state.cargo_input, state.use_tier_fallback);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             theme::well_frame().show(ui, |ui| {
@@ -190,34 +209,40 @@ fn show_valuation(ui: &mut egui::Ui, state: &mut UtilitiesTabState) {
     let tbl_h = (ui.available_height() - 8.0).max(160.0);
     theme::well_frame().show(ui, |ui| {
         ui.set_min_size(egui::vec2(ui.available_width(), tbl_h));
-        ScrollArea::vertical().id_salt("val_items").max_height(tbl_h).show(ui, |ui| {
-            egui::Grid::new("val_grid").striped(true).min_col_width(96.0).show(ui, |ui| {
-                ui.label(RichText::new("Item Name").strong().small());
-                ui.label(RichText::new("Category").strong().small());
-                ui.label(RichText::new("Quantity").strong().small());
-                ui.label(RichText::new("Unit Price (ISK)").strong().small());
-                ui.label(RichText::new("Total ISK").strong().small());
-                ui.label(RichText::new("Volume (m³)").strong().small());
-                ui.end_row();
-                for it in &state.valuation.items {
-                    ui.label(&it.name);
-                    ui.label(RichText::new(&it.category).color(theme::BONE_MUTED).small());
-                    ui.label(it.quantity.to_string());
-                    ui.label(if it.priced {
-                        theme::format_isk(it.unit_price_isk)
-                    } else {
-                        "—".to_string()
+        ScrollArea::vertical()
+            .id_salt("val_items")
+            .max_height(tbl_h)
+            .show(ui, |ui| {
+                egui::Grid::new("val_grid")
+                    .striped(true)
+                    .min_col_width(96.0)
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Item Name").strong().small());
+                        ui.label(RichText::new("Category").strong().small());
+                        ui.label(RichText::new("Quantity").strong().small());
+                        ui.label(RichText::new("Unit Price (ISK)").strong().small());
+                        ui.label(RichText::new("Total ISK").strong().small());
+                        ui.label(RichText::new("Volume (m³)").strong().small());
+                        ui.end_row();
+                        for it in &state.valuation.items {
+                            ui.label(&it.name);
+                            ui.label(RichText::new(&it.category).color(theme::BONE_MUTED).small());
+                            ui.label(it.quantity.to_string());
+                            ui.label(if it.priced {
+                                theme::format_isk(it.unit_price_isk)
+                            } else {
+                                "—".to_string()
+                            });
+                            ui.label(if it.priced {
+                                theme::format_isk(it.total_isk)
+                            } else {
+                                "Unpriced".to_string()
+                            });
+                            ui.label(format!("{:.1}", it.total_m3));
+                            ui.end_row();
+                        }
                     });
-                    ui.label(if it.priced {
-                        theme::format_isk(it.total_isk)
-                    } else {
-                        "Unpriced".to_string()
-                    });
-                    ui.label(format!("{:.1}", it.total_m3));
-                    ui.end_row();
-                }
             });
-        });
     });
 }
 
@@ -246,9 +271,17 @@ fn show_reprocessing(ui: &mut egui::Ui, state: &mut UtilitiesTabState) {
         ui.label("Units:");
         let r2 = ui.add(egui::DragValue::new(&mut state.ore_units).speed(100));
         ui.label("Yield %:");
-        let r3 = ui.add(egui::DragValue::new(&mut state.yield_pct).range(0.0..=100.0).speed(0.5));
+        let r3 = ui.add(
+            egui::DragValue::new(&mut state.yield_pct)
+                .range(0.0..=100.0)
+                .speed(0.5),
+        );
         ui.label("Tax %:");
-        let r4 = ui.add(egui::DragValue::new(&mut state.tax_pct).range(0.0..=50.0).speed(0.25));
+        let r4 = ui.add(
+            egui::DragValue::new(&mut state.tax_pct)
+                .range(0.0..=50.0)
+                .speed(0.25),
+        );
         if ui.add(theme::crimson_button("Calculate")).clicked()
             || changed
             || r1.changed()
@@ -256,8 +289,12 @@ fn show_reprocessing(ui: &mut egui::Ui, state: &mut UtilitiesTabState) {
             || r3.changed()
             || r4.changed()
         {
-            state.reproc_report =
-                calculate_reprocessing(&state.ore_name, state.ore_units, state.yield_pct, state.tax_pct);
+            state.reproc_report = calculate_reprocessing(
+                &state.ore_name,
+                state.ore_units,
+                state.yield_pct,
+                state.tax_pct,
+            );
         }
     });
 
@@ -294,21 +331,24 @@ fn show_reprocessing(ui: &mut egui::Ui, state: &mut UtilitiesTabState) {
         }
         theme::well_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            egui::Grid::new("reproc_grid").striped(true).min_col_width(120.0).show(ui, |ui| {
-                ui.label(RichText::new("Mineral").strong());
-                ui.label(RichText::new("Yield Qty").strong());
-                ui.label(RichText::new("Unit Price (ISK)").strong());
-                ui.label(RichText::new("Est. ISK").strong());
-                ui.end_row();
-                for (m, q, isk) in &rep.minerals {
-                    let up = *rep.mineral_unit_prices.get(m).unwrap_or(&0.0);
-                    ui.label(m);
-                    ui.label(q.to_string());
-                    ui.label(theme::format_isk(up));
-                    ui.label(theme::format_isk(*isk));
+            egui::Grid::new("reproc_grid")
+                .striped(true)
+                .min_col_width(120.0)
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Mineral").strong());
+                    ui.label(RichText::new("Yield Qty").strong());
+                    ui.label(RichText::new("Unit Price (ISK)").strong());
+                    ui.label(RichText::new("Est. ISK").strong());
                     ui.end_row();
-                }
-            });
+                    for (m, q, isk) in &rep.minerals {
+                        let up = *rep.mineral_unit_prices.get(m).unwrap_or(&0.0);
+                        ui.label(m);
+                        ui.label(q.to_string());
+                        ui.label(theme::format_isk(up));
+                        ui.label(theme::format_isk(*isk));
+                        ui.end_row();
+                    }
+                });
         });
     } else {
         ui.label(RichText::new("Ore not found in offline SDE table.").color(theme::CARTEL_ALERT));
@@ -450,7 +490,11 @@ fn show_killmail(ui: &mut egui::Ui, state: &mut UtilitiesTabState, bus: &EventBu
                 .desired_rows(15)
                 .code_editor(),
         );
-        if cols[0].add(theme::crimson_button("Parse Killmail")).clicked() || r.changed() {
+        if cols[0]
+            .add(theme::crimson_button("Parse Killmail"))
+            .clicked()
+            || r.changed()
+        {
             state.km_report = parse_killmail(&state.km_input);
         }
 
@@ -482,7 +526,10 @@ fn show_killmail(ui: &mut egui::Ui, state: &mut UtilitiesTabState, bus: &EventBu
                 if ui.add(theme::slate_button("📋 Copy EFT")).clicked() {
                     ui.ctx().copy_text(state.km_report.eft_export.clone());
                 }
-                if ui.add(theme::crimson_button("Open in Fitting ->")).clicked() {
+                if ui
+                    .add(theme::crimson_button("Open in Fitting ->"))
+                    .clicked()
+                {
                     bus.publish(AppEvent::ImportEftToFitting {
                         eft_text: state.km_report.eft_export.clone(),
                     });
@@ -507,18 +554,26 @@ fn show_pi(ui: &mut egui::Ui, state: &mut UtilitiesTabState) {
             .show_ui(ui, |ui| {
                 for (name, tier) in &all_pi {
                     if ui
-                        .selectable_label(state.pi_commodity == *name, format!("[{}] {}", tier, name))
+                        .selectable_label(
+                            state.pi_commodity == *name,
+                            format!("[{}] {}", tier, name),
+                        )
                         .clicked()
                     {
                         state.pi_commodity = name.clone();
-                        state.pi_calc = calculate_pi(&state.pi_commodity, state.pi_units, state.poco_tax);
+                        state.pi_calc =
+                            calculate_pi(&state.pi_commodity, state.pi_units, state.poco_tax);
                     }
                 }
             });
         ui.label("Daily Units:");
         let r1 = ui.add(egui::DragValue::new(&mut state.pi_units).speed(50));
         ui.label("POCO Tax %:");
-        let r2 = ui.add(egui::DragValue::new(&mut state.poco_tax).range(0.0..=50.0).speed(0.5));
+        let r2 = ui.add(
+            egui::DragValue::new(&mut state.poco_tax)
+                .range(0.0..=50.0)
+                .speed(0.5),
+        );
         if r1.changed() || r2.changed() {
             state.pi_calc = calculate_pi(&state.pi_commodity, state.pi_units, state.poco_tax);
         }
@@ -540,33 +595,43 @@ fn show_pi(ui: &mut egui::Ui, state: &mut UtilitiesTabState) {
         );
         ui.separator();
         let tbl_h = (ui.available_height() - 16.0).max(160.0);
-        ScrollArea::vertical().id_salt("pi_demands_scroll").max_height(tbl_h).show(ui, |ui| {
-            egui::Grid::new("pi_demands_grid").striped(true).min_col_width(110.0).show(ui, |ui| {
-                ui.label(RichText::new("Commodity").strong().small());
-                ui.label(RichText::new("Tier").strong().small());
-                ui.label(RichText::new("Units / Product").strong().small());
-                ui.label(RichText::new("Daily Units Required").strong().small());
-                ui.label(RichText::new("Daily Volume (m³)").strong().small());
-                ui.end_row();
-                for row in state
-                    .pi_calc
-                    .intermediate_demands
-                    .iter()
-                    .chain(state.pi_calc.raw_p0_demands.iter())
-                {
-                    ui.label(&row.commodity);
-                    ui.label(
-                        RichText::new(&row.tier)
-                            .color(if row.tier == "P0" { theme::HUD_CYAN } else { theme::HUD_AMBER })
-                            .strong(),
-                    );
-                    ui.label(format!("{:.1}", row.units_per_product));
-                    ui.label(row.daily_units_needed.to_string());
-                    ui.label(format!("{:.1}", row.daily_volume_m3));
-                    ui.end_row();
-                }
+        ScrollArea::vertical()
+            .id_salt("pi_demands_scroll")
+            .max_height(tbl_h)
+            .show(ui, |ui| {
+                egui::Grid::new("pi_demands_grid")
+                    .striped(true)
+                    .min_col_width(110.0)
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Commodity").strong().small());
+                        ui.label(RichText::new("Tier").strong().small());
+                        ui.label(RichText::new("Units / Product").strong().small());
+                        ui.label(RichText::new("Daily Units Required").strong().small());
+                        ui.label(RichText::new("Daily Volume (m³)").strong().small());
+                        ui.end_row();
+                        for row in state
+                            .pi_calc
+                            .intermediate_demands
+                            .iter()
+                            .chain(state.pi_calc.raw_p0_demands.iter())
+                        {
+                            ui.label(&row.commodity);
+                            ui.label(
+                                RichText::new(&row.tier)
+                                    .color(if row.tier == "P0" {
+                                        theme::HUD_CYAN
+                                    } else {
+                                        theme::HUD_AMBER
+                                    })
+                                    .strong(),
+                            );
+                            ui.label(format!("{:.1}", row.units_per_product));
+                            ui.label(row.daily_units_needed.to_string());
+                            ui.label(format!("{:.1}", row.daily_volume_m3));
+                            ui.end_row();
+                        }
+                    });
             });
-        });
     });
 }
 
@@ -602,19 +667,25 @@ fn show_market_index(ui: &mut egui::Ui, state: &mut UtilitiesTabState) {
     let h = (ui.available_height() - 10.0).max(160.0);
     theme::well_frame().show(ui, |ui| {
         ui.set_min_size(egui::vec2(ui.available_width(), h));
-        ScrollArea::vertical().id_salt("market_idx_scroll").max_height(h).show(ui, |ui| {
-            egui::Grid::new("market_idx_grid").striped(true).min_col_width(180.0).show(ui, |ui| {
-                ui.label(RichText::new("Item / Mineral").strong());
-                ui.label(RichText::new("Baseline ISK").strong());
-                ui.label(RichText::new("Category / Type").strong());
-                ui.end_row();
-                for (name, price, cat) in &rows {
-                    ui.label(name);
-                    ui.label(theme::format_isk(*price));
-                    ui.label(RichText::new(*cat).color(theme::BONE_MUTED).small());
-                    ui.end_row();
-                }
+        ScrollArea::vertical()
+            .id_salt("market_idx_scroll")
+            .max_height(h)
+            .show(ui, |ui| {
+                egui::Grid::new("market_idx_grid")
+                    .striped(true)
+                    .min_col_width(180.0)
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Item / Mineral").strong());
+                        ui.label(RichText::new("Baseline ISK").strong());
+                        ui.label(RichText::new("Category / Type").strong());
+                        ui.end_row();
+                        for (name, price, cat) in &rows {
+                            ui.label(name);
+                            ui.label(theme::format_isk(*price));
+                            ui.label(RichText::new(*cat).color(theme::BONE_MUTED).small());
+                            ui.end_row();
+                        }
+                    });
             });
-        });
     });
 }
