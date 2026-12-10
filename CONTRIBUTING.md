@@ -11,7 +11,7 @@ This repository is the Standard Edition: a Rust application with no AI or LLM fe
 All contributions must follow these rules:
 
 - No ESI calls.
-- No AI, LLM, or local model code or dependencies.
+- No AI, LLM, or local model integrations, API calls, or dependencies inside the application itself (using AI/LLM coding tools to help write or review contributions is fine).
 - No telemetry or analytics.
 - No network connections except the XMPP and Mumble clients the user starts. See [DEVELOPER.md](DEVELOPER.md).
 - No credentials written to disk.
