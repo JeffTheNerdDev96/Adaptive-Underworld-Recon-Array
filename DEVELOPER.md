@@ -13,7 +13,8 @@ AURA-RUST/                          # Repository root
 ├── README.md, USER_GUIDE.md, ...   # Documentation
 ├── installers/                     # Platform install scripts (Windows, Linux, macOS)
 ├── docs/assets/                    # Screenshots used in README.md
-├── tools/                          # Local build and release tooling (git-ignored)
+├── tools/                          # Local build, release, and test/debug tooling (git-ignored)
+│   └── test-debug/                 # Standalone test suite and debug CLI (`aura-debug`)
 └── Adaptive-Underworld-Recon-Array/
     ├── Cargo.toml                  # Crate manifest (package: aura-rust, binary: aura)
     ├── assets/
@@ -23,7 +24,6 @@ AURA-RUST/                          # Repository root
     ├── src/
     │   ├── main.rs                 # Binary entry point: window setup, app icon, log cleanup
     │   ├── lib.rs                  # Library crate (aura_rust) exposing core, subsystems, ui
-    │   ├── tests.rs                # Unit tests (compiled only under cfg(test))
     │   ├── core/
     │   │   ├── alerts.rs           # Chimes, desktop notifications, global PTT key polling
     │   │   ├── config.rs           # AppConfig: settings persistence (no credentials)
@@ -50,7 +50,6 @@ AURA-RUST/                          # Repository root
     │       ├── app.rs              # Main window: header, tab bar, settings, credits, toasts
     │       ├── theme.rs            # Colors, button styles, Orbitron font
     │       └── tabs/               # One file per tab (10 tabs)
-    └── test/                       # Local integration-test crate (git-ignored; optional)
 ```
 
 ---
@@ -139,21 +138,23 @@ cargo build --release     # Release binary only: target/release/aura(.exe)
 
 ---
 
-## Tests
+## Tests and Debugging
 
-Run the unit tests from the repository root:
+All tests and local debugging utilities live outside the production crate in `tools/test-debug/` (git-ignored), keeping `Adaptive-Underworld-Recon-Array/` free of test code.
 
-```bash
-cargo test --locked --manifest-path Adaptive-Underworld-Recon-Array/Cargo.toml
-```
-
-The unit tests are in `Adaptive-Underworld-Recon-Array/src/tests.rs`. If you already have the git-ignored integration-test crate, run it separately from the repository root:
+Run the full test suite from the repository root:
 
 ```bash
-cargo test --locked --manifest-path Adaptive-Underworld-Recon-Array/test/Cargo.toml
+cargo test --manifest-path tools/test-debug/Cargo.toml
 ```
 
-Test coverage in the main crate:
+Run the local debug CLI (`aura-debug`) from the repository root:
+
+```bash
+cargo run --manifest-path tools/test-debug/Cargo.toml -- sde
+```
+
+Test coverage in `tools/test-debug/tests/`:
 
 - Opus framing and round trips (`rusty-opus`)
 - XMPP stanza parsing, ping classification, and roster handling
@@ -169,7 +170,7 @@ Test coverage in the main crate:
 
 ## Adding a Feature Checklist
 
-1. Put the logic in `subsystems/` with no UI code. Add unit tests in `src/tests.rs` or an integration test in `test/`.
+1. Put the logic in `subsystems/` with no UI code. Add tests in `tools/test-debug/tests/`.
 2. Put the UI in `ui/tabs/`. Keep the tab file focused on layout and input handling.
 3. Pass cross-tab actions through `core/events.rs`.
 4. Store only non-sensitive settings in `AppConfig`. Credentials must stay in memory.

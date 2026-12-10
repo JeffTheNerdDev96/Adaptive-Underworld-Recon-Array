@@ -7,6 +7,16 @@ This edition is in active development as **`v1.0.0-beta`** for launch alongside 
 
 ## [v1.0.0-beta] — In Development
 
+### 2026-12-09
+
+#### Changed
+
+- **Isolated All Tests & Debugging Utilities into `tools/test-debug/`:**
+  - Removed `Adaptive-Underworld-Recon-Array/src/tests.rs`, `#[cfg(test)] mod tests;` from `src/lib.rs`, and `Adaptive-Underworld-Recon-Array/test/` so zero test or debug harness code lives in the production crate.
+  - Consolidated all unit and integration test suites (`unit_tests`, `core_tests`, `intel_combat_tests`, `tactical_tests`, `utilities_fitting_tests`, `comms_tests` — 134 tests total) into the standalone `aura-test-debug` crate at `tools/test-debug/`.
+  - Added the `aura-debug` local diagnostic CLI (`tools/test-debug/src/main.rs`) for inspecting embedded SDE data and testing parsers (`sde`, `route`, `intel`, `combat`, `dscan`, `fit`).
+  - Updated `DEVELOPER.md` and `.github/workflows/ci.yml` to reference `tools/test-debug/`.
+
 ### 2026-12-08
 
 #### Added
