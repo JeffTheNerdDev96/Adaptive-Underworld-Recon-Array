@@ -15,12 +15,14 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 const FX_SEED: u64 = 0x517c_c1b7_2722_0a95;
 
+/// Fast non-cryptographic [`Hasher`] based on the FxHash multiply-rotate mix.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct FxHasher {
     hash: u64,
 }
 
 impl FxHasher {
+    /// Mix a 64-bit word into the running hash state.
     #[inline]
     fn add_to_hash(&mut self, word: u64) {
         self.hash = self.hash.rotate_left(5).bitxor(word).wrapping_mul(FX_SEED);
@@ -104,6 +106,9 @@ impl Hasher for FxHasher {
     }
 }
 
+/// [`std::hash::BuildHasher`] producing [`FxHasher`] instances.
 pub(crate) type FxBuildHasher = BuildHasherDefault<FxHasher>;
+/// Fast internal [`HashMap`] keyed with [`FxBuildHasher`].
 pub(crate) type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
+/// Fast internal [`HashSet`] keyed with [`FxBuildHasher`].
 pub(crate) type FxHashSet<T> = HashSet<T, FxBuildHasher>;

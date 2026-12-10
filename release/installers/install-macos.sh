@@ -6,14 +6,14 @@
 # ==============================================================================
 #
 # Usage:
-#   ./installers/install-macos.sh             # Build & install to ~/Applications/AURA.app
-#   ./installers/install-macos.sh --system    # Install to /Applications/AURA.app
-#   ./installers/install-macos.sh --uninstall # Remove AURA.app
+#   ./release/installers/install-macos.sh             # Build & install to ~/Applications/AURA.app
+#   ./release/installers/install-macos.sh --system    # Install to /Applications/AURA.app
+#   ./release/installers/install-macos.sh --uninstall # Remove AURA.app
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 CRATE_DIR="${REPO_ROOT}/Adaptive-Underworld-Recon-Array"
 
 APP_PARENT="${HOME}/Applications"

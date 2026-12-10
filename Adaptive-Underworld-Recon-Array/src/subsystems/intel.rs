@@ -39,16 +39,23 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
 
+/// Severity tier assigned to an incoming intel report or aggregated system threat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ThreatLevel {
+    /// System reported clear of hostiles.
     Clear,
+    /// Low-severity local activity without explicit escalation signals.
     Low,
+    /// Moderate threat such as small gangs or medium hull classes.
     Elevated,
+    /// High threat such as bubbles, battleships, or medium fleets.
     High,
+    /// Critical threat such as cynos, capitals, or large fleets (15+).
     Critical,
 }
 
 impl ThreatLevel {
+    /// Return the uppercase display label for this threat level.
     pub fn as_str(&self) -> &'static str {
         match self {
             ThreatLevel::Clear => "CLEAR",
@@ -60,26 +67,44 @@ impl ThreatLevel {
     }
 }
 
+/// Structured intel report parsed from an EVE chatlog line or manual entry.
 #[derive(Debug, Clone)]
 pub struct IntelReport {
+    /// Canonical EVE solar system name referenced by the report.
     pub system_name: String,
+    /// Character name of the reporting pilot (or `"Manual"`).
     pub reporter: String,
+    /// Source intel channel name.
     pub channel: String,
+    /// Timestamp string extracted from the log line.
     pub timestamp_str: String,
+    /// Monotonic local instant when the report was parsed.
     pub received_at: Instant,
+    /// Wall-clock UTC timestamp when the report was parsed.
     pub received_utc: DateTime<Utc>,
+    /// Computed threat severity tier.
     pub threat_level: ThreatLevel,
+    /// Canonical ship hull names detected in the message.
     pub ship_classes: Vec<String>,
+    /// Tactical summary pills (e.g. `"CYNO LIT"`, `"BUBBLE ON GATE"`).
     pub status_flags: Vec<String>,
+    /// Sanitized message body with HTML tags removed.
     pub raw_message: String,
+    /// Estimated hostile pilot count (0 when `is_clear` is true).
     pub pilot_count: usize,
+    /// Whether cyno/hotdrop keywords were detected.
     pub has_cyno: bool,
+    /// Whether interdiction bubble keywords were detected.
     pub has_bubble: bool,
+    /// Whether no-visual (`NV`) keywords were detected.
     pub is_nv: bool,
+    /// Whether the report marks the system as clear.
     pub is_clear: bool,
+    /// Jump distance from the pilot's current system (up to 15 hops), if known.
     pub hops_from_pilot: Option<usize>,
 }
 
+/// Compiled static regular expressions shared across intel and location parsing.
 struct IntelRegexes {
     chat_line_full: Regex,
     chat_line_short: Regex,
@@ -108,6 +133,7 @@ struct IntelRegexes {
 
 static INTEL_RE: OnceLock<IntelRegexes> = OnceLock::new();
 
+/// Lazily initialize and return the static intel regex registry.
 fn re() -> &'static IntelRegexes {
     INTEL_RE.get_or_init(|| IntelRegexes {
         chat_line_full: Regex::new(
@@ -154,6 +180,7 @@ fn re() -> &'static IntelRegexes {
     })
 }
 
+/// Substrings identifying EVE client session/header noise that must never trigger intel alerts.
 const SYSTEM_NOISE: &[&str] = &[
     "channel changed to local",
     "channel changed to",
@@ -166,6 +193,7 @@ const SYSTEM_NOISE: &[&str] = &[
     "channel id:",
 ];
 
+/// EVE server cluster names ignored when parsing `Connecting to ...` location lines.
 const SERVER_NOISE: &[&str] = &[
     "tranquility",
     "singularity",
@@ -174,6 +202,52 @@ const SERVER_NOISE: &[&str] = &[
     "thunderdome",
 ];
 
+/// Fast-path ASCII tokens indicating a line may carry a pilot location update.
+const LOCATION_HINTS: &[&[u8]] = &[
+    b"channel changed",
+    b"channel id",
+    b"jumping from",
+    b"connecting to",
+    b"listener:",
+];
+
+/// Ship class substrings mapped to the capital threat tier.
+const CAPITAL_TIER_TERMS: &[&[u8]] = &[
+    b"titan",
+    b"supercarrier",
+    b"dreadnought",
+    b"carrier",
+    b"force auxiliary",
+    b"capital",
+    b"rorqual",
+];
+
+/// Ship class substrings mapped to the battleship threat tier.
+const BATTLESHIP_TIER_TERMS: &[&[u8]] = &[b"battleship", b"marauder", b"black ops"];
+
+/// Ship class substrings mapped to the medium hull threat tier.
+const MEDIUM_TIER_TERMS: &[&[u8]] = &[
+    b"cruiser",
+    b"battlecruiser",
+    b"command ship",
+    b"recon",
+    b"logistics",
+    b"interdictor",
+    b"destroyer",
+];
+
+/// Ship class substrings mapped to the frigate/small hull threat tier.
+const FRIGATE_TIER_TERMS: &[&[u8]] = &[
+    b"frigate",
+    b"interceptor",
+    b"bomber",
+    b"covert",
+    b"electronic attack",
+    b"shuttle",
+    b"corvette",
+];
+
+/// Return `true` if `haystack` contains the lowercase ASCII `needle_lower` case-insensitively.
 #[inline]
 fn contains_ascii_icase(haystack: &[u8], needle_lower: &[u8]) -> bool {
     if needle_lower.is_empty() {
@@ -187,6 +261,15 @@ fn contains_ascii_icase(haystack: &[u8], needle_lower: &[u8]) -> bool {
         .any(|w| w.eq_ignore_ascii_case(needle_lower))
 }
 
+/// Return `true` if `haystack` contains any lowercase ASCII needle in `needles`.
+#[inline]
+fn contains_any_ascii_icase(haystack: &[u8], needles: &[&[u8]]) -> bool {
+    needles
+        .iter()
+        .any(|needle| contains_ascii_icase(haystack, needle))
+}
+
+/// Perform a case-insensitive substring check with a zero-allocation ASCII fast path.
 #[inline]
 fn contains_icase(haystack: &str, needle: &str) -> bool {
     if needle.is_ascii() && haystack.is_ascii() {
@@ -202,6 +285,7 @@ fn contains_icase(haystack: &str, needle: &str) -> bool {
     haystack.to_lowercase().contains(&needle.to_lowercase())
 }
 
+/// Strip ASCII control characters (except tab/newline) only when present, avoiding allocation otherwise.
 #[inline]
 fn strip_control_chars_cow(text: &str) -> Cow<'_, str> {
     if text.bytes().any(|b| b < 0x20 && b != b'\t' && b != b'\n') {
@@ -211,6 +295,18 @@ fn strip_control_chars_cow(text: &str) -> Cow<'_, str> {
     }
 }
 
+/// Strip HTML tags and trim surrounding whitespace, borrowing when no `<` is present.
+#[inline]
+fn strip_html_tags_cow<'a>(text: &'a str, rx: &IntelRegexes) -> Cow<'a, str> {
+    let trimmed = text.trim();
+    if trimmed.contains('<') {
+        Cow::Owned(rx.html_tags.replace_all(trimmed, "").trim().to_string())
+    } else {
+        Cow::Borrowed(trimmed)
+    }
+}
+
+/// Clamp `text` to `max_chars` bytes/characters without allocating when already within the bound.
 #[inline]
 fn clamp_text_cow(text: &str, max_chars: usize) -> Cow<'_, str> {
     if text.len() <= max_chars {
@@ -220,6 +316,7 @@ fn clamp_text_cow(text: &str, max_chars: usize) -> Cow<'_, str> {
     }
 }
 
+/// Join `tokens` with single spaces using a stack buffer when <= 128 bytes and pass the phrase to `f`.
 #[inline]
 fn with_joined_tokens<R>(tokens: &[&str], f: impl FnOnce(&str) -> R) -> R {
     let mut total_len = tokens.len().saturating_sub(1);
@@ -260,52 +357,39 @@ pub fn extract_channel_name(path: &Path) -> String {
     }
 }
 
-/// Extract pilot solar system location from Local chatlog or Gamelog lines.
-/// Anti-spoofing: rejects player chat lines (any `speaker >` other than `EVE System`).
-pub fn parse_location_line(line: &str) -> Option<(String, Option<i64>)> {
-    let raw_bytes = line.as_bytes();
-    if !(contains_ascii_icase(raw_bytes, b"channel changed")
-        || contains_ascii_icase(raw_bytes, b"channel id")
-        || contains_ascii_icase(raw_bytes, b"jumping from")
-        || contains_ascii_icase(raw_bytes, b"connecting to")
-        || contains_ascii_icase(raw_bytes, b"listener:"))
-    {
-        return None;
-    }
-
-    let rx = re();
-    let clean = strip_control_chars_cow(line);
-    let clean_trimmed = clean.trim();
-    let trimmed: Cow<'_, str> = if clean_trimmed.contains('<') {
-        Cow::Owned(
-            rx.html_tags
-                .replace_all(clean_trimmed, "")
-                .trim()
-                .to_string(),
-        )
-    } else {
-        Cow::Borrowed(clean_trimmed)
-    };
-
-    // Anti-spoofing: if this is a player chat message (`Speaker > ...`), only `EVE System` is trusted
+/// Return `true` if `trimmed` is a player chat line (`Speaker > ...`) whose speaker is not `EVE System`.
+fn is_spoofed_player_line(trimmed: &str, rx: &IntelRegexes) -> bool {
     if let Some(cap) = rx
         .chat_line_full
-        .captures(&trimmed)
-        .or_else(|| rx.chat_line_short.captures(&trimmed))
+        .captures(trimmed)
+        .or_else(|| rx.chat_line_short.captures(trimmed))
     {
-        let speaker = cap[2].trim();
-        if !speaker.eq_ignore_ascii_case("EVE System") {
-            return None;
-        }
-    } else if let Some(cap) = rx.chat_line_bare.captures(&trimmed) {
-        let speaker = cap[1].trim();
-        if !speaker.eq_ignore_ascii_case("EVE System") && !speaker.starts_with('[') {
-            return None;
-        }
+        return !cap[2].trim().eq_ignore_ascii_case("EVE System");
     }
+    if let Some(cap) = rx.chat_line_bare.captures(trimmed) {
+        let speaker = cap[1].trim();
+        return !speaker.eq_ignore_ascii_case("EVE System") && !speaker.starts_with('[');
+    }
+    false
+}
 
+/// Resolve a `Channel ID: ...` header line to a canonical solar system name and ID.
+fn parse_channel_id_location(trimmed: &str, rx: &IntelRegexes) -> Option<(String, Option<i64>)> {
+    let cap = rx.channel_id.captures(trimmed)?;
+    let id_str = cap.get(1).or_else(|| cap.get(2))?.as_str();
+    let sid = id_str.parse::<i64>().ok()?;
+    let abs_id = i64::try_from(sid.unsigned_abs()).ok()?;
+    if abs_id <= 30_000_000 {
+        return None;
+    }
+    let name = eve_map().system_name(abs_id)?;
+    Some((name.to_string(), Some(abs_id)))
+}
+
+/// Match location-change patterns against a sanitized, non-spoofed log line.
+fn match_location_pattern(trimmed: &str, rx: &IntelRegexes) -> Option<(String, Option<i64>)> {
     let map = eve_map();
-    if let Some(cap) = rx.local_change.captures(&trimmed) {
+    if let Some(cap) = rx.local_change.captures(trimmed) {
         let sys_raw = cap[1].trim().trim_end_matches(['.', '!', ' ']);
         if let Some((id, name)) = map.lookup_system_name(sys_raw) {
             return Some((name.to_string(), Some(id)));
@@ -315,37 +399,45 @@ pub fn parse_location_line(line: &str) -> Option<(String, Option<i64>)> {
         }
     }
 
-    if let Some(cap) = rx.channel_id.captures(&trimmed) {
-        let id_str = cap.get(1).or_else(|| cap.get(2)).map(|m| m.as_str());
-        if let Some(s) = id_str
-            && let Ok(sid) = s.parse::<i64>()
-            && let Ok(abs_id) = i64::try_from(sid.unsigned_abs())
-            && abs_id > 30_000_000
-            && let Some(name) = map.system_name(abs_id)
-        {
-            return Some((name.to_string(), Some(abs_id)));
-        }
+    if let Some(loc) = parse_channel_id_location(trimmed, rx) {
+        return Some(loc);
     }
 
-    if let Some(cap) = rx.jumping_to.captures(&trimmed) {
+    if let Some(cap) = rx.jumping_to.captures(trimmed) {
         let sys_raw = cap[1].trim();
         if let Some((id, name)) = map.lookup_system_name(sys_raw) {
             return Some((name.to_string(), Some(id)));
         }
     }
 
-    if let Some(cap) = rx.connecting_to.captures(&trimmed) {
+    if let Some(cap) = rx.connecting_to.captures(trimmed) {
         let sys_raw = cap[1].trim();
-        if !SERVER_NOISE
+        let is_server_noise = SERVER_NOISE
             .iter()
-            .any(|s| contains_ascii_icase(sys_raw.as_bytes(), s.as_bytes()))
-            && let Some((id, name)) = map.lookup_system_name(sys_raw)
-        {
+            .any(|s| contains_ascii_icase(sys_raw.as_bytes(), s.as_bytes()));
+        if !is_server_noise && let Some((id, name)) = map.lookup_system_name(sys_raw) {
             return Some((name.to_string(), Some(id)));
         }
     }
 
     None
+}
+
+/// Extract pilot solar system location from Local chatlog or Gamelog lines.
+/// Anti-spoofing: rejects player chat lines (any `speaker >` other than `EVE System`).
+pub fn parse_location_line(line: &str) -> Option<(String, Option<i64>)> {
+    if !contains_any_ascii_icase(line.as_bytes(), LOCATION_HINTS) {
+        return None;
+    }
+
+    let rx = re();
+    let clean = strip_control_chars_cow(line);
+    let trimmed = strip_html_tags_cow(&clean, rx);
+    if is_spoofed_player_line(&trimmed, rx) {
+        return None;
+    }
+
+    match_location_pattern(&trimmed, rx)
 }
 
 /// Extract hostile pilot count and whether an explicit count token (e.g. `+1`, `5x`) was present.
@@ -382,6 +474,7 @@ pub fn extract_pilot_count_explicit(text: &str) -> (usize, bool) {
     (1, false)
 }
 
+/// Extract the estimated hostile pilot count from an intel message, defaulting to `1`.
 pub fn extract_pilot_count(text: &str) -> usize {
     extract_pilot_count_explicit(text).0
 }
@@ -398,37 +491,226 @@ fn clean_token_slices(message: &str) -> Vec<&str> {
 /// Classify a ship class string into threat tier buckets (capital, battleship, medium, frigate).
 fn classify_ship_tier(ship_class: &str) -> (bool, bool, bool, bool) {
     let b = ship_class.as_bytes();
-    let is_cap = contains_ascii_icase(b, b"titan")
-        || contains_ascii_icase(b, b"supercarrier")
-        || contains_ascii_icase(b, b"dreadnought")
-        || contains_ascii_icase(b, b"carrier")
-        || contains_ascii_icase(b, b"force auxiliary")
-        || contains_ascii_icase(b, b"capital")
-        || contains_ascii_icase(b, b"rorqual");
-    let is_bs = !is_cap
-        && (contains_ascii_icase(b, b"battleship")
-            || contains_ascii_icase(b, b"marauder")
-            || contains_ascii_icase(b, b"black ops"));
-    let is_med = !is_cap
-        && !is_bs
-        && (contains_ascii_icase(b, b"cruiser")
-            || contains_ascii_icase(b, b"battlecruiser")
-            || contains_ascii_icase(b, b"command ship")
-            || contains_ascii_icase(b, b"recon")
-            || contains_ascii_icase(b, b"logistics")
-            || contains_ascii_icase(b, b"interdictor")
-            || contains_ascii_icase(b, b"destroyer"));
-    let is_frig = !is_cap
-        && !is_bs
-        && !is_med
-        && (contains_ascii_icase(b, b"frigate")
-            || contains_ascii_icase(b, b"interceptor")
-            || contains_ascii_icase(b, b"bomber")
-            || contains_ascii_icase(b, b"covert")
-            || contains_ascii_icase(b, b"electronic attack")
-            || contains_ascii_icase(b, b"shuttle")
-            || contains_ascii_icase(b, b"corvette"));
+    let is_cap = contains_any_ascii_icase(b, CAPITAL_TIER_TERMS);
+    let is_bs = !is_cap && contains_any_ascii_icase(b, BATTLESHIP_TIER_TERMS);
+    let is_med = !is_cap && !is_bs && contains_any_ascii_icase(b, MEDIUM_TIER_TERMS);
+    let is_frig = !is_cap && !is_bs && !is_med && contains_any_ascii_icase(b, FRIGATE_TIER_TERMS);
     (is_cap, is_bs, is_med, is_frig)
+}
+
+/// Ship hulls and tier flags extracted from message tokens.
+struct ParsedShipTokens {
+    ships: Vec<String>,
+    has_cap: bool,
+    has_bs: bool,
+    has_med: bool,
+    has_frig: bool,
+}
+
+/// Consolidated threat and status signals derived from an intel message.
+struct ThreatSignals {
+    has_cyno: bool,
+    has_bubble: bool,
+    is_nv: bool,
+    is_clear: bool,
+    pilot_count: usize,
+    has_capital: bool,
+    has_bs: bool,
+    has_med: bool,
+    has_frig: bool,
+    has_ships: bool,
+}
+
+/// Split a trimmed chat line into `(timestamp, speaker, message_body)`.
+fn extract_chat_header<'a>(
+    trimmed: &'a str,
+    rx: &IntelRegexes,
+) -> Option<(Cow<'a, str>, &'a str, &'a str)> {
+    if let Some(cap) = rx
+        .chat_line_full
+        .captures(trimmed)
+        .or_else(|| rx.chat_line_short.captures(trimmed))
+    {
+        return Some((
+            Cow::Borrowed(cap.get(1)?.as_str().trim()),
+            cap.get(2)?.as_str().trim(),
+            cap.get(3)?.as_str(),
+        ));
+    }
+    if let Some(cap) = rx.chat_line_bare.captures(trimmed) {
+        return Some((
+            Cow::Owned(Utc::now().format("%Y.%m.%d %H:%M:%S").to_string()),
+            cap.get(1)?.as_str().trim(),
+            cap.get(2)?.as_str(),
+        ));
+    }
+    Some((
+        Cow::Owned(Utc::now().format("%Y.%m.%d %H:%M:%S").to_string()),
+        "Manual",
+        trimmed,
+    ))
+}
+
+/// Match a canonical EVE solar system name in `tokens` (4->2 word n-grams first, then single tokens).
+fn match_system_in_tokens(tokens: &[&str]) -> Option<String> {
+    let map = eve_map();
+    for n in (2..=4).rev() {
+        if tokens.len() < n {
+            continue;
+        }
+        for window in tokens.windows(n) {
+            if let Some(sys_name) = with_joined_tokens(window, |phrase| {
+                map.lookup_system_name(phrase).map(|(_, name)| name)
+            }) {
+                return Some(sys_name.to_string());
+            }
+        }
+    }
+    for &tok in tokens {
+        if tok.len() < 2 {
+            continue;
+        }
+        if let Some((_, sys_name)) = map.lookup_system_name(tok) {
+            return Some(sys_name.to_string());
+        }
+    }
+    None
+}
+
+/// Scan `tokens` with greedy 4->1 n-gram matching to collect canonical ship hulls and tier flags.
+fn extract_ship_tokens(tokens: &[&str]) -> ParsedShipTokens {
+    let mut parsed = ParsedShipTokens {
+        ships: Vec::new(),
+        has_cap: false,
+        has_bs: false,
+        has_med: false,
+        has_frig: false,
+    };
+    let ships_idx = ships_data();
+    let mut i = 0;
+    while i < tokens.len() {
+        let mut matched_len = 0usize;
+        for n in (1..=4).rev() {
+            if i + n > tokens.len() {
+                continue;
+            }
+            if let Some((canon, ship_info)) =
+                with_joined_tokens(&tokens[i..i + n], |phrase| ships_idx.lookup_ship(phrase))
+            {
+                if !parsed.ships.iter().any(|s| s == canon) {
+                    parsed.ships.push(canon.to_string());
+                }
+                let (cap, bs, med, frig) = classify_ship_tier(&ship_info.ship_class);
+                parsed.has_cap |= cap;
+                parsed.has_bs |= bs;
+                parsed.has_med |= med;
+                parsed.has_frig |= frig;
+                matched_len = n;
+                break;
+            }
+        }
+        i += matched_len.max(1);
+    }
+    parsed
+}
+
+/// Evaluate threat keywords, clear/negation rules, pilot counts, and hull tiers for `message`.
+fn evaluate_threat_signals(
+    message: &str,
+    parsed_ships: &ParsedShipTokens,
+    rx: &IntelRegexes,
+) -> ThreatSignals {
+    let has_cyno = rx.cyno.is_match(message);
+    let has_bubble = rx.bubble.is_match(message);
+    let is_nv = rx.nv.is_match(message);
+    let (raw_count, has_explicit_count) = extract_pilot_count_explicit(message);
+
+    // Clear negation & hostile override: negated clear ("not clear", "unclear", "unsafe") or
+    // explicit hostile indicators (ships, cyno, bubble, explicit pilot count like "+1") override CLEAR.
+    let has_ships = !parsed_ships.ships.is_empty();
+    let has_explicit_hostile = has_cyno || has_bubble || has_ships || has_explicit_count;
+    let is_clear =
+        rx.clear.is_match(message) && !rx.clear_negated.is_match(message) && !has_explicit_hostile;
+    let pilot_count = if is_clear { 0 } else { raw_count };
+
+    let sanitized_for_cap: Cow<'_, str> = if contains_ascii_icase(message.as_bytes(), b"super") {
+        rx.super_intensifier.replace_all(message, "")
+    } else {
+        Cow::Borrowed(message)
+    };
+    let has_capital = parsed_ships.has_cap || rx.capital_kw.is_match(&sanitized_for_cap);
+    let has_bs = parsed_ships.has_bs || rx.battleship_kw.is_match(message);
+    let has_med = parsed_ships.has_med || rx.medium_kw.is_match(message);
+    let has_frig = parsed_ships.has_frig || rx.frigate_kw.is_match(message);
+
+    ThreatSignals {
+        has_cyno,
+        has_bubble,
+        is_nv,
+        is_clear,
+        pilot_count,
+        has_capital,
+        has_bs,
+        has_med,
+        has_frig,
+        has_ships,
+    }
+}
+
+/// Map evaluated `ThreatSignals` to a discrete `ThreatLevel`.
+fn classify_threat_level(signals: &ThreatSignals) -> ThreatLevel {
+    if signals.is_clear {
+        ThreatLevel::Clear
+    } else if signals.has_cyno || signals.has_capital || signals.pilot_count >= 15 {
+        ThreatLevel::Critical
+    } else if signals.has_bubble || signals.has_bs || signals.pilot_count >= 6 {
+        ThreatLevel::High
+    } else if signals.has_med || signals.pilot_count >= 2 || signals.has_ships {
+        ThreatLevel::Elevated
+    } else {
+        ThreatLevel::Low
+    }
+}
+
+/// Build structured tactical status flag labels for UI pills and desktop notifications.
+fn build_status_flags(signals: &ThreatSignals) -> Vec<String> {
+    if signals.is_clear {
+        return vec!["SYSTEM CLEAR".to_string()];
+    }
+    let mut flags = Vec::new();
+    if signals.has_capital {
+        flags.push("CAPITAL SPIKE".to_string());
+    }
+    if signals.pilot_count >= 25 {
+        flags.push("FLEET SPIKE (25+)".to_string());
+    } else if signals.pilot_count >= 10 {
+        flags.push("FLEET SPIKE (10+)".to_string());
+    } else if signals.pilot_count >= 2 {
+        flags.push("GANG IN LOCAL".to_string());
+    }
+    if signals.has_cyno {
+        flags.push("CYNO LIT".to_string());
+    }
+    if signals.has_bs {
+        flags.push("BATTLESHIP CONTACT".to_string());
+    }
+    if signals.has_bubble {
+        flags.push("BUBBLE ON GATE".to_string());
+    }
+    if signals.is_nv {
+        flags.push("NO VISUAL / NV".to_string());
+    }
+    if signals.has_frig && flags.is_empty() {
+        flags.push("FRIGATE CONTACT".to_string());
+    }
+    if flags.is_empty() {
+        flags.push(if signals.has_ships {
+            "HOSTILE CONTACT".to_string()
+        } else {
+            "LOCAL ACTIVITY".to_string()
+        });
+    }
+    flags
 }
 
 /// Parse a single EVE chat line into an `IntelReport` if it references a solar system.
@@ -440,6 +722,7 @@ pub fn parse_intel_line(
     parse_intel_line_inner(raw_line, channel_name, pilot_system, true)
 }
 
+/// Internal intel line parser with optional deferred hop-distance computation for batch tailing.
 fn parse_intel_line_inner(
     raw_line: &str,
     channel_name: &str,
@@ -454,194 +737,31 @@ fn parse_intel_line_inner(
     }
 
     let rx = re();
-    let (time_str, speaker, raw_msg): (Cow<'_, str>, &str, &str) =
-        if let Some(cap) = rx.chat_line_full.captures(trimmed) {
-            (
-                Cow::Borrowed(cap.get(1)?.as_str().trim()),
-                cap.get(2)?.as_str().trim(),
-                cap.get(3)?.as_str(),
-            )
-        } else if let Some(cap) = rx.chat_line_short.captures(trimmed) {
-            (
-                Cow::Borrowed(cap.get(1)?.as_str().trim()),
-                cap.get(2)?.as_str().trim(),
-                cap.get(3)?.as_str(),
-            )
-        } else if let Some(cap) = rx.chat_line_bare.captures(trimmed) {
-            (
-                Cow::Owned(Utc::now().format("%Y.%m.%d %H:%M:%S").to_string()),
-                cap.get(1)?.as_str().trim(),
-                cap.get(2)?.as_str(),
-            )
-        } else {
-            (
-                Cow::Owned(Utc::now().format("%Y.%m.%d %H:%M:%S").to_string()),
-                "Manual",
-                trimmed,
-            )
-        };
-
+    let (time_str, speaker, raw_msg) = extract_chat_header(trimmed, rx)?;
     // Never classify EVE System session messages as hostile intel
     if speaker.eq_ignore_ascii_case("EVE System") {
         return None;
     }
 
-    let message: Cow<'_, str> = if raw_msg.contains('<') {
-        Cow::Owned(rx.html_tags.replace_all(raw_msg, "").trim().to_string())
-    } else {
-        Cow::Borrowed(raw_msg.trim())
-    };
+    let message = strip_html_tags_cow(raw_msg, rx);
     if message.is_empty() {
         return None;
     }
-    let msg_bytes = message.as_bytes();
     if SYSTEM_NOISE
         .iter()
-        .any(|p| contains_ascii_icase(msg_bytes, p.as_bytes()))
+        .any(|p| contains_ascii_icase(message.as_bytes(), p.as_bytes()))
     {
         return None;
     }
 
-    // Whole-word token-boundary solar system matching (multi-word 4->2 n-grams first, then 1-token)
-    let map = eve_map();
     let tokens = clean_token_slices(&message);
-    let mut matched_system: Option<String> = None;
-
-    'ngram_sys: for n in (2..=4).rev() {
-        if tokens.len() < n {
-            continue;
-        }
-        for window in tokens.windows(n) {
-            if let Some(sys_name) = with_joined_tokens(window, |phrase| {
-                map.lookup_system_name(phrase).map(|(_, name)| name)
-            }) {
-                matched_system = Some(sys_name.to_string());
-                break 'ngram_sys;
-            }
-        }
-    }
-    if matched_system.is_none() {
-        for &tok in &tokens {
-            if tok.len() < 2 {
-                continue;
-            }
-            if let Some((_, sys_name)) = map.lookup_system_name(tok) {
-                matched_system = Some(sys_name.to_string());
-                break;
-            }
-        }
-    }
-
-    let system_name = matched_system?;
-
-    let has_cyno = rx.cyno.is_match(&message);
-    let has_bubble = rx.bubble.is_match(&message);
-    let is_nv = rx.nv.is_match(&message);
-    let (raw_count, has_explicit_count) = extract_pilot_count_explicit(&message);
-
-    // 4->1 token n-gram ship hull matching + class-based threat promotion
-    let mut ships = Vec::new();
-    let mut ship_has_cap = false;
-    let mut ship_has_bs = false;
-    let mut ship_has_med = false;
-    let mut ship_has_frig = false;
-    let ships_idx = ships_data();
-    let mut i = 0;
-    while i < tokens.len() {
-        let mut matched_len = 0usize;
-        for n in (1..=4).rev() {
-            if i + n > tokens.len() {
-                continue;
-            }
-            if let Some((canon, ship_info)) =
-                with_joined_tokens(&tokens[i..i + n], |phrase| ships_idx.lookup_ship(phrase))
-            {
-                if !ships.iter().any(|s| s == canon) {
-                    ships.push(canon.to_string());
-                }
-                let (cap, bs, med, frig) = classify_ship_tier(&ship_info.ship_class);
-                ship_has_cap |= cap;
-                ship_has_bs |= bs;
-                ship_has_med |= med;
-                ship_has_frig |= frig;
-                matched_len = n;
-                break;
-            }
-        }
-        i += matched_len.max(1);
-    }
-
-    // Clear negation & hostile override: negated clear ("not clear", "unclear", "unsafe") or
-    // explicit hostile indicators (ships, cyno, bubble, explicit pilot count like "+1") override CLEAR.
-    let has_explicit_hostile = has_cyno || has_bubble || !ships.is_empty() || has_explicit_count;
-    let is_clear = rx.clear.is_match(&message)
-        && !rx.clear_negated.is_match(&message)
-        && !has_explicit_hostile;
-    let pilot_count = if is_clear { 0 } else { raw_count };
-
-    let sanitized_for_cap: Cow<'_, str> = if contains_ascii_icase(msg_bytes, b"super") {
-        rx.super_intensifier.replace_all(&message, "")
-    } else {
-        Cow::Borrowed(&message)
-    };
-    let has_capital = ship_has_cap || rx.capital_kw.is_match(&sanitized_for_cap);
-    let has_bs = ship_has_bs || rx.battleship_kw.is_match(&message);
-    let has_med = ship_has_med || rx.medium_kw.is_match(&message);
-    let has_frig = ship_has_frig || rx.frigate_kw.is_match(&message);
-
-    let threat_level = if is_clear {
-        ThreatLevel::Clear
-    } else if has_cyno || has_capital || pilot_count >= 15 {
-        ThreatLevel::Critical
-    } else if has_bubble || has_bs || pilot_count >= 6 {
-        ThreatLevel::High
-    } else if has_med || pilot_count >= 2 || !ships.is_empty() {
-        ThreatLevel::Elevated
-    } else {
-        ThreatLevel::Low
-    };
-
-    // Structured tactical status flags for card pills & desktop notifications
-    let mut status_flags = Vec::new();
-    if is_clear {
-        status_flags.push("SYSTEM CLEAR".to_string());
-    } else {
-        if has_capital {
-            status_flags.push("CAPITAL SPIKE".to_string());
-        }
-        if pilot_count >= 25 {
-            status_flags.push("FLEET SPIKE (25+)".to_string());
-        } else if pilot_count >= 10 {
-            status_flags.push("FLEET SPIKE (10+)".to_string());
-        } else if pilot_count >= 2 {
-            status_flags.push("GANG IN LOCAL".to_string());
-        }
-        if has_cyno {
-            status_flags.push("CYNO LIT".to_string());
-        }
-        if has_bs {
-            status_flags.push("BATTLESHIP CONTACT".to_string());
-        }
-        if has_bubble {
-            status_flags.push("BUBBLE ON GATE".to_string());
-        }
-        if is_nv {
-            status_flags.push("NO VISUAL / NV".to_string());
-        }
-        if has_frig && status_flags.is_empty() {
-            status_flags.push("FRIGATE CONTACT".to_string());
-        }
-        if status_flags.is_empty() {
-            status_flags.push(if !ships.is_empty() {
-                "HOSTILE CONTACT".to_string()
-            } else {
-                "LOCAL ACTIVITY".to_string()
-            });
-        }
-    }
-
+    let system_name = match_system_in_tokens(&tokens)?;
+    let parsed_ships = extract_ship_tokens(&tokens);
+    let signals = evaluate_threat_signals(&message, &parsed_ships, rx);
+    let threat_level = classify_threat_level(&signals);
+    let status_flags = build_status_flags(&signals);
     let hops_from_pilot = if compute_hops && !pilot_system.is_empty() {
-        map.hop_distance(pilot_system, &system_name, 15)
+        eve_map().hop_distance(pilot_system, &system_name, 15)
     } else {
         None
     };
@@ -654,14 +774,14 @@ fn parse_intel_line_inner(
         received_at: Instant::now(),
         received_utc: Utc::now(),
         threat_level,
-        ship_classes: ships,
+        ship_classes: parsed_ships.ships,
         status_flags,
         raw_message: message.into_owned(),
-        pilot_count,
-        has_cyno,
-        has_bubble,
-        is_nv,
-        is_clear,
+        pilot_count: signals.pilot_count,
+        has_cyno: signals.has_cyno,
+        has_bubble: signals.has_bubble,
+        is_nv: signals.is_nv,
+        is_clear: signals.is_clear,
         hops_from_pilot,
     })
 }
@@ -796,6 +916,7 @@ pub struct IntelPollBatch {
 }
 
 impl IntelPollBatch {
+    /// Return `true` when this poll batch contains no location, report, or channel updates.
     pub fn is_empty(&self) -> bool {
         self.new_location.is_none()
             && self.raw_reports.is_empty()
@@ -867,7 +988,127 @@ enum TailedLogKind {
     Gamelog,
 }
 
+/// Filter settings for processing newly tailed lines from a log file.
+struct TailLineFilter<'a> {
+    filter_char: &'a str,
+    restrict_char: bool,
+    allow_local_as_intel: bool,
+}
+
+impl TailLineFilter<'_> {
+    /// Returns `true` when `listener` matches the active character filter (or no filter is set).
+    fn matches_listener(&self, listener: Option<&str>) -> bool {
+        !self.restrict_char
+            || listener
+                .map(|p| p.eq_ignore_ascii_case(self.filter_char))
+                .unwrap_or(true)
+    }
+}
+
+/// Push `name` into `active_names` only if it is not already present.
+fn push_unique_channel(active_names: &mut Vec<String>, name: String) {
+    if !active_names.contains(&name) {
+        active_names.push(name);
+    }
+}
+
+/// Read newly appended bytes from a single tailed log file and decode complete lines.
+fn read_tailed_file_delta(tf: &mut TailedFile, read_buf: &mut Vec<u8>) -> Option<Vec<String>> {
+    // Stat before opening: skip File::open completely when unchanged.
+    let sym_meta = fs::symlink_metadata(&tf.path).ok()?;
+    if !sym_meta.is_file() || sym_meta.file_type().is_symlink() {
+        return None;
+    }
+    let stat_len = sym_meta.len();
+    if stat_len > MAX_SAFE_LOG_BYTES {
+        return None;
+    }
+    if stat_len < tf.offset {
+        tf.offset = 0;
+        tf.decoder.reset();
+    }
+    if stat_len == tf.offset {
+        return None;
+    }
+
+    let mut file = File::open(&tf.path).ok()?;
+    let len = file.metadata().map(|m| m.len()).unwrap_or(stat_len);
+    if len > MAX_SAFE_LOG_BYTES {
+        return None;
+    }
+    if len < tf.offset {
+        tf.offset = 0;
+        tf.decoder.reset();
+    }
+    if len == tf.offset {
+        return None;
+    }
+    file.seek(SeekFrom::Start(tf.offset)).ok()?;
+
+    let to_read = (len - tf.offset).min(131_072) as usize;
+    read_buf.resize(to_read, 0);
+    let n = file.read(&mut read_buf[..to_read]).ok()?;
+    if n == 0 {
+        return None;
+    }
+    tf.offset += n as u64;
+    tf.last_activity = Instant::now();
+    Some(tf.decoder.feed(&read_buf[..n]))
+}
+
+/// Process decoded lines from a tailed file for location updates and intel reports.
+fn process_tailed_lines(
+    tf: &TailedFile,
+    lines: Vec<String>,
+    filter: &TailLineFilter<'_>,
+    character_locations: &mut HashMap<String, String>,
+    batch: &mut IntelPollBatch,
+) {
+    let char_matches = filter.matches_listener(tf.listener.as_deref());
+    let emit_intel = !tf.is_gamelog && (!tf.is_local || filter.allow_local_as_intel);
+
+    for line in lines {
+        if (tf.is_local || tf.is_gamelog)
+            && let Some((loc, _)) = parse_location_line(&line)
+        {
+            if let Some(ref pilot) = tf.listener {
+                let changed = character_locations
+                    .get(pilot)
+                    .is_none_or(|prev| prev != &loc);
+                if changed {
+                    character_locations.insert(pilot.clone(), loc.clone());
+                    batch.character_locations.push((pilot.clone(), loc.clone()));
+                }
+            }
+            if char_matches {
+                batch.new_location = Some(loc);
+            }
+        }
+        if emit_intel
+            && let Some(rep) = parse_intel_line_inner(&line, &tf.channel, "", false)
+        {
+            batch.raw_reports.push(rep);
+        }
+    }
+}
+
+/// Populate `hops_from_pilot` on all raw intel reports relative to `effective_sys`.
+fn enrich_report_hops(raw_reports: &mut [IntelReport], effective_sys: &str) {
+    if raw_reports.is_empty() || effective_sys.is_empty() {
+        return;
+    }
+    let map = eve_map();
+    let dists = map.hop_distances_from(effective_sys, 15);
+    for rep in raw_reports {
+        rep.hops_from_pilot = map.system_index(&rep.system_name).and_then(|idx| {
+            let d = dists[idx];
+            (d <= 15).then_some(usize::from(d))
+        });
+    }
+}
+
 impl IntelLogTailer {
+    /// Create a new passive EVE chatlog/gamelog tailer with empty state.
     pub fn new() -> Self {
         Self {
             tailed_files: HashMap::new(),
@@ -894,234 +1135,28 @@ impl IntelLogTailer {
         params: IntelPollParams<'_>,
         shared_gamelogs: Option<&[(SystemTime, PathBuf)]>,
     ) -> IntelPollBatch {
-        let config_changed = self
-            .last_config
-            .as_ref()
-            .is_none_or(|c| !c.matches(&params));
-        if config_changed {
-            self.tailed_files.clear();
-            self.last_scan = None;
-            self.last_active_channels.clear();
-            self.has_emitted_channels = false;
-            self.canon_chatlogs_root = fs::canonicalize(params.chatlogs_dir).ok();
-            self.canon_gamelogs_root = fs::canonicalize(params.gamelogs_dir).ok();
-            self.last_config = Some(LastIntelConfig {
-                chatlogs_dir: params.chatlogs_dir.to_path_buf(),
-                gamelogs_dir: params.gamelogs_dir.to_path_buf(),
-                allowed_channels: params.allowed_channels.to_vec(),
-                allow_local_as_intel: params.allow_local_as_intel,
-            });
+        self.reset_if_config_changed(&params);
+
+        let filter_char = params.monitored_character.trim();
+        let filter = TailLineFilter {
+            filter_char,
+            restrict_char: !filter_char.is_empty() && !filter_char.eq_ignore_ascii_case("Auto"),
+            allow_local_as_intel: params.allow_local_as_intel,
+        };
+        let max_locals = params.max_multibox_clients.clamp(1, 32);
+
+        let mut batch = IntelPollBatch {
+            new_location: self.lookup_restricted_location(&filter, params.pilot_system),
+            raw_reports: Vec::new(),
+            active_tailed_channels: None,
+            discovered_characters: Vec::new(),
+            character_locations: Vec::new(),
+        };
+
+        if self.is_directory_scan_due() {
+            self.scan_directories(&params, shared_gamelogs, &filter, max_locals, &mut batch);
         }
 
-        let IntelPollParams {
-            chatlogs_dir,
-            gamelogs_dir,
-            allowed_channels,
-            allow_local_as_intel,
-            monitored_character,
-            max_multibox_clients,
-            pilot_system,
-        } = params;
-        let filter_char = monitored_character.trim();
-        let restrict_char = !filter_char.is_empty() && !filter_char.eq_ignore_ascii_case("Auto");
-
-        let mut new_location: Option<String> = None;
-        let mut active_tailed_channels: Option<Vec<String>> = None;
-        let mut new_discovered_characters: Vec<String> = Vec::new();
-        let mut changed_character_locations: Vec<(String, String)> = Vec::new();
-        let max_locals = max_multibox_clients.clamp(1, 32);
-
-        if restrict_char
-            && let Some(known_sys) = self
-                .character_locations
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(filter_char))
-                .map(|(_, v)| v.clone())
-            && pilot_system != known_sys
-        {
-            new_location = Some(known_sys);
-        }
-
-        let needs_scan = self
-            .last_scan
-            .map(|t| t.elapsed() >= Duration::from_secs(4))
-            .unwrap_or(true);
-        if needs_scan {
-            self.last_scan = Some(Instant::now());
-            let mut active_names: Vec<String> = Vec::new();
-
-            // 1. Scan Chatlogs (Local + up to 20 matching intel channels)
-            if chatlogs_dir.is_dir() {
-                if self.canon_chatlogs_root.is_none() {
-                    self.canon_chatlogs_root = fs::canonicalize(chatlogs_dir).ok();
-                }
-                match scan_txt_logs_by_mtime(chatlogs_dir) {
-                    Err(e) => {
-                        crate::core::error_handler::log_diagnostic_error(
-                            crate::core::error_handler::AuraErrorCode::LogDirInaccessible,
-                            "IntelLogTailer::poll(chatlogs)",
-                            &format!("{}: {}", chatlogs_dir.display(), e),
-                        );
-                    }
-                    Ok(candidates) => {
-                        let mut local_added = 0usize;
-                        let mut local_scanned = 0usize;
-                        let mut other_added = 0usize;
-                        for (_, path) in candidates {
-                            if local_added >= max_locals && other_added >= 20 {
-                                break;
-                            }
-                            let ch = extract_channel_name(&path);
-                            let is_local = ch.eq_ignore_ascii_case("Local");
-                            if is_local {
-                                if local_added >= max_locals || local_scanned >= max_locals * 2 {
-                                    continue;
-                                }
-                                local_scanned += 1;
-                                if self.tailed_files.contains_key(&path) {
-                                    if !active_names.contains(&ch) {
-                                        active_names.push(ch);
-                                    }
-                                    local_added += 1;
-                                    continue;
-                                }
-
-                                let (listener, init_loc) = read_header_metadata(&path);
-                                if let Some(ref pilot) = listener {
-                                    if !self
-                                        .discovered_characters
-                                        .iter()
-                                        .any(|c| c.eq_ignore_ascii_case(pilot))
-                                    {
-                                        self.discovered_characters.push(pilot.clone());
-                                        new_discovered_characters.push(pilot.clone());
-                                    }
-                                    if let Some(ref loc) = init_loc
-                                        && !self.character_locations.contains_key(pilot)
-                                    {
-                                        self.character_locations.insert(pilot.clone(), loc.clone());
-                                        changed_character_locations
-                                            .push((pilot.clone(), loc.clone()));
-                                    }
-                                }
-                                let canon_root = self.canon_chatlogs_root.clone();
-                                let root = match canon_root.as_deref() {
-                                    Some(cr) => LogRoot::Canonical(cr),
-                                    None => LogRoot::Raw(chatlogs_dir),
-                                };
-                                if self.register_tailed_file(
-                                    path,
-                                    root,
-                                    ch.clone(),
-                                    listener.clone(),
-                                    TailedLogKind::Local,
-                                ) {
-                                    if !active_names.contains(&ch) {
-                                        active_names.push(ch);
-                                    }
-                                    if let Some(loc) = init_loc {
-                                        let ok = !restrict_char
-                                            || listener
-                                                .as_deref()
-                                                .map(|p| p.eq_ignore_ascii_case(filter_char))
-                                                .unwrap_or(true);
-                                        if ok {
-                                            new_location = Some(loc);
-                                        }
-                                    }
-                                    local_added += 1;
-                                }
-                            } else if other_added < 20
-                                && channel_matches_filter(&ch, allowed_channels)
-                            {
-                                if self.tailed_files.contains_key(&path) {
-                                    if !active_names.contains(&ch) {
-                                        active_names.push(ch);
-                                    }
-                                    other_added += 1;
-                                    continue;
-                                }
-                                let canon_root = self.canon_chatlogs_root.clone();
-                                let root = match canon_root.as_deref() {
-                                    Some(cr) => LogRoot::Canonical(cr),
-                                    None => LogRoot::Raw(chatlogs_dir),
-                                };
-                                if self.register_tailed_file(
-                                    path,
-                                    root,
-                                    ch.clone(),
-                                    None,
-                                    TailedLogKind::IntelChannel,
-                                ) {
-                                    if !active_names.contains(&ch) {
-                                        active_names.push(ch);
-                                    }
-                                    other_added += 1;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 2. Scan Gamelogs (for `Jumping from X to Y` / `Connecting to X` location tracking)
-            if gamelogs_dir.is_dir() {
-                if self.canon_gamelogs_root.is_none() {
-                    self.canon_gamelogs_root = fs::canonicalize(gamelogs_dir).ok();
-                }
-                let owned_gfiles;
-                let gfiles: Option<&[(SystemTime, PathBuf)]> = if let Some(shared) = shared_gamelogs
-                {
-                    Some(shared)
-                } else if let Ok(list) = scan_txt_logs_by_mtime(gamelogs_dir) {
-                    owned_gfiles = list;
-                    Some(&owned_gfiles)
-                } else {
-                    None
-                };
-
-                if let Some(gfiles) = gfiles {
-                    for (_, path) in gfiles.iter().take(max_locals) {
-                        if !self.tailed_files.contains_key(path) {
-                            let (listener, _) = read_header_metadata(path);
-                            if let Some(ref pilot) = listener
-                                && !self
-                                    .discovered_characters
-                                    .iter()
-                                    .any(|c| c.eq_ignore_ascii_case(pilot))
-                            {
-                                self.discovered_characters.push(pilot.clone());
-                                new_discovered_characters.push(pilot.clone());
-                            }
-                            let canon_root = self.canon_gamelogs_root.clone();
-                            let root = match canon_root.as_deref() {
-                                Some(cr) => LogRoot::Canonical(cr),
-                                None => LogRoot::Raw(gamelogs_dir),
-                            };
-                            self.register_tailed_file(
-                                path.clone(),
-                                root,
-                                "Gamelog".to_string(),
-                                listener,
-                                TailedLogKind::Gamelog,
-                            );
-                        }
-                    }
-                }
-            }
-
-            // Prune stale files untouched for > 30 minutes
-            let now = Instant::now();
-            self.tailed_files
-                .retain(|_, tf| now.duration_since(tf.last_activity) < Duration::from_secs(1800));
-            if !self.has_emitted_channels || active_names != self.last_active_channels {
-                self.last_active_channels = active_names.clone();
-                self.has_emitted_channels = true;
-                active_tailed_channels = Some(active_names);
-            }
-        }
-
-        let mut raw_reports = Vec::new();
         let IntelLogTailer {
             tailed_files,
             read_buf,
@@ -1130,105 +1165,274 @@ impl IntelLogTailer {
         } = self;
 
         for tf in tailed_files.values_mut() {
-            // Stat before opening: skip File::open completely when unchanged!
-            let Ok(sym_meta) = fs::symlink_metadata(&tf.path) else {
-                continue;
-            };
-            if !sym_meta.is_file() || sym_meta.file_type().is_symlink() {
-                continue;
+            if let Some(lines) = read_tailed_file_delta(tf, read_buf) {
+                process_tailed_lines(tf, lines, &filter, character_locations, &mut batch);
             }
-            let stat_len = sym_meta.len();
-            if stat_len > MAX_SAFE_LOG_BYTES {
-                continue;
-            }
-            if stat_len < tf.offset {
-                tf.offset = 0;
-                tf.decoder.reset();
-            }
-            if stat_len == tf.offset {
-                continue;
-            }
+        }
 
-            let Ok(mut file) = File::open(&tf.path) else {
-                continue;
-            };
-            let len = file.metadata().map(|m| m.len()).unwrap_or(stat_len);
-            if len > MAX_SAFE_LOG_BYTES {
-                continue;
+        let effective_sys = batch
+            .new_location
+            .as_deref()
+            .unwrap_or(params.pilot_system);
+        enrich_report_hops(&mut batch.raw_reports, effective_sys);
+
+        batch
+    }
+
+    /// Clear cached file tails whenever log directories or channel filters change.
+    fn reset_if_config_changed(&mut self, params: &IntelPollParams<'_>) {
+        let config_changed = self
+            .last_config
+            .as_ref()
+            .is_none_or(|c| !c.matches(params));
+        if !config_changed {
+            return;
+        }
+        self.tailed_files.clear();
+        self.last_scan = None;
+        self.last_active_channels.clear();
+        self.has_emitted_channels = false;
+        self.canon_chatlogs_root = fs::canonicalize(params.chatlogs_dir).ok();
+        self.canon_gamelogs_root = fs::canonicalize(params.gamelogs_dir).ok();
+        self.last_config = Some(LastIntelConfig {
+            chatlogs_dir: params.chatlogs_dir.to_path_buf(),
+            gamelogs_dir: params.gamelogs_dir.to_path_buf(),
+            allowed_channels: params.allowed_channels.to_vec(),
+            allow_local_as_intel: params.allow_local_as_intel,
+        });
+    }
+
+    /// Return the cached system for the monitored character when it differs from `pilot_system`.
+    fn lookup_restricted_location(
+        &self,
+        filter: &TailLineFilter<'_>,
+        pilot_system: &str,
+    ) -> Option<String> {
+        if !filter.restrict_char {
+            return None;
+        }
+        let known_sys = self
+            .character_locations
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(filter.filter_char))
+            .map(|(_, v)| v.clone())?;
+        (pilot_system != known_sys).then_some(known_sys)
+    }
+
+    /// Return `true` if at least 4 seconds have elapsed since the last directory scan.
+    fn is_directory_scan_due(&self) -> bool {
+        self.last_scan
+            .map(|t| t.elapsed() >= Duration::from_secs(4))
+            .unwrap_or(true)
+    }
+
+    /// Scan chatlog and gamelog directories, prune stale tails, and record active channels.
+    fn scan_directories(
+        &mut self,
+        params: &IntelPollParams<'_>,
+        shared_gamelogs: Option<&[(SystemTime, PathBuf)]>,
+        filter: &TailLineFilter<'_>,
+        max_locals: usize,
+        batch: &mut IntelPollBatch,
+    ) {
+        self.last_scan = Some(Instant::now());
+        let mut active_names: Vec<String> = Vec::new();
+
+        self.scan_chatlog_directory(params, filter, max_locals, &mut active_names, batch);
+        self.scan_gamelog_directory(params.gamelogs_dir, shared_gamelogs, max_locals, batch);
+
+        // Prune stale files untouched for > 30 minutes.
+        let now = Instant::now();
+        self.tailed_files
+            .retain(|_, tf| now.duration_since(tf.last_activity) < Duration::from_secs(1800));
+        if !self.has_emitted_channels || active_names != self.last_active_channels {
+            self.last_active_channels = active_names.clone();
+            self.has_emitted_channels = true;
+            batch.active_tailed_channels = Some(active_names);
+        }
+    }
+
+    /// Discover and register active Local and matching intel chatlogs.
+    fn scan_chatlog_directory(
+        &mut self,
+        params: &IntelPollParams<'_>,
+        filter: &TailLineFilter<'_>,
+        max_locals: usize,
+        active_names: &mut Vec<String>,
+        batch: &mut IntelPollBatch,
+    ) {
+        if !params.chatlogs_dir.is_dir() {
+            return;
+        }
+        if self.canon_chatlogs_root.is_none() {
+            self.canon_chatlogs_root = fs::canonicalize(params.chatlogs_dir).ok();
+        }
+        let candidates = match scan_txt_logs_by_mtime(params.chatlogs_dir) {
+            Ok(list) => list,
+            Err(e) => {
+                crate::core::error_handler::log_diagnostic_error(
+                    crate::core::error_handler::AuraErrorCode::LogDirInaccessible,
+                    "IntelLogTailer::poll(chatlogs)",
+                    &format!("{}: {}", params.chatlogs_dir.display(), e),
+                );
+                return;
             }
-            if len < tf.offset {
-                tf.offset = 0;
-                tf.decoder.reset();
+        };
+
+        let mut local_added = 0usize;
+        let mut local_scanned = 0usize;
+        let mut other_added = 0usize;
+        for (_, path) in candidates {
+            if local_added >= max_locals && other_added >= 20 {
+                break;
             }
-            if len == tf.offset {
-                continue;
-            }
-            if file.seek(SeekFrom::Start(tf.offset)).is_err() {
-                continue;
-            }
-            let to_read = (len - tf.offset).min(131_072) as usize;
-            read_buf.resize(to_read, 0);
-            if let Ok(n) = file.read(&mut read_buf[..to_read]) {
-                if n == 0 {
+            let ch = extract_channel_name(&path);
+            if ch.eq_ignore_ascii_case("Local") {
+                if local_added >= max_locals || local_scanned >= max_locals * 2 {
                     continue;
                 }
-                tf.offset += n as u64;
-                tf.last_activity = Instant::now();
-                let lines = tf.decoder.feed(&read_buf[..n]);
-                let char_matches = !restrict_char
-                    || tf
-                        .listener
-                        .as_deref()
-                        .map(|p| p.eq_ignore_ascii_case(filter_char))
-                        .unwrap_or(true);
-                let emit_intel = !tf.is_gamelog && (!tf.is_local || allow_local_as_intel);
-
-                for line in lines {
-                    if (tf.is_local || tf.is_gamelog)
-                        && let Some((loc, _)) = parse_location_line(&line)
-                    {
-                        if let Some(ref pilot) = tf.listener {
-                            let changed = character_locations
-                                .get(pilot)
-                                .is_none_or(|prev| prev != &loc);
-                            if changed {
-                                character_locations.insert(pilot.clone(), loc.clone());
-                                changed_character_locations.push((pilot.clone(), loc.clone()));
-                            }
-                        }
-                        if char_matches {
-                            new_location = Some(loc);
-                        }
-                    }
-                    if emit_intel
-                        && let Some(rep) = parse_intel_line_inner(&line, &tf.channel, "", false)
-                    {
-                        raw_reports.push(rep);
-                    }
+                local_scanned += 1;
+                if self.try_register_local_log(
+                    path,
+                    ch,
+                    params.chatlogs_dir,
+                    filter,
+                    active_names,
+                    batch,
+                ) {
+                    local_added += 1;
                 }
+            } else if other_added < 20
+                && channel_matches_filter(&ch, params.allowed_channels)
+                && self.try_register_intel_channel(path, ch, params.chatlogs_dir, active_names)
+            {
+                other_added += 1;
             }
         }
+    }
 
-        if !raw_reports.is_empty() {
-            let effective_sys = new_location.as_deref().unwrap_or(pilot_system);
-            if !effective_sys.is_empty() {
-                let map = eve_map();
-                let dists = map.hop_distances_from(effective_sys, 15);
-                for rep in &mut raw_reports {
-                    rep.hops_from_pilot = map.system_index(&rep.system_name).and_then(|idx| {
-                        let d = dists[idx];
-                        (d <= 15).then_some(usize::from(d))
-                    });
-                }
+    /// Register a single `Local` chatlog candidate and record any discovered pilot/location.
+    fn try_register_local_log(
+        &mut self,
+        path: PathBuf,
+        ch: String,
+        chatlogs_dir: &Path,
+        filter: &TailLineFilter<'_>,
+        active_names: &mut Vec<String>,
+        batch: &mut IntelPollBatch,
+    ) -> bool {
+        if self.tailed_files.contains_key(&path) {
+            push_unique_channel(active_names, ch);
+            return true;
+        }
+        let (listener, init_loc) = read_header_metadata(&path);
+        if let Some(ref pilot) = listener {
+            self.record_discovered_character(pilot, &mut batch.discovered_characters);
+            if let Some(ref loc) = init_loc
+                && !self.character_locations.contains_key(pilot)
+            {
+                self.character_locations.insert(pilot.clone(), loc.clone());
+                batch.character_locations.push((pilot.clone(), loc.clone()));
             }
         }
+        let canon_root = self.canon_chatlogs_root.clone();
+        let root = match canon_root.as_deref() {
+            Some(cr) => LogRoot::Canonical(cr),
+            None => LogRoot::Raw(chatlogs_dir),
+        };
+        if !self.register_tailed_file(path, root, ch.clone(), listener.clone(), TailedLogKind::Local)
+        {
+            return false;
+        }
+        push_unique_channel(active_names, ch);
+        if let Some(loc) = init_loc
+            && filter.matches_listener(listener.as_deref())
+        {
+            batch.new_location = Some(loc);
+        }
+        true
+    }
 
-        IntelPollBatch {
-            new_location,
-            raw_reports,
-            active_tailed_channels,
-            discovered_characters: new_discovered_characters,
-            character_locations: changed_character_locations,
+    /// Register a non-Local intel chatlog candidate when it passes safety checks.
+    fn try_register_intel_channel(
+        &mut self,
+        path: PathBuf,
+        ch: String,
+        chatlogs_dir: &Path,
+        active_names: &mut Vec<String>,
+    ) -> bool {
+        if self.tailed_files.contains_key(&path) {
+            push_unique_channel(active_names, ch);
+            return true;
+        }
+        let canon_root = self.canon_chatlogs_root.clone();
+        let root = match canon_root.as_deref() {
+            Some(cr) => LogRoot::Canonical(cr),
+            None => LogRoot::Raw(chatlogs_dir),
+        };
+        if !self.register_tailed_file(path, root, ch.clone(), None, TailedLogKind::IntelChannel) {
+            return false;
+        }
+        push_unique_channel(active_names, ch);
+        true
+    }
+
+    /// Discover and register recent `Gamelogs/` files for jump/connect location tracking.
+    fn scan_gamelog_directory(
+        &mut self,
+        gamelogs_dir: &Path,
+        shared_gamelogs: Option<&[(SystemTime, PathBuf)]>,
+        max_locals: usize,
+        batch: &mut IntelPollBatch,
+    ) {
+        if !gamelogs_dir.is_dir() {
+            return;
+        }
+        if self.canon_gamelogs_root.is_none() {
+            self.canon_gamelogs_root = fs::canonicalize(gamelogs_dir).ok();
+        }
+        let owned_gfiles;
+        let gfiles: &[(SystemTime, PathBuf)] = if let Some(shared) = shared_gamelogs {
+            shared
+        } else if let Ok(list) = scan_txt_logs_by_mtime(gamelogs_dir) {
+            owned_gfiles = list;
+            &owned_gfiles
+        } else {
+            return;
+        };
+
+        for (_, path) in gfiles.iter().take(max_locals) {
+            if self.tailed_files.contains_key(path) {
+                continue;
+            }
+            let (listener, _) = read_header_metadata(path);
+            if let Some(ref pilot) = listener {
+                self.record_discovered_character(pilot, &mut batch.discovered_characters);
+            }
+            let canon_root = self.canon_gamelogs_root.clone();
+            let root = match canon_root.as_deref() {
+                Some(cr) => LogRoot::Canonical(cr),
+                None => LogRoot::Raw(gamelogs_dir),
+            };
+            self.register_tailed_file(
+                path.clone(),
+                root,
+                "Gamelog".to_string(),
+                listener,
+                TailedLogKind::Gamelog,
+            );
+        }
+    }
+
+    /// Record a newly discovered character name case-insensitively.
+    fn record_discovered_character(&mut self, pilot: &str, out: &mut Vec<String>) {
+        if !self
+            .discovered_characters
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(pilot))
+        {
+            self.discovered_characters.push(pilot.to_string());
+            out.push(pilot.to_string());
         }
     }
 
@@ -1308,6 +1512,7 @@ impl IntelLogTailer {
     }
 }
 
+/// Stateful live intel radar service managing chatlog tailing, deduplication, and active threats.
 pub struct IntelService {
     pub reports: VecDeque<IntelReport>,
     /// Derived per-system aggregate threat summary (max threat + coherent pilot count)
@@ -1337,6 +1542,7 @@ impl Default for IntelService {
 }
 
 impl IntelService {
+    /// Create a new [`IntelService`] anchored at `pilot_system` with the given TTL and alert hop radius.
     pub fn new(pilot_system: &str, ttl_minutes: u64, alert_max_hops: usize) -> Self {
         Self {
             reports: VecDeque::with_capacity(500),
@@ -1357,6 +1563,7 @@ impl IntelService {
         }
     }
 
+    /// Return the monotonically increasing state revision used by UI caches.
     pub fn revision(&self) -> u64 {
         self.revision
     }
@@ -1562,6 +1769,7 @@ impl IntelService {
         cleared_systems
     }
 
+    /// Recompute `hops_from_pilot` on all active feed items and threat summaries from `pilot_system`.
     pub fn recompute_hops(&mut self) {
         let map = eve_map();
         let dists = map.hop_distances_from(&self.pilot_system, 15);
@@ -1710,5 +1918,54 @@ impl IntelService {
             pilot_system: &self.pilot_system,
         });
         self.apply_poll_batch(batch)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn extract_channel_name_strips_date_and_char_id() {
+        let p = Path::new("Alliance_Intel_20260405_120000_12345678.txt");
+        assert_eq!(extract_channel_name(p), "Alliance_Intel");
+
+        let local = Path::new("Local_20260405_120000_98765432.txt");
+        assert_eq!(extract_channel_name(local), "Local");
+    }
+
+    #[test]
+    fn channel_matches_filter_handles_empty_and_case_insensitive() {
+        assert!(channel_matches_filter("AnyChannel", &[]));
+        let allowed = vec!["intel".to_string(), "delve".to_string()];
+        assert!(channel_matches_filter("Delve_Intel", &allowed));
+        assert!(!channel_matches_filter("CorpChat", &allowed));
+    }
+
+    #[test]
+    fn parse_location_line_recognizes_local_and_gamelog_formats() {
+        let local_line = "[ 2026.04.05 12:00:00 ] EVE System > Channel changed to Local : Jita";
+        let (sys, _) = parse_location_line(local_line).expect("should parse Local channel change");
+        assert_eq!(sys, "Jita");
+
+        let jump_line = "[ 2026.04.05 12:01:00 ] (None) Jumping from Perimeter to Jita";
+        let (sys2, _) = parse_location_line(jump_line).expect("should parse Gamelog jump");
+        assert_eq!(sys2, "Jita");
+    }
+
+    #[test]
+    fn parse_intel_line_extracts_system_status_and_ships() {
+        let line = "[ 2026.04.05 12:05:00 ] ScoutOne > Jita +2 Loki Sabre on gate";
+        let rep = parse_intel_line(line, "Intel", "Perimeter").expect("should parse intel report");
+        assert_eq!(rep.system_name, "Jita");
+        assert!(!rep.is_clear);
+        assert!(rep.pilot_count >= 2);
+        assert!(rep.ship_classes.iter().any(|s| s.eq_ignore_ascii_case("Loki")));
+
+        let clr = "[ 2026.04.05 12:06:00 ] ScoutOne > Jita clr";
+        let clr_rep = parse_intel_line(clr, "Intel", "Perimeter").expect("should parse clear report");
+        assert_eq!(clr_rep.system_name, "Jita");
+        assert!(clr_rep.is_clear);
     }
 }

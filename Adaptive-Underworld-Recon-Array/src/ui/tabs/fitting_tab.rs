@@ -4,14 +4,18 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // ==============================================================================
-//
-// Tab 8: Fitting Lab & CCP SDE Dogma Engine (3-column layout)
+
+//! Tab 8: Fitting Lab & CCP SDE Dogma Engine.
+//!
+//! Renders a 3-column ship-fitting workspace: a left hull and module browser, a
+//! center slot-rack/defense/drone/cargo view, and a right telemetry, implant,
+//! EFT import/export, A/B comparison, and saved-fits library sidebar.
 
 use crate::core::eve_data::{CanonicalModule, eve_data, module_description};
 use crate::core::fast_hash::FxHashMap;
 use crate::subsystems::dogma_engine::{ModuleDogmaSummary, dogma_sde};
 use crate::subsystems::fitting::{
-    FitStats, FittedModule, ShipFit, calculate_fit_stats, export_eft, parse_eft,
+    DroneStack, FitStats, FittedModule, ShipFit, calculate_fit_stats, export_eft, parse_eft,
     validate_module_addition,
 };
 use crate::ui::theme;
@@ -20,22 +24,30 @@ use egui::{Color32, ProgressBar, RichText, ScrollArea, Stroke};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread;
 
 const MAX_CACHED_CHARGE_ENTRIES: usize = 128;
 
+const DEFAULT_SAMPLE_FIT: &str = "[Cynabal, Angel Recon]\n\nDamage Control II\nGyrostabilizer II\nGyrostabilizer II\nNanofiber Internal Structure II\n\n50MN Quad LiF Restrained Microwarpdrive\nWarp Disruptor II\nLarge Shield Extender II\nMultispectrum Shield Hardener II\n\n425mm AutoCannon II, Hail M\n425mm AutoCannon II, Hail M\n425mm AutoCannon II, Hail M\n425mm AutoCannon II, Hail M\n\nValkyrie II x5";
+
+/// Persisted fit entry stored in the user's local saved-fits library.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavedFitEntry {
+    /// Display name of the saved fit.
     pub name: String,
+    /// Ship hull name.
     pub hull: String,
+    /// Full EFT-formatted fit block.
     pub eft: String,
 }
 
+/// Return the path to the local JSON file storing saved fits.
 fn saved_fits_path() -> PathBuf {
     crate::core::paths::config_dir().join("aura_saved_fits.json")
 }
 
+/// Load the saved-fits library from disk, returning an empty list if absent or unreadable.
 fn load_saved_fits() -> Vec<SavedFitEntry> {
     if let Ok(text) = std::fs::read_to_string(saved_fits_path())
         && let Ok(list) = serde_json::from_str::<Vec<SavedFitEntry>>(&text)
@@ -45,7 +57,8 @@ fn load_saved_fits() -> Vec<SavedFitEntry> {
     Vec::new()
 }
 
-fn write_file_atomic(path: &PathBuf, content: &str) -> Result<(), String> {
+/// Write `content` atomically to `path` via a sibling `.tmp` file and rename.
+fn write_file_atomic(path: &Path, content: &str) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && let Err(e) = std::fs::create_dir_all(parent)
     {
@@ -88,8 +101,9 @@ fn write_file_atomic(path: &PathBuf, content: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Sanitize a ship hull name into a filesystem-safe export stem.
 fn sanitize_export_filename(hull: &str) -> String {
-    let mut clean: String = hull
+    let clean: String = hull
         .trim()
         .chars()
         .map(|c| {
@@ -100,15 +114,15 @@ fn sanitize_export_filename(hull: &str) -> String {
             }
         })
         .collect();
-    let trimmed = clean.trim().to_string();
-    clean.clear();
+    let trimmed = clean.trim();
     if trimmed.is_empty() {
         "fit".to_string()
     } else {
-        trimmed
+        trimmed.to_string()
     }
 }
 
+/// Compute a clamped `[0.0, 1.0]` ratio, returning `0.0` for non-finite or non-positive inputs.
 #[inline]
 fn finite_ratio(num: f64, den: f64) -> f32 {
     if !num.is_finite() || !den.is_finite() || den <= 0.0 {
@@ -147,6 +161,7 @@ pub fn estimate_fit_isk(fit: &ShipFit) -> f64 {
     total
 }
 
+/// Pre-lowercased metadata entry for fast module search filtering.
 struct CachedModuleMeta {
     name: &'static str,
     info: &'static CanonicalModule,
@@ -154,6 +169,7 @@ struct CachedModuleMeta {
     cat_lower: String,
 }
 
+/// Result delivered by background file-dialog and library-save worker threads.
 enum FitFileOpResult {
     OpenedEft { text: String, path_display: String },
     SavedEft(String),
@@ -162,19 +178,33 @@ enum FitFileOpResult {
     Cancelled,
 }
 
+/// Persistent UI state for the Fitting Lab tab.
 pub struct FittingTabState {
+    /// Editable EFT text block synchronized with `fit`.
     pub eft_input: String,
+    /// Currently active ship fit.
     pub fit: ShipFit,
+    /// Computed Dogma engine statistics for `fit`.
     pub stats: FitStats,
+    /// Estimated offline ISK value of `fit`.
     pub est_isk: f64,
+    /// Hull search filter string in the left browser.
     pub ship_search: String,
+    /// Module search filter string in the left browser.
     pub module_search: String,
+    /// Active slot filter (`"All slots"`, `"High"`, `"Med"`, `"Low"`, `"Rig"`, `"Subsystem"`).
     pub slot_filter: String,
+    /// Currently highlighted module in the module browser.
     pub selected_module: Option<String>,
+    /// Input buffer for adding drone stacks.
     pub drone_input: String,
+    /// Input buffer for adding cargo stacks.
     pub cargo_input: String,
+    /// Active fitting-limit warning message displayed in the modal dialog.
     pub fitting_alert: Option<String>,
+    /// User's saved fits library loaded from disk.
     pub saved_fits: Vec<SavedFitEntry>,
+    /// Optional pinned A/B comparison baseline `(label, stats, est_isk)`.
     pub compare_baseline: Option<(String, FitStats, f64)>,
     cached_charges: FxHashMap<String, Vec<String>>,
     initialized: bool,
@@ -190,8 +220,6 @@ pub struct FittingTabState {
     file_status_msg: String,
     file_status_is_error: bool,
 }
-
-const DEFAULT_SAMPLE_FIT: &str = "[Cynabal, Angel Recon]\n\nDamage Control II\nGyrostabilizer II\nGyrostabilizer II\nNanofiber Internal Structure II\n\n50MN Quad LiF Restrained Microwarpdrive\nWarp Disruptor II\nLarge Shield Extender II\nMultispectrum Shield Hardener II\n\n425mm AutoCannon II, Hail M\n425mm AutoCannon II, Hail M\n425mm AutoCannon II, Hail M\n425mm AutoCannon II, Hail M\n\nValkyrie II x5";
 
 impl Default for FittingTabState {
     fn default() -> Self {
@@ -234,6 +262,7 @@ impl Default for FittingTabState {
 }
 
 impl FittingTabState {
+    /// Populate sorted master ship and module search indices from static EVE data.
     fn populate_master_indices(&mut self) {
         if !self.all_ships.is_empty() && !self.all_modules.is_empty() {
             return;
@@ -261,6 +290,7 @@ impl FittingTabState {
         self.all_modules.sort_by(|a, b| a.name.cmp(b.name));
     }
 
+    /// Lazily initialize indices, saved fits, and the default sample fit on first open.
     pub fn ensure_initialized(&mut self) {
         if self.initialized {
             return;
@@ -274,6 +304,7 @@ impl FittingTabState {
         self.est_isk = estimate_fit_isk(&self.fit);
     }
 
+    /// Parse and load an EFT fit block while preserving active skill/implant/weather modifiers.
     pub fn load_eft(&mut self, eft: &str) {
         if !self.initialized {
             self.initialized = true;
@@ -298,12 +329,14 @@ impl FittingTabState {
         self.est_isk = estimate_fit_isk(&self.fit);
     }
 
+    /// Re-export `eft_input` and recalculate Dogma stats and ISK cost from `self.fit`.
     pub fn sync_from_fit(&mut self) {
         self.eft_input = export_eft(&self.fit);
         self.stats = calculate_fit_stats(&self.fit);
         self.est_isk = estimate_fit_isk(&self.fit);
     }
 
+    /// Validate and append a module by canonical name to its matching slot rack.
     pub fn fit_module_by_name(&mut self, mod_name: &str) {
         let slot_kind = match validate_module_addition(&self.fit, &self.stats, mod_name) {
             Ok(sk) => {
@@ -333,6 +366,7 @@ impl FittingTabState {
         self.sync_from_fit();
     }
 
+    /// Refresh the filtered ship index list when `ship_search` changes.
     fn ensure_ship_list_cached(&mut self) {
         if self.last_ship_search.as_deref() == Some(self.ship_search.as_str()) {
             return;
@@ -347,6 +381,7 @@ impl FittingTabState {
         }
     }
 
+    /// Refresh the filtered module index list when `module_search` or `slot_filter` changes.
     fn ensure_module_list_cached(&mut self) {
         if self.last_mod_search.as_deref() == Some(self.module_search.as_str())
             && self.last_slot_filter.as_deref() == Some(self.slot_filter.as_str())
@@ -367,6 +402,7 @@ impl FittingTabState {
         }
     }
 
+    /// Poll any in-flight background file-dialog or library-persistence operation.
     fn poll_file_op(&mut self) {
         let Some(ref rx) = self.file_op_rx else {
             return;
@@ -405,6 +441,7 @@ impl FittingTabState {
         }
     }
 
+    /// Persist `self.saved_fits` to disk asynchronously on a background thread.
     fn persist_saved_fits_async(&mut self, ctx: egui::Context) {
         let snapshot = self.saved_fits.clone();
         let (tx, rx) = bounded(1);
@@ -424,6 +461,7 @@ impl FittingTabState {
     }
 }
 
+/// Spawn a background file-picker dialog to open an EFT `.txt`/`.eft` file.
 fn spawn_open_eft_dialog(ctx: egui::Context, state: &mut FittingTabState) {
     if state.file_op_in_flight {
         return;
@@ -452,6 +490,7 @@ fn spawn_open_eft_dialog(ctx: egui::Context, state: &mut FittingTabState) {
     });
 }
 
+/// Spawn a background save-file dialog to export the active fit as EFT `.txt`.
 fn spawn_save_eft_dialog(ctx: egui::Context, state: &mut FittingTabState) {
     if state.file_op_in_flight {
         return;
@@ -478,6 +517,7 @@ fn spawn_save_eft_dialog(ctx: egui::Context, state: &mut FittingTabState) {
     });
 }
 
+/// Look up compatible charges for `mod_name` using a bounded cache.
 fn get_or_insert_charges<'a>(
     cached_charges: &'a mut FxHashMap<String, Vec<String>>,
     mod_name: &str,
@@ -497,6 +537,7 @@ fn get_or_insert_charges<'a>(
         .unwrap_or(&[])
 }
 
+/// Locate the Dogma summary matching a slot's rack offset and module name.
 fn find_slot_summary<'a>(
     mod_summaries: &'a [ModuleDogmaSummary],
     rack_offset: usize,
@@ -513,6 +554,7 @@ fn find_slot_summary<'a>(
         .or_else(|| mod_summaries.iter().find(|ms| ms.name == mod_name))
 }
 
+/// Layout and index metadata describing a single slot rack row.
 struct SlotRackSpec<'a> {
     label: &'a str,
     accent: Color32,
@@ -521,189 +563,153 @@ struct SlotRackSpec<'a> {
     total_fitted_mods: usize,
 }
 
-fn slot_rack_row(
-    ui: &mut egui::Ui,
-    spec: SlotRackSpec<'_>,
-    slots: &mut Vec<FittedModule>,
-    mod_summaries: &[ModuleDogmaSummary],
-    cached_charges: &mut FxHashMap<String, Vec<String>>,
-) -> (bool, bool) {
-    let SlotRackSpec {
-        label,
-        accent,
-        max_slots,
-        rack_offset,
-        total_fitted_mods,
-    } = spec;
-    let mut changed = false;
-    let mut clicked_empty = false;
-    let count = max_slots.max(slots.len()).clamp(1, 8);
-    let mut remove_idx: Option<usize> = None;
-    let mut set_charge: Option<(usize, Option<String>)> = None;
-    let mut toggle_online: Option<usize> = None;
-    let mut toggle_inactive: Option<usize> = None;
-    let mut toggle_overheat: Option<usize> = None;
+/// Deferred mutations collected while rendering a slot rack row.
+#[derive(Default)]
+struct SlotRackActions {
+    remove_idx: Option<usize>,
+    set_charge: Option<(usize, Option<String>)>,
+    toggle_online: Option<usize>,
+    toggle_inactive: Option<usize>,
+    toggle_overheat: Option<usize>,
+}
 
-    ui.horizontal(|ui| {
-        egui::Frame::NONE
-            .fill(theme::BURNT_IRON_DARK)
-            .stroke(Stroke::new(1.0_f32, accent))
-            .inner_margin(egui::Margin::symmetric(6, 12))
-            .corner_radius(egui::CornerRadius::same(4))
-            .show(ui, |ui| {
-                ui.set_min_width(38.0);
-                ui.label(RichText::new(label).color(accent).strong().small());
-            });
-
-        let slot_w = ((ui.available_width() - 56.0) / count as f32 - 4.0).clamp(48.0, 74.0);
-        for i in 0..count {
-            let mod_opt = slots.get(i);
-            let display = mod_opt
-                .map(|m| {
-                    let short: String = m.name.chars().take(10).collect();
-                    if let Some(ref c) = m.charge {
-                        let c_short: String = c.chars().take(8).collect();
-                        format!("{}\n[{}]", short, c_short)
-                    } else {
-                        short
-                    }
-                })
-                .unwrap_or_default();
-
-            let (fill, stroke_col) = match mod_opt {
-                Some(m) if !m.online => (theme::VOID_PANEL, theme::GRAPHITE_LIGHT),
-                Some(m) if m.overheated => (theme::CARTEL_CRIMSON_DIM, theme::CARTEL_ALERT),
-                Some(m) if m.inactive_online => (theme::VOID_PANEL, theme::BONE_MUTED),
-                Some(_) => (theme::VOID_ELEVATED, accent),
-                None => (theme::VOID_PANEL, theme::GRAPHITE_LIGHT),
-            };
-
-            let btn = egui::Button::new(RichText::new(display).color(theme::BONE_WHITE).small())
-                .fill(fill)
-                .stroke(Stroke::new(1.0_f32, stroke_col))
-                .min_size(egui::vec2(slot_w, 44.0));
-            let resp = ui.add(btn);
-
-            if let Some(m) = mod_opt {
-                let ms_opt =
-                    find_slot_summary(mod_summaries, rack_offset, i, total_fitted_mods, &m.name);
-                let resp = resp.on_hover_ui(|ui| {
-                    ui.label(RichText::new(&m.name).strong());
-                    if let Some(ref c) = m.charge {
-                        ui.label(format!("Charge: {}", c));
-                    }
-                    if let Some(ms) = ms_opt {
-                        ui.label(format!(
-                            "CPU: {:.1} tf · PG: {:.1} MW · Cal: {:.0} · Cap: {:.1} GJ",
-                            ms.cpu, ms.pg, ms.cal, ms.cap_need
-                        ));
-                        if ms.optimal_km > 0.0 || ms.falloff_km > 0.0 {
-                            ui.label(format!(
-                                "Optimal: {:.1} km + {:.1} km · Track: {:.3}",
-                                ms.optimal_km, ms.falloff_km, ms.tracking
-                            ));
-                        } else if ms.missile_range_km > 0.0 {
-                            ui.label(format!("Missile Range: {:.1} km", ms.missile_range_km));
-                        }
-                        if ms.dps > 0.0 {
-                            ui.label(format!("DPS: {:.1} · Volley: {:.0}", ms.dps, ms.volley));
-                        }
-                    }
-                    if !m.online {
-                        ui.label("State: OFFLINE");
-                    } else if m.overheated {
-                        ui.label("State: OVERHEATED");
-                    } else if m.inactive_online {
-                        ui.label("State: ONLINE (INACTIVE)");
-                    }
-                    ui.label(
-                        RichText::new("(Click to unfit · Right-click for charges & state)")
-                            .color(theme::BONE_MUTED)
-                            .small(),
-                    );
-                });
-                if resp.clicked() {
-                    remove_idx = Some(i);
-                }
-                let mod_name_clone = m.name.clone();
-                let is_online = m.online;
-                let is_inactive = m.inactive_online;
-                let is_oh = m.overheated;
-                let has_chg = m.charge.is_some();
-                resp.context_menu(|ui| {
-                    let charges = get_or_insert_charges(cached_charges, &mod_name_clone);
-                    if !charges.is_empty() {
-                        ui.menu_button("Load Charge / Ammo", |ui| {
-                            ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                                for c in charges.iter().take(60) {
-                                    if ui.button(c).clicked() {
-                                        set_charge = Some((i, Some(c.clone())));
-                                        ui.close_menu();
-                                    }
-                                }
-                            });
-                        });
-                        if has_chg && ui.button("Unload Charge").clicked() {
-                            set_charge = Some((i, None));
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                    }
-                    if ui
-                        .button(if is_oh {
-                            "Stop Overheat"
-                        } else {
-                            "Overheat Module"
-                        })
-                        .clicked()
-                    {
-                        toggle_overheat = Some(i);
-                        ui.close_menu();
-                    }
-                    if ui
-                        .button(if is_inactive {
-                            "Activate Module (Active)"
-                        } else {
-                            "Online (Inactive)"
-                        })
-                        .clicked()
-                    {
-                        toggle_inactive = Some(i);
-                        ui.close_menu();
-                    }
-                    if ui
-                        .button(if is_online {
-                            "Offline Module"
-                        } else {
-                            "Online Module"
-                        })
-                        .clicked()
-                    {
-                        toggle_online = Some(i);
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    if ui.button("Remove Module").clicked() {
-                        remove_idx = Some(i);
-                        ui.close_menu();
-                    }
-                });
+/// Format the compact button label for an occupied or empty slot.
+fn format_slot_button_label(mod_opt: Option<&FittedModule>) -> String {
+    mod_opt
+        .map(|m| {
+            let short: String = m.name.chars().take(10).collect();
+            if let Some(ref c) = m.charge {
+                let c_short: String = c.chars().take(8).collect();
+                format!("{}\n[{}]", short, c_short)
             } else {
-                let resp = resp.on_hover_text("Empty slot — click to fit selected module");
-                if resp.clicked() {
-                    clicked_empty = true;
-                }
+                short
             }
-        }
-    });
+        })
+        .unwrap_or_default()
+}
 
-    if let Some((idx, chg)) = set_charge
+/// Resolve `(fill, stroke)` colors for a slot button based on its online/overheat state.
+fn slot_button_colors(mod_opt: Option<&FittedModule>, accent: Color32) -> (Color32, Color32) {
+    match mod_opt {
+        Some(m) if !m.online => (theme::VOID_PANEL, theme::GRAPHITE_LIGHT),
+        Some(m) if m.overheated => (theme::CARTEL_CRIMSON_DIM, theme::CARTEL_ALERT),
+        Some(m) if m.inactive_online => (theme::VOID_PANEL, theme::BONE_MUTED),
+        Some(_) => (theme::VOID_ELEVATED, accent),
+        None => (theme::VOID_PANEL, theme::GRAPHITE_LIGHT),
+    }
+}
+
+/// Render the hover tooltip for a fitted module slot.
+fn render_slot_hover_tooltip(
+    ui: &mut egui::Ui,
+    m: &FittedModule,
+    ms_opt: Option<&ModuleDogmaSummary>,
+) {
+    ui.label(RichText::new(&m.name).strong());
+    if let Some(ref c) = m.charge {
+        ui.label(format!("Charge: {}", c));
+    }
+    if let Some(ms) = ms_opt {
+        ui.label(format!(
+            "CPU: {:.1} tf · PG: {:.1} MW · Cal: {:.0} · Cap: {:.1} GJ",
+            ms.cpu, ms.pg, ms.cal, ms.cap_need
+        ));
+        if ms.optimal_km > 0.0 || ms.falloff_km > 0.0 {
+            ui.label(format!(
+                "Optimal: {:.1} km + {:.1} km · Track: {:.3}",
+                ms.optimal_km, ms.falloff_km, ms.tracking
+            ));
+        } else if ms.missile_range_km > 0.0 {
+            ui.label(format!("Missile Range: {:.1} km", ms.missile_range_km));
+        }
+        if ms.dps > 0.0 {
+            ui.label(format!("DPS: {:.1} · Volley: {:.0}", ms.dps, ms.volley));
+        }
+    }
+    if !m.online {
+        ui.label("State: OFFLINE");
+    } else if m.overheated {
+        ui.label("State: OVERHEATED");
+    } else if m.inactive_online {
+        ui.label("State: ONLINE (INACTIVE)");
+    }
+    ui.label(
+        RichText::new("(Click to unfit · Right-click for charges & state)")
+            .color(theme::BONE_MUTED)
+            .small(),
+    );
+}
+
+/// Render the right-click context menu for a fitted module slot.
+fn render_slot_context_menu(
+    ui: &mut egui::Ui,
+    idx: usize,
+    m: &FittedModule,
+    cached_charges: &mut FxHashMap<String, Vec<String>>,
+    actions: &mut SlotRackActions,
+) {
+    let charges = get_or_insert_charges(cached_charges, &m.name);
+    if !charges.is_empty() {
+        ui.menu_button("Load Charge / Ammo", |ui| {
+            ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                for c in charges.iter().take(60) {
+                    if ui.button(c).clicked() {
+                        actions.set_charge = Some((idx, Some(c.clone())));
+                        ui.close_menu();
+                    }
+                }
+            });
+        });
+        if m.charge.is_some() && ui.button("Unload Charge").clicked() {
+            actions.set_charge = Some((idx, None));
+            ui.close_menu();
+        }
+        ui.separator();
+    }
+    let oh_lbl = if m.overheated {
+        "Stop Overheat"
+    } else {
+        "Overheat Module"
+    };
+    if ui.button(oh_lbl).clicked() {
+        actions.toggle_overheat = Some(idx);
+        ui.close_menu();
+    }
+    let act_lbl = if m.inactive_online {
+        "Activate Module (Active)"
+    } else {
+        "Online (Inactive)"
+    };
+    if ui.button(act_lbl).clicked() {
+        actions.toggle_inactive = Some(idx);
+        ui.close_menu();
+    }
+    let on_lbl = if m.online {
+        "Offline Module"
+    } else {
+        "Online Module"
+    };
+    if ui.button(on_lbl).clicked() {
+        actions.toggle_online = Some(idx);
+        ui.close_menu();
+    }
+    ui.separator();
+    if ui.button("Remove Module").clicked() {
+        actions.remove_idx = Some(idx);
+        ui.close_menu();
+    }
+}
+
+/// Apply deferred slot-rack mutations to `slots` and return whether anything changed.
+fn apply_slot_rack_actions(slots: &mut Vec<FittedModule>, actions: SlotRackActions) -> bool {
+    let mut changed = false;
+    if let Some((idx, chg)) = actions.set_charge
         && let Some(m) = slots.get_mut(idx)
     {
         m.charge = chg;
         changed = true;
     }
-    if let Some(idx) = toggle_overheat
+    if let Some(idx) = actions.toggle_overheat
         && let Some(m) = slots.get_mut(idx)
     {
         m.overheated = !m.overheated;
@@ -713,7 +719,7 @@ fn slot_rack_row(
         }
         changed = true;
     }
-    if let Some(idx) = toggle_inactive
+    if let Some(idx) = actions.toggle_inactive
         && let Some(m) = slots.get_mut(idx)
     {
         m.inactive_online = !m.inactive_online;
@@ -723,7 +729,7 @@ fn slot_rack_row(
         }
         changed = true;
     }
-    if let Some(idx) = toggle_online
+    if let Some(idx) = actions.toggle_online
         && let Some(m) = slots.get_mut(idx)
     {
         m.online = !m.online;
@@ -733,15 +739,79 @@ fn slot_rack_row(
         }
         changed = true;
     }
-    if let Some(idx) = remove_idx
+    if let Some(idx) = actions.remove_idx
         && idx < slots.len()
     {
         slots.remove(idx);
         changed = true;
     }
+    changed
+}
+
+/// Render a single slot rack row (HIGH, MED, LOW, RIG, or SUB) and return `(changed, clicked_empty)`.
+fn slot_rack_row(
+    ui: &mut egui::Ui,
+    spec: SlotRackSpec<'_>,
+    slots: &mut Vec<FittedModule>,
+    mod_summaries: &[ModuleDogmaSummary],
+    cached_charges: &mut FxHashMap<String, Vec<String>>,
+) -> (bool, bool) {
+    let mut clicked_empty = false;
+    let count = spec.max_slots.max(slots.len()).clamp(1, 8);
+    let mut actions = SlotRackActions::default();
+
+    ui.horizontal(|ui| {
+        egui::Frame::NONE
+            .fill(theme::BURNT_IRON_DARK)
+            .stroke(Stroke::new(1.0_f32, spec.accent))
+            .inner_margin(egui::Margin::symmetric(6, 12))
+            .corner_radius(egui::CornerRadius::same(4))
+            .show(ui, |ui| {
+                ui.set_min_width(38.0);
+                ui.label(RichText::new(spec.label).color(spec.accent).strong().small());
+            });
+
+        let slot_w = ((ui.available_width() - 56.0) / count as f32 - 4.0).clamp(48.0, 74.0);
+        for i in 0..count {
+            let mod_opt = slots.get(i);
+            let display = format_slot_button_label(mod_opt);
+            let (fill, stroke_col) = slot_button_colors(mod_opt, spec.accent);
+
+            let btn = egui::Button::new(RichText::new(display).color(theme::BONE_WHITE).small())
+                .fill(fill)
+                .stroke(Stroke::new(1.0_f32, stroke_col))
+                .min_size(egui::vec2(slot_w, 44.0));
+            let resp = ui.add(btn);
+
+            if let Some(m) = mod_opt {
+                let ms_opt = find_slot_summary(
+                    mod_summaries,
+                    spec.rack_offset,
+                    i,
+                    spec.total_fitted_mods,
+                    &m.name,
+                );
+                let resp = resp.on_hover_ui(|ui| render_slot_hover_tooltip(ui, m, ms_opt));
+                if resp.clicked() {
+                    actions.remove_idx = Some(i);
+                }
+                resp.context_menu(|ui| {
+                    render_slot_context_menu(ui, i, m, cached_charges, &mut actions);
+                });
+            } else if resp
+                .on_hover_text("Empty slot — click to fit selected module")
+                .clicked()
+            {
+                clicked_empty = true;
+            }
+        }
+    });
+
+    let changed = apply_slot_rack_actions(slots, actions);
     (changed, clicked_empty)
 }
 
+/// Render the top header bar with hull title, fit name input, and skill-level selector.
 fn show_header(ui: &mut egui::Ui, state: &mut FittingTabState) {
     ui.horizontal(|ui| {
         theme::tab_kicker(ui, "FITTING");
@@ -789,6 +859,170 @@ fn show_header(ui: &mut egui::Ui, state: &mut FittingTabState) {
     });
 }
 
+/// Render the ship search box, hull selector dropdown, and hardpoint summary.
+fn show_ship_selector(ui: &mut egui::Ui, state: &mut FittingTabState) {
+    ui.label(
+        RichText::new("SHIP")
+            .color(theme::BONE_MUTED)
+            .small()
+            .strong(),
+    );
+    let r_ship = ui.add(
+        egui::TextEdit::singleline(&mut state.ship_search)
+            .desired_width(f32::INFINITY)
+            .hint_text("Search hull (e.g. Cynabal, Loki)..."),
+    );
+    if r_ship.changed()
+        && let Some((canon, _)) = eve_data().lookup_ship(&state.ship_search)
+    {
+        state.fit.hull = canon.to_string();
+        state.sync_from_fit();
+    }
+
+    state.ensure_ship_list_cached();
+    let mut picked_hull: Option<&'static str> = None;
+    egui::ComboBox::from_id_salt("fit_ship_selector_cb")
+        .selected_text(&state.fit.hull)
+        .width(ui.available_width())
+        .show_ui(ui, |ui| {
+            ScrollArea::vertical()
+                .id_salt("fit_ship_cb_scroll")
+                .max_height(260.0)
+                .show_rows(ui, 20.0, state.ship_list.len(), |ui, range| {
+                    for idx in range {
+                        let Some(&ship_idx) = state.ship_list.get(idx) else {
+                            continue;
+                        };
+                        let Some(&(hull_name, _)) = state.all_ships.get(ship_idx) else {
+                            continue;
+                        };
+                        if ui
+                            .selectable_label(state.fit.hull == hull_name, hull_name)
+                            .clicked()
+                        {
+                            picked_hull = Some(hull_name);
+                        }
+                    }
+                });
+        });
+    if let Some(hull_name) = picked_hull {
+        state.fit.hull = hull_name.to_string();
+        state.ship_search = hull_name.to_string();
+        state.sync_from_fit();
+    }
+
+    if let Some((_, info)) = eve_data().lookup_ship(&state.fit.hull) {
+        ui.label(
+            RichText::new(format!("{} · {}", info.ship_class, info.role))
+                .color(theme::BONE_MUTED)
+                .small(),
+        );
+    }
+    ui.label(
+        RichText::new(format!(
+            "Turrets {}/{} · Launchers {}/{}",
+            state.stats.turrets_used,
+            state.stats.turrets_max,
+            state.stats.launchers_used,
+            state.stats.launchers_max
+        ))
+        .color(theme::BONE_MUTED)
+        .small(),
+    );
+}
+
+/// Render the hover tooltip for an entry in the left module browser.
+fn render_module_hover_tooltip(ui: &mut egui::Ui, m: &CachedModuleMeta) {
+    ui.label(RichText::new(format!("{} ({})", m.name, m.info.category)).strong());
+    ui.label(format!(
+        "Slot: {} · CPU {:.1} tf · PG {:.1} MW · Cap {:.1} GJ",
+        m.info.slot, m.info.cpu, m.info.powergrid, m.info.cap_need
+    ));
+    let desc = module_description(m.name);
+    if !desc.is_empty() {
+        ui.separator();
+        ui.label(RichText::new(desc).small());
+    }
+}
+
+/// Render the searchable, slot-filtered module browser list and fit button.
+fn show_module_browser(ui: &mut egui::Ui, state: &mut FittingTabState) {
+    ui.add_space(6.0);
+    ui.label(
+        RichText::new("MARKET / MODULES")
+            .color(theme::BONE_MUTED)
+            .small()
+            .strong(),
+    );
+    ui.add(
+        egui::TextEdit::singleline(&mut state.module_search)
+            .desired_width(f32::INFINITY)
+            .hint_text("Search 4,065 modules..."),
+    );
+    egui::ComboBox::from_id_salt("fit_slot_filter")
+        .selected_text(&state.slot_filter)
+        .width(ui.available_width())
+        .show_ui(ui, |ui| {
+            for f in ["All slots", "High", "Med", "Low", "Rig", "Subsystem"] {
+                ui.selectable_value(&mut state.slot_filter, f.to_string(), f);
+            }
+        });
+
+    state.ensure_module_list_cached();
+    let list_h = (ui.available_height() - 36.0).max(120.0);
+    let mut double_clicked_mod: Option<&'static str> = None;
+    let row_h = 34.0;
+    theme::well_frame().show(ui, |ui| {
+        ui.set_min_size(egui::vec2(ui.available_width(), list_h));
+        ScrollArea::vertical()
+            .id_salt("fit_mod_list")
+            .max_height(list_h)
+            .show_rows(ui, row_h, state.module_list.len(), |ui, range| {
+                for idx in range {
+                    let Some(&mod_idx) = state.module_list.get(idx) else {
+                        continue;
+                    };
+                    let Some(m) = state.all_modules.get(mod_idx) else {
+                        continue;
+                    };
+                    let sel = state.selected_module.as_deref() == Some(m.name);
+                    let row_lbl = format!(
+                        "{}\n{} · CPU {:.0} · PG {:.0} · Cap {:.0}",
+                        m.name, m.info.slot, m.info.cpu, m.info.powergrid, m.info.cap_need
+                    );
+                    let resp = ui
+                        .add_sized(
+                            [ui.available_width(), row_h],
+                            egui::SelectableLabel::new(sel, RichText::new(row_lbl).small()),
+                        )
+                        .on_hover_ui(|ui| render_module_hover_tooltip(ui, m));
+                    if resp.clicked() {
+                        state.selected_module = Some(m.name.to_string());
+                    }
+                    if resp.double_clicked() {
+                        double_clicked_mod = Some(m.name);
+                    }
+                }
+            });
+    });
+
+    if let Some(m) = double_clicked_mod {
+        state.fit_module_by_name(m);
+    }
+
+    if ui
+        .add_sized(
+            egui::vec2(ui.available_width(), 26.0),
+            theme::slate_button("Fit to next empty slot"),
+        )
+        .clicked()
+        && let Some(m) = state.selected_module.clone()
+    {
+        state.fit_module_by_name(&m);
+    }
+}
+
+/// Render the left sidebar containing the ship selector and module browser.
 fn show_left_browser(ui: &mut egui::Ui, state: &mut FittingTabState, left_w: f32) {
     egui::SidePanel::left("fit_left_browser")
         .resizable(false)
@@ -802,182 +1036,14 @@ fn show_left_browser(ui: &mut egui::Ui, state: &mut FittingTabState, left_w: f32
         .show_inside(ui, |ui| {
             theme::card_frame().show(ui, |ui| {
                 ui.set_min_height(ui.available_height());
-                ui.label(
-                    RichText::new("SHIP")
-                        .color(theme::BONE_MUTED)
-                        .small()
-                        .strong(),
-                );
-                let r_ship = ui.add(
-                    egui::TextEdit::singleline(&mut state.ship_search)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("Search hull (e.g. Cynabal, Loki)..."),
-                );
-                if r_ship.changed()
-                    && let Some((canon, _)) = eve_data().lookup_ship(&state.ship_search)
-                {
-                    state.fit.hull = canon.to_string();
-                    state.sync_from_fit();
-                }
-
-                state.ensure_ship_list_cached();
-                let mut picked_hull: Option<&'static str> = None;
-                egui::ComboBox::from_id_salt("fit_ship_selector_cb")
-                    .selected_text(&state.fit.hull)
-                    .width(ui.available_width())
-                    .show_ui(ui, |ui| {
-                        ScrollArea::vertical()
-                            .id_salt("fit_ship_cb_scroll")
-                            .max_height(260.0)
-                            .show_rows(ui, 20.0, state.ship_list.len(), |ui, range| {
-                                for idx in range {
-                                    let Some(&ship_idx) = state.ship_list.get(idx) else {
-                                        continue;
-                                    };
-                                    let Some(&(hull_name, _)) = state.all_ships.get(ship_idx)
-                                    else {
-                                        continue;
-                                    };
-                                    if ui
-                                        .selectable_label(state.fit.hull == hull_name, hull_name)
-                                        .clicked()
-                                    {
-                                        picked_hull = Some(hull_name);
-                                    }
-                                }
-                            });
-                    });
-                if let Some(hull_name) = picked_hull {
-                    state.fit.hull = hull_name.to_string();
-                    state.ship_search = hull_name.to_string();
-                    state.sync_from_fit();
-                }
-
-                if let Some((_, info)) = eve_data().lookup_ship(&state.fit.hull) {
-                    ui.label(
-                        RichText::new(format!("{} · {}", info.ship_class, info.role))
-                            .color(theme::BONE_MUTED)
-                            .small(),
-                    );
-                }
-                ui.label(
-                    RichText::new(format!(
-                        "Turrets {}/{} · Launchers {}/{}",
-                        state.stats.turrets_used,
-                        state.stats.turrets_max,
-                        state.stats.launchers_used,
-                        state.stats.launchers_max
-                    ))
-                    .color(theme::BONE_MUTED)
-                    .small(),
-                );
-
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new("MARKET / MODULES")
-                        .color(theme::BONE_MUTED)
-                        .small()
-                        .strong(),
-                );
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.module_search)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("Search 4,065 modules..."),
-                );
-                egui::ComboBox::from_id_salt("fit_slot_filter")
-                    .selected_text(&state.slot_filter)
-                    .width(ui.available_width())
-                    .show_ui(ui, |ui| {
-                        for f in ["All slots", "High", "Med", "Low", "Rig", "Subsystem"] {
-                            ui.selectable_value(&mut state.slot_filter, f.to_string(), f);
-                        }
-                    });
-
-                state.ensure_module_list_cached();
-                let list_h = (ui.available_height() - 36.0).max(120.0);
-                let mut double_clicked_mod: Option<&'static str> = None;
-                let row_h = 34.0;
-                theme::well_frame().show(ui, |ui| {
-                    ui.set_min_size(egui::vec2(ui.available_width(), list_h));
-                    ScrollArea::vertical()
-                        .id_salt("fit_mod_list")
-                        .max_height(list_h)
-                        .show_rows(ui, row_h, state.module_list.len(), |ui, range| {
-                            for idx in range {
-                                let Some(&mod_idx) = state.module_list.get(idx) else {
-                                    continue;
-                                };
-                                let Some(m) = state.all_modules.get(mod_idx) else {
-                                    continue;
-                                };
-                                let sel = state.selected_module.as_deref() == Some(m.name);
-                                let row_lbl = format!(
-                                    "{}\n{} · CPU {:.0} · PG {:.0} · Cap {:.0}",
-                                    m.name,
-                                    m.info.slot,
-                                    m.info.cpu,
-                                    m.info.powergrid,
-                                    m.info.cap_need
-                                );
-                                let resp = ui
-                                    .add_sized(
-                                        [ui.available_width(), row_h],
-                                        egui::SelectableLabel::new(
-                                            sel,
-                                            RichText::new(row_lbl).small(),
-                                        ),
-                                    )
-                                    .on_hover_ui(|ui| {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{} ({})",
-                                                m.name, m.info.category
-                                            ))
-                                            .strong(),
-                                        );
-                                        ui.label(format!(
-                                            "Slot: {} · CPU {:.1} tf · PG {:.1} MW · Cap {:.1} GJ",
-                                            m.info.slot,
-                                            m.info.cpu,
-                                            m.info.powergrid,
-                                            m.info.cap_need
-                                        ));
-                                        let desc = module_description(m.name);
-                                        if !desc.is_empty() {
-                                            ui.separator();
-                                            ui.label(RichText::new(desc).small());
-                                        }
-                                    });
-                                if resp.clicked() {
-                                    state.selected_module = Some(m.name.to_string());
-                                }
-                                if resp.double_clicked() {
-                                    double_clicked_mod = Some(m.name);
-                                }
-                            }
-                        });
-                });
-
-                if let Some(m) = double_clicked_mod {
-                    state.fit_module_by_name(m);
-                }
-
-                if ui
-                    .add_sized(
-                        egui::vec2(ui.available_width(), 26.0),
-                        theme::slate_button("Fit to next empty slot"),
-                    )
-                    .clicked()
-                    && let Some(m) = state.selected_module.clone()
-                {
-                    state.fit_module_by_name(&m);
-                }
+                show_ship_selector(ui, state);
+                show_module_browser(ui, state);
             });
         });
 }
 
-fn show_right_telemetry_stats(ui: &mut egui::Ui, state: &FittingTabState) {
-    let s = &state.stats;
+/// Render CPU, Powergrid, and Calibration utilization progress bars.
+fn show_fitting_resource_bars(ui: &mut egui::Ui, s: &FitStats) {
     ui.label(
         RichText::new("FITTING")
             .color(theme::BONE_MUTED)
@@ -1003,8 +1069,10 @@ fn show_right_telemetry_stats(ui: &mut egui::Ui, state: &FittingTabState) {
         });
         ui.add(ProgressBar::new(frac).desired_height(5.0));
     }
+}
 
-    ui.add_space(8.0);
+/// Render DPS, volley, tank EHP/s, and drone bandwidth/bay summaries.
+fn show_offense_and_tank_summary(ui: &mut egui::Ui, s: &FitStats) {
     ui.label(
         RichText::new("OFFENSE & TANK")
             .color(theme::BONE_MUTED)
@@ -1048,8 +1116,10 @@ fn show_right_telemetry_stats(ui: &mut egui::Ui, state: &FittingTabState) {
         .color(theme::BONE_MUTED)
         .small(),
     );
+}
 
-    ui.add_space(8.0);
+/// Render capacitor stability pill and capacity/recharge/drain readouts.
+fn show_capacitor_summary(ui: &mut egui::Ui, s: &FitStats) {
     ui.label(
         RichText::new("CAPACITOR SIMULATION")
             .color(theme::BONE_MUTED)
@@ -1065,22 +1135,12 @@ fn show_right_telemetry_stats(ui: &mut egui::Ui, state: &FittingTabState) {
             .unwrap_or(0.0) as u64;
         format!("DEPLETES IN {}m {:02}s", secs / 60, secs % 60)
     };
-    let cap_col = if s.cap_stable {
-        theme::STATUS_ONLINE
+    let (cap_col, cap_bg) = if s.cap_stable {
+        (theme::STATUS_ONLINE, theme::STATUS_ONLINE_BG)
     } else {
-        theme::CARTEL_ALERT
+        (theme::CARTEL_ALERT, theme::CARTEL_CRIMSON_DIM)
     };
-    theme::status_pill(
-        ui,
-        &cap_txt,
-        cap_col,
-        if s.cap_stable {
-            theme::STATUS_ONLINE_BG
-        } else {
-            theme::CARTEL_CRIMSON_DIM
-        },
-        cap_col,
-    );
+    theme::status_pill(ui, &cap_txt, cap_col, cap_bg, cap_col);
     ui.label(
         RichText::new(format!(
             "{:.0} GJ ({:.1}s) · Peak +{:.1} · Drain -{:.1} GJ/s",
@@ -1089,8 +1149,10 @@ fn show_right_telemetry_stats(ui: &mut egui::Ui, state: &FittingTabState) {
         .color(theme::BONE_MUTED)
         .small(),
     );
+}
 
-    ui.add_space(8.0);
+/// Render speed, align, warp, targeting metrics, and fitting legality warnings.
+fn show_navigation_and_warnings(ui: &mut egui::Ui, s: &FitStats) {
     ui.label(
         RichText::new("NAVIGATION & TARGETING")
             .color(theme::BONE_MUTED)
@@ -1139,7 +1201,20 @@ fn show_right_telemetry_stats(ui: &mut egui::Ui, state: &FittingTabState) {
     }
 }
 
-fn show_right_eft_and_library(ui: &mut egui::Ui, state: &mut FittingTabState) {
+/// Render the top telemetry sections of the right sidebar.
+fn show_right_telemetry_stats(ui: &mut egui::Ui, state: &FittingTabState) {
+    let s = &state.stats;
+    show_fitting_resource_bars(ui, s);
+    ui.add_space(8.0);
+    show_offense_and_tank_summary(ui, s);
+    ui.add_space(8.0);
+    show_capacitor_summary(ui, s);
+    ui.add_space(8.0);
+    show_navigation_and_warnings(ui, s);
+}
+
+/// Render implant set, combat booster, and wormhole weather selectors.
+fn show_implants_boosters_weather(ui: &mut egui::Ui, state: &mut FittingTabState) {
     ui.add_space(8.0);
     ui.label(
         RichText::new("IMPLANTS / BOOSTERS / WEATHER")
@@ -1227,7 +1302,10 @@ fn show_right_eft_and_library(ui: &mut egui::Ui, state: &mut FittingTabState) {
                 }
             });
     });
+}
 
+/// Render the EFT text editor, Import/Export/Open/Save buttons, and file status line.
+fn show_eft_import_export(ui: &mut egui::Ui, state: &mut FittingTabState) {
     ui.add_space(8.0);
     ui.label(
         RichText::new("EFT IMPORT / EXPORT")
@@ -1285,7 +1363,10 @@ fn show_right_eft_and_library(ui: &mut egui::Ui, state: &mut FittingTabState) {
         };
         ui.label(RichText::new(&state.file_status_msg).color(col).small());
     }
+}
 
+/// Render estimated ISK cost and A/B baseline comparison controls and delta readout.
+fn show_cost_and_ab_compare(ui: &mut egui::Ui, state: &mut FittingTabState) {
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         ui.label(
@@ -1333,7 +1414,10 @@ fn show_right_eft_and_library(ui: &mut egui::Ui, state: &mut FittingTabState) {
             .small(),
         );
     }
+}
 
+/// Render the saved-fits library header, save button, and virtualized fit list.
+fn show_saved_fits_library(ui: &mut egui::Ui, state: &mut FittingTabState) {
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         ui.label(
@@ -1401,6 +1485,197 @@ fn show_right_eft_and_library(ui: &mut egui::Ui, state: &mut FittingTabState) {
     }
 }
 
+/// Render the lower half of the right sidebar: modifiers, EFT I/O, A/B compare, and library.
+fn show_right_eft_and_library(ui: &mut egui::Ui, state: &mut FittingTabState) {
+    show_implants_boosters_weather(ui, state);
+    show_eft_import_export(ui, state);
+    show_cost_and_ab_compare(ui, state);
+    show_saved_fits_library(ui, state);
+}
+
+/// Render the right sidebar panel wrapping telemetry stats and EFT/library controls.
+fn show_right_panel(ui: &mut egui::Ui, state: &mut FittingTabState, right_w: f32) {
+    egui::SidePanel::right("fit_right_telemetry")
+        .resizable(false)
+        .exact_width(right_w)
+        .frame(egui::Frame::NONE.inner_margin(egui::Margin {
+            left: 8,
+            right: 0,
+            top: 0,
+            bottom: 0,
+        }))
+        .show_inside(ui, |ui| {
+            theme::card_frame().show(ui, |ui| {
+                ui.set_min_height(ui.available_height());
+                ScrollArea::vertical()
+                    .id_salt("fit_right_scroll")
+                    .show(ui, |ui| {
+                        show_right_telemetry_stats(ui, state);
+                        show_right_eft_and_library(ui, state);
+                    });
+            });
+        });
+}
+
+/// Render all active slot racks (HIGH, MED, LOW, RIG, SUB) inside the center well.
+fn show_slot_racks_well(ui: &mut egui::Ui, state: &mut FittingTabState) {
+    let (mh, mm, ml, mr, ms) = (
+        state.stats.high_slots_max,
+        state.stats.med_slots_max,
+        state.stats.low_slots_max,
+        state.stats.rig_slots_max,
+        state.stats.sub_slots_max,
+    );
+
+    let mut changed = false;
+    let mut fit_selected_now = false;
+    theme::well_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let FittingTabState {
+            fit,
+            stats,
+            cached_charges,
+            ..
+        } = state;
+        let low_len = fit.low_slots.len();
+        let med_len = fit.med_slots.len();
+        let high_len = fit.high_slots.len();
+        let rig_len = fit.rig_slots.len();
+        let total_fitted = low_len + med_len + high_len + rig_len + fit.sub_slots.len();
+        let mod_summaries = &stats.modules;
+
+        let mut render_rack = |label, accent, max_slots, rack_offset, slots: &mut Vec<FittedModule>| {
+            if max_slots > 0 || !slots.is_empty() {
+                let (c, e) = slot_rack_row(
+                    ui,
+                    SlotRackSpec {
+                        label,
+                        accent,
+                        max_slots,
+                        rack_offset,
+                        total_fitted_mods: total_fitted,
+                    },
+                    slots,
+                    mod_summaries,
+                    cached_charges,
+                );
+                changed |= c;
+                fit_selected_now |= e;
+            }
+        };
+
+        render_rack("HIGH", theme::CARTEL_VERMILION, mh, low_len + med_len, &mut fit.high_slots);
+        render_rack("MED", theme::HUD_CYAN, mm, low_len, &mut fit.med_slots);
+        render_rack("LOW", theme::HUD_AMBER, ml, 0, &mut fit.low_slots);
+        render_rack("RIG", theme::STATUS_ONLINE, mr, low_len + med_len + high_len, &mut fit.rig_slots);
+        render_rack(
+            "SUB",
+            Color32::from_rgb(176, 140, 212),
+            ms,
+            low_len + med_len + high_len + rig_len,
+            &mut fit.sub_slots,
+        );
+    });
+    if changed {
+        state.sync_from_fit();
+    }
+    if fit_selected_now && let Some(sel_mod) = state.selected_module.clone() {
+        state.fit_module_by_name(&sel_mod);
+    }
+}
+
+/// Map a `[0.0, 1.0]` resistance fraction to its semantic HUD tier color.
+fn resist_color(v: f64) -> Color32 {
+    let pct = v * 100.0;
+    if pct >= 75.0 {
+        theme::STATUS_ONLINE
+    } else if pct >= 50.0 {
+        theme::HUD_AMBER
+    } else {
+        theme::CARTEL_ALERT
+    }
+}
+
+/// Render Shield, Armor, and Hull raw HP progress bars and Omni/Lowest EHP summary.
+fn show_structure_hp_bars(ui: &mut egui::Ui, s: &FitStats) {
+    ui.label(
+        RichText::new("STRUCTURE")
+            .color(theme::BONE_MUTED)
+            .small()
+            .strong(),
+    );
+    let max_hp = s.shield_hp.max(s.armor_hp).max(s.hull_hp).max(1.0);
+    for (lbl, hp, col) in [
+        ("Shield", s.shield_hp, theme::SHIELD_BLUE),
+        ("Armor", s.armor_hp, theme::ARMOR_ORANGE),
+        ("Hull", s.hull_hp, theme::HULL_GRAY),
+    ] {
+        let safe_hp = if hp.is_finite() { hp } else { 0.0 };
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("{:<7}", lbl)).small());
+            ui.add(
+                ProgressBar::new(finite_ratio(safe_hp, max_hp))
+                    .desired_width((ui.available_width() - 68.0).max(80.0))
+                    .desired_height(8.0)
+                    .fill(col),
+            );
+            ui.label(RichText::new(format!("{:.0}", safe_hp)).small());
+        });
+    }
+
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new(format!(
+            "Omni EHP: {:.0}   (Lowest: {:.0})",
+            s.total_ehp, s.lowest_ehp
+        ))
+        .color(theme::BONE_WHITE)
+        .strong(),
+    );
+}
+
+/// Render the Shield/Armor/Hull elemental resistance matrix grid.
+fn show_resist_matrix(ui: &mut egui::Ui, s: &FitStats) {
+    egui::Grid::new("fit_resist_matrix")
+        .striped(true)
+        .min_col_width(64.0)
+        .show(ui, |ui| {
+            ui.label("");
+            ui.label(RichText::new("EM").color(theme::HUD_CYAN).strong().small());
+            ui.label(RichText::new("THM").color(theme::CARTEL_ALERT).strong().small());
+            ui.label(RichText::new("KIN").color(theme::HULL_GRAY).strong().small());
+            ui.label(RichText::new("EXP").color(theme::HUD_AMBER).strong().small());
+            ui.end_row();
+
+            for (name, col, r) in [
+                ("SHIELD", theme::SHIELD_BLUE, &s.shield_resists),
+                ("ARMOR", theme::ARMOR_ORANGE, &s.armor_resists),
+                ("HULL", theme::HULL_GRAY, &s.hull_resists),
+            ] {
+                ui.label(RichText::new(name).color(col).strong().small());
+                for val in [r.em, r.thermal, r.kinetic, r.explosive] {
+                    ui.label(
+                        RichText::new(format!("{:.0}%", val * 100.0))
+                            .color(resist_color(val))
+                            .strong()
+                            .small(),
+                    );
+                }
+                ui.end_row();
+            }
+        });
+}
+
+/// Render the defense summary card containing HP bars, EHP totals, and resistances.
+fn show_defense_card(ui: &mut egui::Ui, s: &FitStats) {
+    theme::card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        show_structure_hp_bars(ui, s);
+        show_resist_matrix(ui, s);
+    });
+}
+
+/// Render the central panel containing slot racks, defense profile, and drone/cargo bays.
 fn show_center_racks_and_defense(ui: &mut egui::Ui, state: &mut FittingTabState) {
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE)
@@ -1408,345 +1683,122 @@ fn show_center_racks_and_defense(ui: &mut egui::Ui, state: &mut FittingTabState)
             ScrollArea::vertical()
                 .id_salt("fit_center_scroll")
                 .show(ui, |ui| {
-                    let (mh, mm, ml, mr, ms) = (
-                        state.stats.high_slots_max,
-                        state.stats.med_slots_max,
-                        state.stats.low_slots_max,
-                        state.stats.rig_slots_max,
-                        state.stats.sub_slots_max,
-                    );
-
-                    let mut changed = false;
-                    let mut fit_selected_now = false;
-                    theme::well_frame().show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        let FittingTabState {
-                            fit,
-                            stats,
-                            cached_charges,
-                            ..
-                        } = state;
-                        let low_len = fit.low_slots.len();
-                        let med_len = fit.med_slots.len();
-                        let high_len = fit.high_slots.len();
-                        let rig_len = fit.rig_slots.len();
-                        let sub_len = fit.sub_slots.len();
-                        let total_fitted = low_len + med_len + high_len + rig_len + sub_len;
-                        let mod_summaries = &stats.modules;
-
-                        if mh > 0 || !fit.high_slots.is_empty() {
-                            let (c, e) = slot_rack_row(
-                                ui,
-                                SlotRackSpec {
-                                    label: "HIGH",
-                                    accent: theme::CARTEL_VERMILION,
-                                    max_slots: mh,
-                                    rack_offset: low_len + med_len,
-                                    total_fitted_mods: total_fitted,
-                                },
-                                &mut fit.high_slots,
-                                mod_summaries,
-                                cached_charges,
-                            );
-                            changed |= c;
-                            fit_selected_now |= e;
-                        }
-                        if mm > 0 || !fit.med_slots.is_empty() {
-                            let (c, e) = slot_rack_row(
-                                ui,
-                                SlotRackSpec {
-                                    label: "MED",
-                                    accent: theme::HUD_CYAN,
-                                    max_slots: mm,
-                                    rack_offset: low_len,
-                                    total_fitted_mods: total_fitted,
-                                },
-                                &mut fit.med_slots,
-                                mod_summaries,
-                                cached_charges,
-                            );
-                            changed |= c;
-                            fit_selected_now |= e;
-                        }
-                        if ml > 0 || !fit.low_slots.is_empty() {
-                            let (c, e) = slot_rack_row(
-                                ui,
-                                SlotRackSpec {
-                                    label: "LOW",
-                                    accent: theme::HUD_AMBER,
-                                    max_slots: ml,
-                                    rack_offset: 0,
-                                    total_fitted_mods: total_fitted,
-                                },
-                                &mut fit.low_slots,
-                                mod_summaries,
-                                cached_charges,
-                            );
-                            changed |= c;
-                            fit_selected_now |= e;
-                        }
-                        if mr > 0 || !fit.rig_slots.is_empty() {
-                            let (c, e) = slot_rack_row(
-                                ui,
-                                SlotRackSpec {
-                                    label: "RIG",
-                                    accent: theme::STATUS_ONLINE,
-                                    max_slots: mr,
-                                    rack_offset: low_len + med_len + high_len,
-                                    total_fitted_mods: total_fitted,
-                                },
-                                &mut fit.rig_slots,
-                                mod_summaries,
-                                cached_charges,
-                            );
-                            changed |= c;
-                            fit_selected_now |= e;
-                        }
-                        if ms > 0 || !fit.sub_slots.is_empty() {
-                            let (c, e) = slot_rack_row(
-                                ui,
-                                SlotRackSpec {
-                                    label: "SUB",
-                                    accent: Color32::from_rgb(176, 140, 212),
-                                    max_slots: ms,
-                                    rack_offset: low_len + med_len + high_len + rig_len,
-                                    total_fitted_mods: total_fitted,
-                                },
-                                &mut fit.sub_slots,
-                                mod_summaries,
-                                cached_charges,
-                            );
-                            changed |= c;
-                            fit_selected_now |= e;
-                        }
-                    });
-                    if changed {
-                        state.sync_from_fit();
-                    }
-                    if fit_selected_now && let Some(sel_mod) = state.selected_module.clone() {
-                        state.fit_module_by_name(&sel_mod);
-                    }
-
-                    let s = &state.stats;
-                    theme::card_frame().show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(
-                            RichText::new("STRUCTURE")
-                                .color(theme::BONE_MUTED)
-                                .small()
-                                .strong(),
-                        );
-                        let max_hp = s.shield_hp.max(s.armor_hp).max(s.hull_hp).max(1.0);
-                        for (lbl, hp, col) in [
-                            ("Shield", s.shield_hp, theme::SHIELD_BLUE),
-                            ("Armor", s.armor_hp, theme::ARMOR_ORANGE),
-                            ("Hull", s.hull_hp, theme::HULL_GRAY),
-                        ] {
-                            let safe_hp = if hp.is_finite() { hp } else { 0.0 };
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(format!("{:<7}", lbl)).small());
-                                ui.add(
-                                    ProgressBar::new(finite_ratio(safe_hp, max_hp))
-                                        .desired_width((ui.available_width() - 68.0).max(80.0))
-                                        .desired_height(8.0)
-                                        .fill(col),
-                                );
-                                ui.label(RichText::new(format!("{:.0}", safe_hp)).small());
-                            });
-                        }
-
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(format!(
-                                "Omni EHP: {:.0}   (Lowest: {:.0})",
-                                s.total_ehp, s.lowest_ehp
-                            ))
-                            .color(theme::BONE_WHITE)
-                            .strong(),
-                        );
-
-                        egui::Grid::new("fit_resist_matrix")
-                            .striped(true)
-                            .min_col_width(64.0)
-                            .show(ui, |ui| {
-                                ui.label("");
-                                ui.label(
-                                    RichText::new("EM").color(theme::HUD_CYAN).strong().small(),
-                                );
-                                ui.label(
-                                    RichText::new("THM")
-                                        .color(theme::CARTEL_ALERT)
-                                        .strong()
-                                        .small(),
-                                );
-                                ui.label(
-                                    RichText::new("KIN")
-                                        .color(theme::HULL_GRAY)
-                                        .strong()
-                                        .small(),
-                                );
-                                ui.label(
-                                    RichText::new("EXP")
-                                        .color(theme::HUD_AMBER)
-                                        .strong()
-                                        .small(),
-                                );
-                                ui.end_row();
-
-                                let resist_col = |v: f64| -> Color32 {
-                                    let pct = v * 100.0;
-                                    if pct >= 75.0 {
-                                        theme::STATUS_ONLINE
-                                    } else if pct >= 50.0 {
-                                        theme::HUD_AMBER
-                                    } else {
-                                        theme::CARTEL_ALERT
-                                    }
-                                };
-                                for (name, col, r) in [
-                                    ("SHIELD", theme::SHIELD_BLUE, &s.shield_resists),
-                                    ("ARMOR", theme::ARMOR_ORANGE, &s.armor_resists),
-                                    ("HULL", theme::HULL_GRAY, &s.hull_resists),
-                                ] {
-                                    ui.label(RichText::new(name).color(col).strong().small());
-                                    ui.label(
-                                        RichText::new(format!("{:.0}%", r.em * 100.0))
-                                            .color(resist_col(r.em))
-                                            .strong()
-                                            .small(),
-                                    );
-                                    ui.label(
-                                        RichText::new(format!("{:.0}%", r.thermal * 100.0))
-                                            .color(resist_col(r.thermal))
-                                            .strong()
-                                            .small(),
-                                    );
-                                    ui.label(
-                                        RichText::new(format!("{:.0}%", r.kinetic * 100.0))
-                                            .color(resist_col(r.kinetic))
-                                            .strong()
-                                            .small(),
-                                    );
-                                    ui.label(
-                                        RichText::new(format!("{:.0}%", r.explosive * 100.0))
-                                            .color(resist_col(r.explosive))
-                                            .strong()
-                                            .small(),
-                                    );
-                                    ui.end_row();
-                                }
-                            });
-                    });
-
+                    show_slot_racks_well(ui, state);
+                    show_defense_card(ui, &state.stats);
                     show_drone_and_cargo_bay(ui, state);
                 });
         });
 }
 
+/// Parse an `"Item Name xQty"` input string into `(name, clamped_qty)`.
+fn parse_stack_input(raw: &str, max_qty: usize) -> (String, usize) {
+    let line = raw.trim();
+    if let Some((n, q)) = line.rsplit_once(" x") {
+        (
+            n.trim().to_string(),
+            q.trim().parse::<usize>().unwrap_or(1).clamp(1, max_qty),
+        )
+    } else {
+        (line.to_string(), 1)
+    }
+}
+
+/// Render the drone bay input and virtualized drone stack list.
+fn show_drone_bay_column(ui: &mut egui::Ui, state: &mut FittingTabState) {
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut state.drone_input)
+                .desired_width((ui.available_width() - 80.0).max(100.0))
+                .hint_text("Add drone (e.g. Valkyrie II x5)"),
+        );
+        if ui.add(theme::slate_button("+ Drone")).clicked()
+            && !state.drone_input.trim().is_empty()
+        {
+            let (name, qty) = parse_stack_input(&state.drone_input, 10_000);
+            state.fit.drones.push(DroneStack { name, qty });
+            state.drone_input.clear();
+            state.sync_from_fit();
+        }
+    });
+    let mut del_drone: Option<usize> = None;
+    ScrollArea::vertical()
+        .id_salt("fit_drones_scroll")
+        .max_height(120.0)
+        .show_rows(ui, 20.0, state.fit.drones.len(), |ui, range| {
+            for idx in range {
+                let Some(d) = state.fit.drones.get(idx) else {
+                    continue;
+                };
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{} x{}", d.name, d.qty)).small());
+                    if ui.small_button("×").clicked() {
+                        del_drone = Some(idx);
+                    }
+                });
+            }
+        });
+    if let Some(idx) = del_drone
+        && idx < state.fit.drones.len()
+    {
+        state.fit.drones.remove(idx);
+        state.sync_from_fit();
+    }
+}
+
+/// Render the cargo bay input and virtualized cargo stack list.
+fn show_cargo_bay_column(ui: &mut egui::Ui, state: &mut FittingTabState) {
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut state.cargo_input)
+                .desired_width((ui.available_width() - 80.0).max(100.0))
+                .hint_text("Add cargo (e.g. Hail M x2000)"),
+        );
+        if ui.add(theme::slate_button("+ Cargo")).clicked()
+            && !state.cargo_input.trim().is_empty()
+        {
+            let (name, qty) = parse_stack_input(&state.cargo_input, 1_000_000);
+            state.fit.cargo.push((name, qty));
+            state.cargo_input.clear();
+            state.sync_from_fit();
+        }
+    });
+    let mut del_cargo: Option<usize> = None;
+    ScrollArea::vertical()
+        .id_salt("fit_cargo_scroll")
+        .max_height(120.0)
+        .show_rows(ui, 20.0, state.fit.cargo.len(), |ui, range| {
+            for idx in range {
+                let Some((c, q)) = state.fit.cargo.get(idx) else {
+                    continue;
+                };
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{} x{}", c, q)).small());
+                    if ui.small_button("×").clicked() {
+                        del_cargo = Some(idx);
+                    }
+                });
+            }
+        });
+    if let Some(idx) = del_cargo
+        && idx < state.fit.cargo.len()
+    {
+        state.fit.cargo.remove(idx);
+        state.sync_from_fit();
+    }
+}
+
+/// Render the two-column drone bay and cargo hold card.
 fn show_drone_and_cargo_bay(ui: &mut egui::Ui, state: &mut FittingTabState) {
     theme::card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.columns(2, |cols| {
-            cols[0].horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.drone_input)
-                        .desired_width((ui.available_width() - 80.0).max(100.0))
-                        .hint_text("Add drone (e.g. Valkyrie II x5)"),
-                );
-                if ui.add(theme::slate_button("+ Drone")).clicked()
-                    && !state.drone_input.trim().is_empty()
-                {
-                    let line = state.drone_input.trim();
-                    let (name, qty) = if let Some((n, q)) = line.rsplit_once(" x") {
-                        (
-                            n.trim().to_string(),
-                            q.trim().parse::<usize>().unwrap_or(1).clamp(1, 10_000),
-                        )
-                    } else {
-                        (line.to_string(), 1)
-                    };
-                    state
-                        .fit
-                        .drones
-                        .push(crate::subsystems::fitting::DroneStack { name, qty });
-                    state.drone_input.clear();
-                    state.sync_from_fit();
-                }
-            });
-            let mut del_drone: Option<usize> = None;
-            ScrollArea::vertical()
-                .id_salt("fit_drones_scroll")
-                .max_height(120.0)
-                .show_rows(&mut cols[0], 20.0, state.fit.drones.len(), |ui, range| {
-                    for idx in range {
-                        let Some(d) = state.fit.drones.get(idx) else {
-                            continue;
-                        };
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(format!("{} x{}", d.name, d.qty)).small());
-                            if ui.small_button("×").clicked() {
-                                del_drone = Some(idx);
-                            }
-                        });
-                    }
-                });
-            if let Some(idx) = del_drone
-                && idx < state.fit.drones.len()
-            {
-                state.fit.drones.remove(idx);
-                state.sync_from_fit();
-            }
-
-            cols[1].horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.cargo_input)
-                        .desired_width((ui.available_width() - 80.0).max(100.0))
-                        .hint_text("Add cargo (e.g. Hail M x2000)"),
-                );
-                if ui.add(theme::slate_button("+ Cargo")).clicked()
-                    && !state.cargo_input.trim().is_empty()
-                {
-                    let line = state.cargo_input.trim();
-                    let (name, qty) = if let Some((n, q)) = line.rsplit_once(" x") {
-                        (
-                            n.trim().to_string(),
-                            q.trim().parse::<usize>().unwrap_or(1).clamp(1, 1_000_000),
-                        )
-                    } else {
-                        (line.to_string(), 1)
-                    };
-                    state.fit.cargo.push((name, qty));
-                    state.cargo_input.clear();
-                    state.sync_from_fit();
-                }
-            });
-            let mut del_cargo: Option<usize> = None;
-            ScrollArea::vertical()
-                .id_salt("fit_cargo_scroll")
-                .max_height(120.0)
-                .show_rows(&mut cols[1], 20.0, state.fit.cargo.len(), |ui, range| {
-                    for idx in range {
-                        let Some((c, q)) = state.fit.cargo.get(idx) else {
-                            continue;
-                        };
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(format!("{} x{}", c, q)).small());
-                            if ui.small_button("×").clicked() {
-                                del_cargo = Some(idx);
-                            }
-                        });
-                    }
-                });
-            if let Some(idx) = del_cargo
-                && idx < state.fit.cargo.len()
-            {
-                state.fit.cargo.remove(idx);
-                state.sync_from_fit();
-            }
+            show_drone_bay_column(&mut cols[0], state);
+            show_cargo_bay_column(&mut cols[1], state);
         });
     });
 }
 
+/// Render the centered modal warning shown when a module exceeds hull slot or hardpoint limits.
 fn show_limit_alert_modal(ctx: &egui::Context, state: &mut FittingTabState) {
     let Some(alert_msg) = state.fitting_alert.clone() else {
         return;
@@ -1792,6 +1844,7 @@ fn show_limit_alert_modal(ctx: &egui::Context, state: &mut FittingTabState) {
     }
 }
 
+/// Render Tab 8 (Fitting Lab & CCP SDE Dogma Engine).
 pub fn show(ui: &mut egui::Ui, state: &mut FittingTabState) {
     state.ensure_initialized();
     state.poll_file_op();
@@ -1802,28 +1855,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut FittingTabState) {
     let right_w = (avail_w * 0.29).clamp(250.0, 340.0);
 
     show_left_browser(ui, state, left_w);
-
-    egui::SidePanel::right("fit_right_telemetry")
-        .resizable(false)
-        .exact_width(right_w)
-        .frame(egui::Frame::NONE.inner_margin(egui::Margin {
-            left: 8,
-            right: 0,
-            top: 0,
-            bottom: 0,
-        }))
-        .show_inside(ui, |ui| {
-            theme::card_frame().show(ui, |ui| {
-                ui.set_min_height(ui.available_height());
-                ScrollArea::vertical()
-                    .id_salt("fit_right_scroll")
-                    .show(ui, |ui| {
-                        show_right_telemetry_stats(ui, state);
-                        show_right_eft_and_library(ui, state);
-                    });
-            });
-        });
-
+    show_right_panel(ui, state, right_w);
     show_center_racks_and_defense(ui, state);
     show_limit_alert_modal(ui.ctx(), state);
 }

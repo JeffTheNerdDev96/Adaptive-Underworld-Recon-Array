@@ -10,11 +10,19 @@
 
 //! Path containment, symlink rejection, bounded numeric parsing, and incremental UTF-16/UTF-8 log decoding.
 
+/// Maximum number of incomplete line/pending bytes retained in memory (64 KiB).
+const MAX_PARTIAL_BYTES: usize = 65_536;
+
+/// Character encoding detected or configured for an EVE Online log stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogEncoding {
+    /// Encoding has not yet been determined from the stream.
     Unknown,
+    /// UTF-8 encoded text stream.
     Utf8,
+    /// Little-endian UTF-16 encoded text stream.
     Utf16Le,
+    /// Big-endian UTF-16 encoded text stream.
     Utf16Be,
 }
 
@@ -35,6 +43,7 @@ impl Default for IncrementalLogDecoder {
 }
 
 impl IncrementalLogDecoder {
+    /// Create a new decoder with `LogEncoding::Unknown` and empty internal buffers.
     pub fn new() -> Self {
         Self {
             encoding: LogEncoding::Unknown,
@@ -43,6 +52,7 @@ impl IncrementalLogDecoder {
         }
     }
 
+    /// Return the currently active or detected `LogEncoding`.
     pub fn encoding(&self) -> LogEncoding {
         self.encoding
     }
@@ -54,7 +64,6 @@ impl IncrementalLogDecoder {
 
     /// Reset buffered partial bytes/lines (used on log truncation or rotation).
     pub fn reset(&mut self) {
-        const MAX_PARTIAL_BYTES: usize = 65_536;
         self.encoding = LogEncoding::Unknown;
         if self.pending_bytes.capacity() > MAX_PARTIAL_BYTES {
             self.pending_bytes = Vec::new();
@@ -70,132 +79,110 @@ impl IncrementalLogDecoder {
 
     /// Feed a newly read chunk of bytes and return all complete decoded lines.
     pub fn feed(&mut self, chunk: &[u8]) -> Vec<String> {
-        const MAX_PARTIAL_BYTES: usize = 65_536;
         if chunk.is_empty() {
             return Vec::new();
         }
         self.pending_bytes.extend_from_slice(chunk);
 
-        // Detect encoding on first non-trivial chunk
-        if self.encoding == LogEncoding::Unknown {
-            if self.pending_bytes.len() >= 2
-                && self.pending_bytes[0] == 0xFF
-                && self.pending_bytes[1] == 0xFE
-            {
-                self.encoding = LogEncoding::Utf16Le;
-                self.pending_bytes.drain(0..2);
-            } else if self.pending_bytes.len() >= 2
-                && self.pending_bytes[0] == 0xFE
-                && self.pending_bytes[1] == 0xFF
-            {
-                self.encoding = LogEncoding::Utf16Be;
-                self.pending_bytes.drain(0..2);
-            } else if self.pending_bytes.len() >= 3
-                && self.pending_bytes[0] == 0xEF
-                && self.pending_bytes[1] == 0xBB
-                && self.pending_bytes[2] == 0xBF
-            {
-                self.encoding = LogEncoding::Utf8;
-                self.pending_bytes.drain(0..3);
-            } else if self.pending_bytes.len() >= 4 {
-                // Heuristic for BOM-less UTF-16LE (common in EVE logs after seek)
-                let odd_nulls = self
-                    .pending_bytes
-                    .iter()
-                    .skip(1)
-                    .step_by(2)
-                    .filter(|&&b| b == 0)
-                    .count();
-                let even_nulls = self
-                    .pending_bytes
-                    .iter()
-                    .step_by(2)
-                    .filter(|&&b| b == 0)
-                    .count();
-                let pairs = self.pending_bytes.len() / 2;
-                if pairs > 0 && odd_nulls * 2 >= pairs && even_nulls == 0 {
-                    self.encoding = LogEncoding::Utf16Le;
-                } else if pairs > 0 && even_nulls * 2 >= pairs && odd_nulls == 0 {
-                    self.encoding = LogEncoding::Utf16Be;
-                } else {
-                    self.encoding = LogEncoding::Utf8;
-                }
-            } else {
-                // Wait for more bytes if < 4 bytes and no BOM yet
-                return Vec::new();
-            }
+        if self.encoding == LogEncoding::Unknown && !self.detect_pending_encoding() {
+            return Vec::new();
         }
 
-        // Decode directly into `self.partial_line`, stripping NUL and BOM in a single pass.
         let prev_len = self.partial_line.len();
-        match self.encoding {
-            LogEncoding::Utf16Le => {
-                let even_len = self.pending_bytes.len() & !1;
-                if even_len > 0 {
-                    self.partial_line.reserve(even_len / 2);
-                    for res in char::decode_utf16(
-                        self.pending_bytes[..even_len]
-                            .as_chunks::<2>()
-                            .0
-                            .iter()
-                            .map(|&[lo, hi]| u16::from_le_bytes([lo, hi])),
-                    ) {
-                        let ch = res.unwrap_or('\u{FFFD}');
-                        if ch != '\0' && ch != '\u{feff}' {
-                            self.partial_line.push(ch);
-                        }
-                    }
-                    self.pending_bytes.drain(0..even_len);
-                }
-            }
-            LogEncoding::Utf16Be => {
-                let even_len = self.pending_bytes.len() & !1;
-                if even_len > 0 {
-                    self.partial_line.reserve(even_len / 2);
-                    for res in char::decode_utf16(
-                        self.pending_bytes[..even_len]
-                            .as_chunks::<2>()
-                            .0
-                            .iter()
-                            .map(|&[hi, lo]| u16::from_be_bytes([hi, lo])),
-                    ) {
-                        let ch = res.unwrap_or('\u{FFFD}');
-                        if ch != '\0' && ch != '\u{feff}' {
-                            self.partial_line.push(ch);
-                        }
-                    }
-                    self.pending_bytes.drain(0..even_len);
-                }
-            }
-            LogEncoding::Utf8 | LogEncoding::Unknown => {
-                // Preserve incomplete trailing multi-byte UTF-8 sequence across chunk boundaries
-                let complete_len = complete_utf8_prefix_len(&self.pending_bytes);
-                if complete_len > 0 {
-                    let cow = String::from_utf8_lossy(&self.pending_bytes[..complete_len]);
-                    if cow.as_bytes().contains(&0) || cow.contains('\u{feff}') {
-                        self.partial_line.reserve(cow.len());
-                        for ch in cow.chars() {
-                            if ch != '\0' && ch != '\u{feff}' {
-                                self.partial_line.push(ch);
-                            }
-                        }
-                    } else {
-                        self.partial_line.push_str(&cow);
-                    }
-                    self.pending_bytes.drain(0..complete_len);
-                }
-            }
-        }
-
-        if self.pending_bytes.is_empty() && self.pending_bytes.capacity() > MAX_PARTIAL_BYTES {
-            self.pending_bytes = Vec::new();
-        }
+        self.decode_pending_bytes();
+        self.shrink_pending_if_oversized();
 
         if self.partial_line.len() == prev_len {
             return Vec::new();
         }
 
-        // Extract all `\n`-terminated lines in a single forward scan, then drain once.
+        let lines = self.extract_complete_lines();
+        self.enforce_partial_line_limit();
+        lines
+    }
+
+    /// Flush any remaining partial line at EOF (for batch/file reads).
+    pub fn flush(&mut self) -> Option<String> {
+        if !self.pending_bytes.is_empty() {
+            match self.encoding {
+                LogEncoding::Utf16Le | LogEncoding::Utf16Be => {
+                    let little_endian = self.encoding == LogEncoding::Utf16Le;
+                    decode_utf16_bytes(&self.pending_bytes, little_endian, &mut self.partial_line);
+                    if self.pending_bytes.len() & 1 == 1 {
+                        self.partial_line.push('\u{FFFD}');
+                    }
+                }
+                LogEncoding::Utf8 | LogEncoding::Unknown => {
+                    append_sanitized_utf8(&self.pending_bytes, &mut self.partial_line);
+                }
+            }
+            self.pending_bytes.clear();
+        }
+
+        if self.partial_line.is_empty() {
+            None
+        } else {
+            let mut line = std::mem::take(&mut self.partial_line);
+            let trimmed_len = line.trim_end_matches(['\r', '\n']).len();
+            line.truncate(trimmed_len);
+            Some(line)
+        }
+    }
+
+    /// Detect stream encoding from `self.pending_bytes`, stripping any leading BOM.
+    /// Returns `false` if more bytes are needed before deciding.
+    fn detect_pending_encoding(&mut self) -> bool {
+        let (encoding, bom_len) = detect_encoding_and_bom(&self.pending_bytes);
+        if encoding == LogEncoding::Unknown {
+            return false;
+        }
+        self.encoding = encoding;
+        if bom_len > 0 {
+            self.pending_bytes.drain(0..bom_len);
+        }
+        true
+    }
+
+    /// Decode all complete code units from `self.pending_bytes` into `self.partial_line`.
+    fn decode_pending_bytes(&mut self) {
+        match self.encoding {
+            LogEncoding::Utf16Le => self.decode_pending_utf16(true),
+            LogEncoding::Utf16Be => self.decode_pending_utf16(false),
+            LogEncoding::Utf8 | LogEncoding::Unknown => self.decode_pending_utf8(),
+        }
+    }
+
+    /// Decode all complete 2-byte UTF-16 code units from `self.pending_bytes`.
+    fn decode_pending_utf16(&mut self, little_endian: bool) {
+        let even_len = self.pending_bytes.len() & !1;
+        if even_len > 0 {
+            decode_utf16_bytes(
+                &self.pending_bytes[..even_len],
+                little_endian,
+                &mut self.partial_line,
+            );
+            self.pending_bytes.drain(0..even_len);
+        }
+    }
+
+    /// Decode the longest complete UTF-8 prefix from `self.pending_bytes`.
+    fn decode_pending_utf8(&mut self) {
+        let complete_len = complete_utf8_prefix_len(&self.pending_bytes);
+        if complete_len > 0 {
+            append_sanitized_utf8(&self.pending_bytes[..complete_len], &mut self.partial_line);
+            self.pending_bytes.drain(0..complete_len);
+        }
+    }
+
+    /// Reclaim oversized `pending_bytes` capacity once drained.
+    fn shrink_pending_if_oversized(&mut self) {
+        if self.pending_bytes.is_empty() && self.pending_bytes.capacity() > MAX_PARTIAL_BYTES {
+            self.pending_bytes = Vec::new();
+        }
+    }
+
+    /// Extract all `\n`-terminated lines from `self.partial_line`, stripping trailing `\r` bytes.
+    fn extract_complete_lines(&mut self) -> Vec<String> {
         let mut lines = Vec::new();
         let mut start = 0usize;
         {
@@ -213,8 +200,11 @@ impl IncrementalLogDecoder {
         if start > 0 {
             self.partial_line.drain(..start);
         }
+        lines
+    }
 
-        // Enforce MAX_PARTIAL_BYTES (64 KiB) AFTER line extraction on the incomplete tail only.
+    /// Cap the incomplete tail in `self.partial_line` at `MAX_PARTIAL_BYTES` on a UTF-8 boundary.
+    fn enforce_partial_line_limit(&mut self) {
         if self.partial_line.len() > MAX_PARTIAL_BYTES {
             let mut safe_cut = self.partial_line.len() - MAX_PARTIAL_BYTES;
             while safe_cut < self.partial_line.len()
@@ -228,73 +218,95 @@ impl IncrementalLogDecoder {
         if self.partial_line.is_empty() && self.partial_line.capacity() > MAX_PARTIAL_BYTES {
             self.partial_line = String::new();
         }
-
-        lines
     }
+}
 
-    /// Flush any remaining partial line at EOF (for batch/file reads).
-    pub fn flush(&mut self) -> Option<String> {
-        if !self.pending_bytes.is_empty() {
-            match self.encoding {
-                LogEncoding::Utf16Le => {
-                    let even_len = self.pending_bytes.len() & !1;
-                    for res in char::decode_utf16(
-                        self.pending_bytes[..even_len]
-                            .as_chunks::<2>()
-                            .0
-                            .iter()
-                            .map(|&[lo, hi]| u16::from_le_bytes([lo, hi])),
-                    ) {
-                        let ch = res.unwrap_or('\u{FFFD}');
-                        if ch != '\0' && ch != '\u{feff}' {
-                            self.partial_line.push(ch);
-                        }
-                    }
-                    if self.pending_bytes.len() & 1 == 1 {
-                        self.partial_line.push('\u{FFFD}');
-                    }
-                }
-                LogEncoding::Utf16Be => {
-                    let even_len = self.pending_bytes.len() & !1;
-                    for res in char::decode_utf16(
-                        self.pending_bytes[..even_len]
-                            .as_chunks::<2>()
-                            .0
-                            .iter()
-                            .map(|&[hi, lo]| u16::from_be_bytes([hi, lo])),
-                    ) {
-                        let ch = res.unwrap_or('\u{FFFD}');
-                        if ch != '\0' && ch != '\u{feff}' {
-                            self.partial_line.push(ch);
-                        }
-                    }
-                    if self.pending_bytes.len() & 1 == 1 {
-                        self.partial_line.push('\u{FFFD}');
-                    }
-                }
-                LogEncoding::Utf8 | LogEncoding::Unknown => {
-                    let cow = String::from_utf8_lossy(&self.pending_bytes);
-                    for ch in cow.chars() {
-                        if ch != '\0' && ch != '\u{feff}' {
-                            self.partial_line.push(ch);
-                        }
-                    }
-                }
-            }
-            self.pending_bytes.clear();
+/// Detect log encoding and leading BOM length (in bytes) from a prefix slice.
+fn detect_encoding_and_bom(bytes: &[u8]) -> (LogEncoding, usize) {
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        (LogEncoding::Utf16Le, 2)
+    } else if bytes.starts_with(&[0xFE, 0xFF]) {
+        (LogEncoding::Utf16Be, 2)
+    } else if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        (LogEncoding::Utf8, 3)
+    } else if bytes.len() >= 4 {
+        (detect_bomless_encoding(bytes), 0)
+    } else {
+        (LogEncoding::Unknown, 0)
+    }
+}
+
+/// Heuristically classify a BOM-less byte slice as UTF-16LE, UTF-16BE, or UTF-8
+/// by inspecting NUL-byte distribution across even and odd byte positions.
+fn detect_bomless_encoding(bytes: &[u8]) -> LogEncoding {
+    let odd_nulls = bytes.iter().skip(1).step_by(2).filter(|&&b| b == 0).count();
+    let even_nulls = bytes.iter().step_by(2).filter(|&&b| b == 0).count();
+    let pairs = bytes.len() / 2;
+    if pairs > 0 && odd_nulls * 2 >= pairs && even_nulls == 0 {
+        LogEncoding::Utf16Le
+    } else if pairs > 0 && even_nulls * 2 >= pairs && odd_nulls == 0 {
+        LogEncoding::Utf16Be
+    } else {
+        LogEncoding::Utf8
+    }
+}
+
+/// Align a target seek offset to the encoding's code-unit boundary and skip any leading BOM.
+fn align_seek_offset(encoding: LogEncoding, target_offset: u64, bom_len: usize) -> u64 {
+    match encoding {
+        LogEncoding::Utf16Le | LogEncoding::Utf16Be => {
+            let even = target_offset & !1;
+            if even < 2 && bom_len == 2 { 2 } else { even }
         }
+        LogEncoding::Utf8 => {
+            if target_offset < 3 && bom_len == 3 {
+                3
+            } else {
+                target_offset
+            }
+        }
+        LogEncoding::Unknown => target_offset,
+    }
+}
 
-        if self.partial_line.is_empty() {
-            None
+/// Decode complete 2-byte UTF-16 code units from `bytes` into `out`, stripping NUL and BOM characters.
+fn decode_utf16_bytes(bytes: &[u8], little_endian: bool, out: &mut String) {
+    let even_len = bytes.len() & !1;
+    if even_len == 0 {
+        return;
+    }
+    out.reserve(even_len / 2);
+    let units = bytes[..even_len].as_chunks::<2>().0.iter().map(|&pair| {
+        if little_endian {
+            u16::from_le_bytes(pair)
         } else {
-            let mut line = std::mem::take(&mut self.partial_line);
-            let trimmed_len = line.trim_end_matches(['\r', '\n']).len();
-            line.truncate(trimmed_len);
-            Some(line)
+            u16::from_be_bytes(pair)
+        }
+    });
+    for res in char::decode_utf16(units) {
+        let ch = res.unwrap_or('\u{FFFD}');
+        if ch != '\0' && ch != '\u{feff}' {
+            out.push(ch);
         }
     }
 }
 
+/// Lossily decode UTF-8 `bytes` into `out`, stripping NUL (`\0`) and BOM (`\u{feff}`) characters.
+fn append_sanitized_utf8(bytes: &[u8], out: &mut String) {
+    let cow = String::from_utf8_lossy(bytes);
+    if cow.as_bytes().contains(&0) || cow.contains('\u{feff}') {
+        out.reserve(cow.len());
+        for ch in cow.chars() {
+            if ch != '\0' && ch != '\u{feff}' {
+                out.push(ch);
+            }
+        }
+    } else {
+        out.push_str(&cow);
+    }
+}
+
+/// Truncate `text` to at most `max_chars` Unicode scalar values.
 pub fn clamp_text(text: &str, max_chars: usize) -> String {
     match text.char_indices().nth(max_chars) {
         Some((byte_idx, _)) => text[..byte_idx].to_string(),
@@ -302,14 +314,15 @@ pub fn clamp_text(text: &str, max_chars: usize) -> String {
     }
 }
 
+/// Remove Unicode control characters from `text`, preserving tabs (`\t`) and newlines (`\n`).
 pub fn strip_control_chars(text: &str) -> String {
     text.chars()
         .filter(|&c| !c.is_control() || c == '\t' || c == '\n')
         .collect()
 }
 
-fn normalize_numeric_str_to_ascii(s: &str, buf: &mut [u8; 64]) -> Option<usize> {
-    let mut len = 0usize;
+/// Determine whether `,` acts as the decimal separator in a whitespace-stripped numeric string.
+fn is_comma_decimal(s: &str) -> bool {
     let mut comma_count = 0usize;
     let mut dot_count = 0usize;
     let mut last_comma = None;
@@ -329,74 +342,90 @@ fn normalize_numeric_str_to_ascii(s: &str, buf: &mut [u8; 64]) -> Option<usize> 
     // - Both present: whichever separator appears last is the decimal separator.
     // - Only ',' present: if single comma and NOT 3 trailing digits -> decimal comma;
     //   otherwise commas are thousands separators (e.g. "42,000" or "1,234,567").
-    let comma_is_decimal = if comma_count > 0 && dot_count > 0 {
+    if comma_count > 0 && dot_count > 0 {
         last_comma > last_dot
     } else if comma_count == 1 {
         let idx = last_comma.unwrap_or(0);
-        let after_len = s.len().saturating_sub(idx + 1);
-        after_len != 3
+        s.len().saturating_sub(idx + 1) != 3
     } else {
         false
-    };
+    }
+}
+
+/// Normalize an ASCII numeric string into `buf` with `.` as the sole decimal separator.
+fn normalize_numeric_str_to_ascii(s: &str, buf: &mut [u8; 64]) -> Option<usize> {
+    let comma_is_decimal = is_comma_decimal(s);
+    let mut len = 0usize;
 
     for b in s.bytes() {
-        if b == b',' {
-            if comma_is_decimal {
-                if len >= buf.len() {
-                    return None;
-                }
-                buf[len] = b'.';
-                len += 1;
-            }
-        } else if b == b'.' {
-            if comma_count > 0 && comma_is_decimal {
-                // '.' is thousands separator in EU format like "1.234,56"
-            } else {
-                if len >= buf.len() {
-                    return None;
-                }
-                buf[len] = b'.';
-                len += 1;
-            }
-        } else {
-            if len >= buf.len() {
-                return None;
-            }
-            buf[len] = b;
-            len += 1;
+        let out_byte = match b {
+            b',' if comma_is_decimal => b'.',
+            b',' => continue,
+            b'.' if comma_is_decimal => continue,
+            other => other,
+        };
+        if len >= buf.len() {
+            return None;
         }
+        buf[len] = out_byte;
+        len += 1;
     }
     Some(len)
 }
 
+/// Copy `raw` into a 64-byte ASCII stack buffer while stripping ASCII whitespace, NBSP,
+/// and narrow NBSP. Returns `None` if non-ASCII bytes remain or the buffer overflows.
 fn strip_ws_into_stack(raw: &str, out: &mut [u8; 64]) -> Option<usize> {
     let bytes = raw.as_bytes();
     let mut i = 0usize;
     let mut len = 0usize;
     while i < bytes.len() {
-        let b = bytes[i];
-        if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {
+        let rest = &bytes[i..];
+        if matches!(rest[0], b' ' | b'\t' | b'\r' | b'\n') {
             i += 1;
-            continue;
-        }
-        // NBSP (U+00A0) = C2 A0
-        if b == 0xC2 && i + 1 < bytes.len() && bytes[i + 1] == 0xA0 {
+        } else if rest.starts_with(&[0xC2, 0xA0]) {
             i += 2;
-            continue;
-        }
-        // Narrow NBSP (U+202F) = E2 80 AF
-        if b == 0xE2 && i + 2 < bytes.len() && bytes[i + 1] == 0x80 && bytes[i + 2] == 0xAF {
+        } else if rest.starts_with(&[0xE2, 0x80, 0xAF]) {
             i += 3;
-            continue;
-        }
-        if b >= 0x80 || len >= out.len() {
+        } else if rest[0] >= 0x80 || len >= out.len() {
             return None;
+        } else {
+            out[len] = rest[0];
+            len += 1;
+            i += 1;
         }
-        out[len] = b;
-        len += 1;
-        i += 1;
     }
     Some(len)
+}
+
+/// Strip ASCII whitespace, NBSP (`U+00A0`), and narrow NBSP (`U+202F`) into an owned `String`.
+fn strip_ws_to_string(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !matches!(c, ' ' | '\u{00a0}' | '\u{202f}' | '\t' | '\r' | '\n'))
+        .collect()
+}
+
+/// Heap-allocated fallback parser for locale-formatted floating-point numbers.
+fn parse_float_heap(raw: &str) -> Option<f64> {
+    let cleaned = strip_ws_to_string(raw);
+    if cleaned.is_empty() {
+        return None;
+    }
+    let comma_is_decimal = is_comma_decimal(&cleaned);
+    let normalized = if comma_is_decimal {
+        let mut s = String::with_capacity(cleaned.len());
+        for ch in cleaned.chars() {
+            if ch == ',' {
+                s.push('.');
+            } else if ch != '.' {
+                s.push(ch);
+            }
+        }
+        s
+    } else {
+        cleaned.replace(',', "")
+    };
+    normalized.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
 /// Safely parse locale-formatted numbers (commas, spaces, NBSP, narrow NBSP).
@@ -417,37 +446,39 @@ pub fn parse_float_safe(raw: &str) -> Option<f64> {
         }
     }
 
-    let cleaned: String = raw
-        .chars()
-        .filter(|c| !matches!(c, ' ' | '\u{00a0}' | '\u{202f}' | '\t' | '\r' | '\n'))
-        .collect();
-    if cleaned.is_empty() {
-        return None;
-    }
-    let comma_count = cleaned.matches(',').count();
-    let dot_count = cleaned.matches('.').count();
-    let comma_is_decimal = if comma_count > 0 && dot_count > 0 {
-        cleaned.rfind(',') > cleaned.rfind('.')
-    } else if comma_count == 1 {
-        cleaned.split(',').nth(1).is_some_and(|p| p.len() != 3)
-    } else {
-        false
-    };
+    parse_float_heap(raw)
+}
 
-    let normalized = if comma_count > 0 && comma_is_decimal {
-        let mut s = String::with_capacity(cleaned.len());
-        for ch in cleaned.chars() {
-            if ch == ',' {
-                s.push('.');
-            } else if ch != '.' {
-                s.push(ch);
-            }
-        }
-        s
+/// Return the expected UTF-8 byte length for a leading byte.
+fn utf8_char_width(lead: u8) -> usize {
+    if lead < 0x80 {
+        1
+    } else if (lead & 0b1110_0000) == 0b1100_0000 {
+        2
+    } else if (lead & 0b1111_0000) == 0b1110_0000 {
+        3
+    } else if (lead & 0b1111_1000) == 0b1111_0000 {
+        4
     } else {
-        cleaned.replace(',', "")
-    };
-    normalized.parse::<f64>().ok().filter(|v| v.is_finite())
+        1
+    }
+}
+
+/// Inspect the last up to 3 bytes of `bytes` for a truncated multi-byte UTF-8 sequence,
+/// returning the index where the incomplete tail begins (or `bytes.len()` if none).
+fn incomplete_utf8_tail_start(bytes: &[u8]) -> usize {
+    let end = bytes.len();
+    let start = end.saturating_sub(3);
+    for i in (start..end).rev() {
+        let b = bytes[i];
+        if (b & 0b1100_0000) != 0b1000_0000 {
+            if bytes.len() - i < utf8_char_width(b) {
+                return i;
+            }
+            break;
+        }
+    }
+    end
 }
 
 /// Compute the longest prefix length of `bytes` that does not end mid-UTF-8 character.
@@ -457,38 +488,8 @@ fn complete_utf8_prefix_len(bytes: &[u8]) -> usize {
     }
     match std::str::from_utf8(bytes) {
         Ok(_) => bytes.len(),
-        Err(e) => {
-            if e.error_len().is_none() {
-                // Incomplete multi-byte sequence at the tail — keep trailing bytes buffered
-                e.valid_up_to()
-            } else {
-                // Genuine invalid byte sequence — let from_utf8_lossy replace it,
-                // while still checking the tail (last 3 bytes) for an incomplete lead byte
-                let mut end = bytes.len();
-                let start = end.saturating_sub(3);
-                for i in (start..end).rev() {
-                    let b = bytes[i];
-                    if (b & 0b1100_0000) != 0b1000_0000 {
-                        let expected = if b < 0x80 {
-                            1
-                        } else if (b & 0b1110_0000) == 0b1100_0000 {
-                            2
-                        } else if (b & 0b1111_0000) == 0b1110_0000 {
-                            3
-                        } else if (b & 0b1111_1000) == 0b1111_0000 {
-                            4
-                        } else {
-                            1
-                        };
-                        if bytes.len() - i < expected {
-                            end = i;
-                        }
-                        break;
-                    }
-                }
-                end
-            }
-        }
+        Err(e) if e.error_len().is_none() => e.valid_up_to(),
+        Err(_) => incomplete_utf8_tail_start(bytes),
     }
 }
 
@@ -548,63 +549,53 @@ pub fn detect_file_encoding_and_align(
         return (LogEncoding::Unknown, target_offset);
     }
     let n = file.read(&mut hdr).unwrap_or(0);
-    let slice = &hdr[..n];
-
-    let has_utf16_le_bom = slice.len() >= 2 && slice[0] == 0xFF && slice[1] == 0xFE;
-    let has_utf16_be_bom = slice.len() >= 2 && slice[0] == 0xFE && slice[1] == 0xFF;
-    let has_utf8_bom = slice.len() >= 3 && slice[0] == 0xEF && slice[1] == 0xBB && slice[2] == 0xBF;
-
-    let enc = if has_utf16_le_bom {
-        LogEncoding::Utf16Le
-    } else if has_utf16_be_bom {
-        LogEncoding::Utf16Be
-    } else if has_utf8_bom {
-        LogEncoding::Utf8
-    } else if slice.len() >= 4 {
-        let odd_nulls = slice.iter().skip(1).step_by(2).filter(|&&b| b == 0).count();
-        let even_nulls = slice.iter().step_by(2).filter(|&&b| b == 0).count();
-        let pairs = slice.len() / 2;
-        if pairs > 0 && odd_nulls * 2 >= pairs && even_nulls == 0 {
-            LogEncoding::Utf16Le
-        } else if pairs > 0 && even_nulls * 2 >= pairs && odd_nulls == 0 {
-            LogEncoding::Utf16Be
-        } else {
-            LogEncoding::Utf8
-        }
-    } else {
-        LogEncoding::Unknown
-    };
-
-    let aligned = match enc {
-        LogEncoding::Utf16Le | LogEncoding::Utf16Be => {
-            // Preserve 2-byte UTF-16 code-unit alignment; skip 2-byte BOM if offset < 2
-            let even = target_offset & !1;
-            if even < 2 && (has_utf16_le_bom || has_utf16_be_bom) {
-                2
-            } else {
-                even
-            }
-        }
-        LogEncoding::Utf8 => {
-            if target_offset < 3 && has_utf8_bom {
-                3
-            } else {
-                target_offset
-            }
-        }
-        LogEncoding::Unknown => target_offset,
-    };
-
+    let (enc, bom_len) = detect_encoding_and_bom(&hdr[..n]);
+    let aligned = align_seek_offset(enc, target_offset, bom_len);
     let _ = file.seek(SeekFrom::Start(aligned));
     (enc, aligned)
 }
 
+/// Safely parse a non-negative locale-formatted number into a `u64`, rounding to the nearest integer.
 pub fn parse_u64_safe(raw: &str) -> Option<u64> {
     let v = parse_float_safe(raw)?;
     if !v.is_finite() || v < 0.0 || v > (u64::MAX as f64) {
         return None;
     }
     Some(v.round() as u64)
+}
+
+/// Return `true` if `s` consists of a non-empty ASCII digit prefix followed by one or more
+/// dot-separated 3-digit ASCII groups (e.g. `1.200` or `1.234.567`).
+fn is_eu_dotted_groups(s: &[u8]) -> bool {
+    if !s.contains(&b'.') || s.contains(&b',') {
+        return false;
+    }
+    let mut iter = s.split(|&b| b == b'.');
+    let Some(first) = iter.next() else {
+        return false;
+    };
+    if first.is_empty() || !first.iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    let mut group_count = 0usize;
+    for part in iter {
+        if part.len() != 3 || !part.iter().all(u8::is_ascii_digit) {
+            return false;
+        }
+        group_count += 1;
+    }
+    group_count > 0
+}
+
+/// Accumulate ASCII digits in a validated dot-grouped integer slice into a `u64`.
+fn accumulate_dotted_u64(s: &[u8]) -> Option<u64> {
+    let mut acc: u64 = 0;
+    for &b in s {
+        if b != b'.' {
+            acc = acc.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+        }
+    }
+    Some(acc)
 }
 
 /// Parse whole-integer quantities where dots followed by 3-digit groups
@@ -616,61 +607,181 @@ pub fn parse_int_eu_safe(raw: &str) -> Option<u64> {
             return None;
         }
         let s = &stack[..len];
-        if s.contains(&b'.') && !s.contains(&b',') {
-            let mut valid_groups = true;
-            let mut acc: u64 = 0;
-            let mut iter = s.split(|&b| b == b'.');
-            let first = iter.next().unwrap_or(&[]);
-            if first.is_empty() || !first.iter().all(u8::is_ascii_digit) {
-                valid_groups = false;
-            } else {
-                for &b in first {
-                    acc = acc.checked_mul(10)?.checked_add((b - b'0') as u64)?;
-                }
-                let mut group_count = 0usize;
-                for part in iter {
-                    group_count += 1;
-                    if part.len() != 3 || !part.iter().all(u8::is_ascii_digit) {
-                        valid_groups = false;
-                        break;
-                    }
-                    for &b in part {
-                        acc = acc.checked_mul(10)?.checked_add((b - b'0') as u64)?;
-                    }
-                }
-                if group_count == 0 {
-                    valid_groups = false;
-                }
-            }
-            if valid_groups {
-                return Some(acc);
-            }
+        if is_eu_dotted_groups(s) {
+            return accumulate_dotted_u64(s);
         }
         if let Ok(cleaned) = std::str::from_utf8(s) {
             return parse_u64_safe(cleaned);
         }
     }
 
-    let cleaned: String = raw
-        .chars()
-        .filter(|c| !matches!(c, ' ' | '\u{00a0}' | '\u{202f}' | '\t' | '\r' | '\n'))
-        .collect();
+    let cleaned = strip_ws_to_string(raw);
     if cleaned.is_empty() {
         return None;
     }
-    if cleaned.contains('.') && !cleaned.contains(',') {
-        let mut parts = cleaned.split('.');
-        let first = parts.next().unwrap_or("");
-        if !first.is_empty() && first.bytes().all(|b| b.is_ascii_digit()) {
-            let rest: Vec<&str> = parts.collect();
-            if !rest.is_empty()
-                && rest
-                    .iter()
-                    .all(|p| p.len() == 3 && p.bytes().all(|b| b.is_ascii_digit()))
-            {
-                return cleaned.replace('.', "").parse::<u64>().ok();
-            }
-        }
+    if is_eu_dotted_groups(cleaned.as_bytes()) {
+        return accumulate_dotted_u64(cleaned.as_bytes());
     }
     parse_u64_safe(&cleaned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn encode_utf16_le(s: &str, with_bom: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        if with_bom {
+            out.extend_from_slice(&[0xFF, 0xFE]);
+        }
+        for unit in s.encode_utf16() {
+            out.extend_from_slice(&unit.to_le_bytes());
+        }
+        out
+    }
+
+    fn encode_utf16_be(s: &str, with_bom: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        if with_bom {
+            out.extend_from_slice(&[0xFE, 0xFF]);
+        }
+        for unit in s.encode_utf16() {
+            out.extend_from_slice(&unit.to_be_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn decoder_utf8_with_bom_crlf_and_flush() {
+        let mut dec = IncrementalLogDecoder::new();
+        let mut input = vec![0xEF, 0xBB, 0xBF];
+        input.extend_from_slice(b"line one\r\nline\0 two\npartial tail");
+
+        let lines = dec.feed(&input);
+        assert_eq!(dec.encoding(), LogEncoding::Utf8);
+        assert_eq!(lines, vec!["line one", "line two"]);
+        assert_eq!(dec.flush().as_deref(), Some("partial tail"));
+        assert_eq!(dec.flush(), None);
+    }
+
+    #[test]
+    fn decoder_utf16_le_with_bom() {
+        let mut dec = IncrementalLogDecoder::new();
+        let bytes = encode_utf16_le("Hello EVE\r\nSecond line\ntail", true);
+
+        let lines = dec.feed(&bytes);
+        assert_eq!(dec.encoding(), LogEncoding::Utf16Le);
+        assert_eq!(lines, vec!["Hello EVE", "Second line"]);
+        assert_eq!(dec.flush().as_deref(), Some("tail"));
+    }
+
+    #[test]
+    fn decoder_utf16_be_with_bom() {
+        let mut dec = IncrementalLogDecoder::new();
+        let bytes = encode_utf16_be("Alpha\r\nBeta\ngamma", true);
+
+        let lines = dec.feed(&bytes);
+        assert_eq!(dec.encoding(), LogEncoding::Utf16Be);
+        assert_eq!(lines, vec!["Alpha", "Beta"]);
+        assert_eq!(dec.flush().as_deref(), Some("gamma"));
+    }
+
+    #[test]
+    fn decoder_split_chunk_streaming_utf8_and_utf16() {
+        // Multi-byte UTF-8 character ("€" = E2 82 AC) split across chunks
+        let mut utf8_dec = IncrementalLogDecoder::new();
+        let payload = "price: 10€\nnext".as_bytes();
+        let mut collected = Vec::new();
+        for chunk in payload.chunks(2) {
+            collected.extend(utf8_dec.feed(chunk));
+        }
+        assert_eq!(utf8_dec.encoding(), LogEncoding::Utf8);
+        assert_eq!(collected, vec!["price: 10€"]);
+        assert_eq!(utf8_dec.flush().as_deref(), Some("next"));
+
+        // UTF-16LE fed 1 byte at a time (odd-byte boundary alignment)
+        let mut u16_dec = IncrementalLogDecoder::new();
+        let u16_payload = encode_utf16_le("Warp\nJump", true);
+        let mut u16_lines = Vec::new();
+        for byte in u16_payload.chunks(1) {
+            u16_lines.extend(u16_dec.feed(byte));
+        }
+        assert_eq!(u16_dec.encoding(), LogEncoding::Utf16Le);
+        assert_eq!(u16_lines, vec!["Warp"]);
+        assert_eq!(u16_dec.flush().as_deref(), Some("Jump"));
+    }
+
+    #[test]
+    fn decoder_enforces_partial_line_safety_limit_and_reset() {
+        let mut dec = IncrementalLogDecoder::new();
+        dec.set_encoding(LogEncoding::Utf8);
+
+        let oversized = vec![b'a'; MAX_PARTIAL_BYTES + 1024];
+        let lines = dec.feed(&oversized);
+        assert!(lines.is_empty());
+
+        let tail = dec.flush().expect("capped tail should remain");
+        assert_eq!(tail.len(), MAX_PARTIAL_BYTES);
+
+        dec.reset();
+        assert_eq!(dec.encoding(), LogEncoding::Unknown);
+        assert_eq!(dec.flush(), None);
+    }
+
+    #[test]
+    fn text_and_numeric_safety_helpers() {
+        assert_eq!(clamp_text("héllo", 3), "hél");
+        assert_eq!(clamp_text("abc", 10), "abc");
+        assert_eq!(strip_control_chars("a\x00b\tc\nd\x1be"), "ab\tc\nde");
+
+        assert_eq!(parse_float_safe("1,234.56"), Some(1234.56));
+        assert_eq!(parse_float_safe("1.234,56"), Some(1234.56));
+        assert_eq!(parse_float_safe("42\u{00a0}000"), Some(42000.0));
+        assert_eq!(parse_float_safe("12\u{202f}345,5"), Some(12345.5));
+        assert_eq!(parse_float_safe("NaN"), None);
+        assert_eq!(parse_float_safe("   "), None);
+
+        assert_eq!(parse_u64_safe("42,000"), Some(42_000));
+        assert_eq!(parse_u64_safe("-5"), None);
+
+        assert_eq!(parse_int_eu_safe("1.200"), Some(1_200));
+        assert_eq!(parse_int_eu_safe("1.234.567"), Some(1_234_567));
+        assert_eq!(parse_int_eu_safe("99,5"), Some(100));
+    }
+
+    #[test]
+    fn file_encoding_alignment_and_path_containment() {
+        let dir = std::env::temp_dir().join(format!(
+            "aura_input_safety_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let file_path = dir.join("sample_utf16le.txt");
+
+        {
+            let mut f = std::fs::File::create(&file_path).expect("create temp log");
+            let data = encode_utf16_le("Test line\n", true);
+            f.write_all(&data).expect("write temp log");
+        }
+
+        assert!(is_safe_log_file(&file_path));
+        assert!(is_safe_log_file_under(&file_path, &dir));
+        let canon_dir = std::fs::canonicalize(&dir).expect("canonicalize temp dir");
+        assert!(is_safe_log_file_under_canonical(&file_path, &canon_dir));
+        assert!(!is_path_under(&dir, &file_path));
+
+        let mut f = std::fs::File::open(&file_path).expect("open temp log");
+        assert_eq!(
+            detect_file_encoding_and_align(&mut f, 0),
+            (LogEncoding::Utf16Le, 2)
+        );
+        assert_eq!(
+            detect_file_encoding_and_align(&mut f, 5),
+            (LogEncoding::Utf16Le, 4)
+        );
+
+        let _ = std::fs::remove_file(&file_path);
+        let _ = std::fs::remove_dir(&dir);
+    }
 }

@@ -11,7 +11,9 @@ The Standard Edition is a Rust application built with `eframe`/`egui`. It makes 
 ```text
 AURA-RUST/                          # Repository root
 ├── README.md, USER_GUIDE.md, ...   # Documentation
-├── installers/                     # Platform install scripts (Windows, Linux, macOS)
+├── release/
+│   ├── installers/                 # Platform install scripts (Windows, Linux, macOS)
+│   └── builds/                     # Signed release binaries, archives & checksums (git-ignored)
 ├── docs/assets/                    # Screenshots used in README.md
 ├── tools/                          # Local build, release, and test/debug tooling (git-ignored)
 │   └── test-debug/                 # Standalone test suite and debug CLI (`aura-debug`)
@@ -122,7 +124,7 @@ On Windows, notifications and clipboard access call Win32 directly and start no 
 | :--- | :--- |
 | All | Current stable Rust. The crate uses edition 2024; dependencies can require a newer compiler than the edition minimum. The Windows lockfile includes dependencies that require Rust 1.88 or newer. |
 | Windows | MSVC build tools. TLS uses the Windows SChannel API, so no OpenSSL is needed. |
-| Linux | `pkg-config` and development packages for OpenSSL (`libssl-dev`) and ALSA (`libasound2-dev`). `installers/install-linux.sh --install-deps` installs these on apt, dnf, pacman, and zypper systems. It also installs GTK 3, xkbcommon, Wayland, and XCB headers. |
+| Linux | `pkg-config` and development packages for OpenSSL (`libssl-dev`) and ALSA (`libasound2-dev`). `release/installers/install-linux.sh --install-deps` installs these on apt, dnf, pacman, and zypper systems. It also installs GTK 3, xkbcommon, Wayland, and XCB headers. |
 | macOS | Xcode command line tools. TLS uses Security.framework. |
 
 Release profile (`Cargo.toml`): `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `strip = true`. Release builds are slow. Use `cargo build` for iteration.

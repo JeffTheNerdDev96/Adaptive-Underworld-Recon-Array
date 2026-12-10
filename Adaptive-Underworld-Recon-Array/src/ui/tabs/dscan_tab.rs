@@ -4,8 +4,12 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // ==============================================================================
-//
-// Tab 3: Directional Scanner (D-Scan) Analyzer
+
+//! Tab 3: Directional Scanner (D-Scan) Analyzer UI.
+//!
+//! Provides debounced parsing of pasted EVE D-Scan rows or free-text fleet
+//! compositions, a five-tier threat verdict banner with range brackets, a
+//! ship-class breakdown matrix, and baseline snapshot diffing.
 
 use crate::core::alerts::read_system_clipboard_text;
 use crate::core::events::{AppEvent, EventBus};
@@ -23,6 +27,7 @@ use std::time::{Duration, Instant};
 const DSCAN_DEBOUNCE_MS: u64 = 150;
 const DSCAN_REPAINT_MS: u64 = 160;
 
+/// Pre-formatted display strings for a single ship-class breakdown row.
 struct CachedDScanRow {
     ship_class: String,
     threat_classification: String,
@@ -31,6 +36,7 @@ struct CachedDScanRow {
     ships_str: String,
 }
 
+/// Cached UI strings rebuilt only when the parsed D-Scan analysis changes.
 #[derive(Default)]
 struct CachedDScanStrings {
     total_hostiles_label: String,
@@ -44,11 +50,17 @@ struct CachedDScanStrings {
     diff_removed: String,
 }
 
+/// Persistent UI state for the Directional Scanner analyzer tab.
 pub struct DScanTabState {
+    /// Raw text pasted into the D-Scan input editor.
     pub raw_input: String,
+    /// Hash of the most recently analyzed input text.
     pub last_analyzed_hash: u64,
+    /// Latest parsed D-Scan analysis.
     pub current: DScanAnalysis,
+    /// Optional saved baseline snapshot used for diff comparison.
     pub previous: Option<DScanAnalysis>,
+    /// Most recent diff computed against the baseline or prior scan.
     pub last_diff: Option<DScanSnapshotDiff>,
     pending_eval_at: Option<Instant>,
     cached: CachedDScanStrings,
@@ -68,6 +80,7 @@ impl Default for DScanTabState {
     }
 }
 
+/// Compute a fast non-cryptographic hash of a D-Scan input string.
 fn hash_text(s: &str) -> u64 {
     let mut h = FxHasher::default();
     h.write_usize(s.len());
@@ -75,6 +88,7 @@ fn hash_text(s: &str) -> u64 {
     h.finish()
 }
 
+/// Map a five-tier threat verdict to its `(foreground, background)` pill colors.
 fn verdict_colors(v: DScanThreatVerdict) -> (Color32, Color32) {
     match v {
         DScanThreatVerdict::Clear => (theme::STATUS_ONLINE, theme::STATUS_ONLINE_BG),
@@ -91,6 +105,21 @@ fn verdict_colors(v: DScanThreatVerdict) -> (Color32, Color32) {
     }
 }
 
+/// Format a list of `(ship_name, count)` diff entries into `out` with a prefix and sign.
+fn format_diff_list(out: &mut String, prefix: &str, sign: char, entries: &[(String, usize)]) {
+    if entries.is_empty() {
+        return;
+    }
+    out.push_str(prefix);
+    for (idx, (name, qty)) in entries.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "{}{} {}", sign, qty, name);
+    }
+}
+
+/// Rebuild cached snapshot-diff strings from `state.last_diff`.
 fn rebuild_diff_cache(state: &mut DScanTabState) {
     state.cached.diff_header.clear();
     state.cached.diff_added.clear();
@@ -104,26 +133,16 @@ fn rebuild_diff_cache(state: &mut DScanTabState) {
         "Snapshot Diff vs Baseline (Δt {:.1}s):",
         diff.time_delta_sec
     );
-    if !diff.added.is_empty() {
-        state.cached.diff_added.push_str("ARRIVED: ");
-        for (idx, (n, q)) in diff.added.iter().enumerate() {
-            if idx > 0 {
-                state.cached.diff_added.push_str(", ");
-            }
-            let _ = write!(state.cached.diff_added, "+{} {}", q, n);
-        }
-    }
-    if !diff.removed.is_empty() {
-        state.cached.diff_removed.push_str("DEPARTED: ");
-        for (idx, (n, q)) in diff.removed.iter().enumerate() {
-            if idx > 0 {
-                state.cached.diff_removed.push_str(", ");
-            }
-            let _ = write!(state.cached.diff_removed, "-{} {}", q, n);
-        }
-    }
+    format_diff_list(&mut state.cached.diff_added, "ARRIVED: ", '+', &diff.added);
+    format_diff_list(
+        &mut state.cached.diff_removed,
+        "DEPARTED: ",
+        '-',
+        &diff.removed,
+    );
 }
 
+/// Rebuild all cached summary pills, class breakdown rows, and diff strings.
 fn rebuild_analysis_cache(state: &mut DScanTabState) {
     let cur = &state.current;
     state.cached.total_hostiles_label = format!("Total Hostiles: {}", cur.total_ships);
@@ -180,6 +199,7 @@ fn rebuild_analysis_cache(state: &mut DScanTabState) {
     rebuild_diff_cache(state);
 }
 
+/// Parse `state.raw_input`, compute any snapshot diff, and refresh cached strings.
 fn run_dscan_analysis(state: &mut DScanTabState) {
     let new_hash = hash_text(&state.raw_input);
     let new_scan = parse_dscan(&state.raw_input);
@@ -194,10 +214,10 @@ fn run_dscan_analysis(state: &mut DScanTabState) {
     rebuild_analysis_cache(state);
 }
 
-pub fn show(ui: &mut egui::Ui, state: &mut DScanTabState, bus: &EventBus) {
+/// Advance the debounce timer or populate initial cached labels on first frame.
+fn poll_pending_analysis(ui: &egui::Ui, state: &mut DScanTabState) {
     if let Some(deadline) = state.pending_eval_at {
-        let now = Instant::now();
-        if now >= deadline {
+        if Instant::now() >= deadline {
             run_dscan_analysis(state);
         } else {
             ui.ctx()
@@ -206,10 +226,54 @@ pub fn show(ui: &mut egui::Ui, state: &mut DScanTabState, bus: &EventBus) {
     } else if state.cached.total_hostiles_label.is_empty() {
         rebuild_analysis_cache(state);
     }
+}
 
-    theme::tab_kicker(ui, "D-SCAN");
+/// Render the action buttons beneath the D-Scan text editor.
+fn render_input_toolbar(ui: &mut egui::Ui, state: &mut DScanTabState, bus: &EventBus) {
+    ui.horizontal_wrapped(|ui| {
+        if ui.add(theme::slate_button("📋 Paste Clipboard")).clicked()
+            && let Some(clip) = read_system_clipboard_text()
+        {
+            state.raw_input = clip;
+            run_dscan_analysis(state);
+        }
+        if ui.add(theme::slate_button("Clear")).clicked() {
+            state.raw_input.clear();
+            state.last_analyzed_hash = hash_text("");
+            state.current = DScanAnalysis::default();
+            state.previous = None;
+            state.last_diff = None;
+            state.pending_eval_at = None;
+            rebuild_analysis_cache(state);
+        }
+        if ui.add(theme::slate_button("Save Snapshot Baseline")).clicked() {
+            if state.pending_eval_at.is_some() {
+                run_dscan_analysis(state);
+            }
+            state.previous = Some(state.current.clone());
+            state.last_diff = None;
+            rebuild_diff_cache(state);
+        }
+        if state.current.total_ships > 0
+            && ui.add(theme::slate_button("Send to Hostile Comp ->")).clicked()
+        {
+            bus.publish(AppEvent::SendDScanToHostileComp {
+                raw_text: state.raw_input.clone(),
+            });
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.add(theme::crimson_button("⚡ Analyze D-Scan")).clicked()
+                && (state.pending_eval_at.is_some()
+                    || hash_text(&state.raw_input) != state.last_analyzed_hash)
+            {
+                run_dscan_analysis(state);
+            }
+        });
+    });
+}
 
-    // Top Card: Directional Scan Input
+/// Render the top card containing the D-Scan input box and action toolbar.
+fn render_input_card(ui: &mut egui::Ui, state: &mut DScanTabState, bus: &EventBus) {
     theme::card_frame().show(ui, |ui| {
         ui.label(
             RichText::new("Directional Scan Input (Paste from EVE D-Scan window, or comma/free-text list)")
@@ -231,94 +295,120 @@ pub fn show(ui: &mut egui::Ui, state: &mut DScanTabState, bus: &EventBus) {
                 .request_repaint_after(Duration::from_millis(DSCAN_REPAINT_MS));
         }
         ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            if ui.add(theme::slate_button("📋 Paste Clipboard")).clicked()
-                && let Some(clip) = read_system_clipboard_text()
-            {
-                state.raw_input = clip;
-                run_dscan_analysis(state);
-            }
-            if ui.add(theme::slate_button("Clear")).clicked() {
-                state.raw_input.clear();
-                state.last_analyzed_hash = hash_text("");
-                state.current = DScanAnalysis::default();
-                state.previous = None;
-                state.last_diff = None;
-                state.pending_eval_at = None;
-                rebuild_analysis_cache(state);
-            }
-            if ui.add(theme::slate_button("Save Snapshot Baseline")).clicked() {
-                if state.pending_eval_at.is_some() {
-                    run_dscan_analysis(state);
-                }
-                state.previous = Some(state.current.clone());
-                state.last_diff = None;
-                rebuild_diff_cache(state);
-            }
-            if state.current.total_ships > 0
-                && ui.add(theme::slate_button("Send to Hostile Comp ->")).clicked()
-            {
-                bus.publish(AppEvent::SendDScanToHostileComp {
-                    raw_text: state.raw_input.clone(),
-                });
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(theme::crimson_button("⚡ Analyze D-Scan")).clicked()
-                    && (state.pending_eval_at.is_some()
-                        || hash_text(&state.raw_input) != state.last_analyzed_hash)
-                {
-                    run_dscan_analysis(state);
-                }
-            });
-        });
+        render_input_toolbar(ui, state, bus);
     });
+}
 
-    // Bottom Card: 5-Tier Threat Verdict + Range Brackets + Breakdown Matrix + Snapshot Diff
-    theme::card_frame().show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            let (v_fg, v_bg) = verdict_colors(state.current.threat_verdict);
-            theme::status_pill(ui, state.current.threat_verdict.label(), v_fg, v_bg, v_fg);
+/// Render the threat verdict, hostile count, range brackets, and tactical object pills.
+fn render_threat_banner(ui: &mut egui::Ui, state: &DScanTabState) {
+    ui.horizontal_wrapped(|ui| {
+        let (v_fg, v_bg) = verdict_colors(state.current.threat_verdict);
+        theme::status_pill(ui, state.current.threat_verdict.label(), v_fg, v_bg, v_fg);
+        theme::status_pill(
+            ui,
+            &state.cached.total_hostiles_label,
+            theme::BONE_WHITE,
+            theme::VOID_PANEL,
+            theme::GRAPHITE_LIGHT,
+        );
+        if state.current.total_ships > 0 {
             theme::status_pill(
                 ui,
-                &state.cached.total_hostiles_label,
-                theme::BONE_WHITE,
+                &state.cached.brackets_label,
+                theme::HUD_CYAN,
                 theme::VOID_PANEL,
                 theme::GRAPHITE_LIGHT,
             );
-            if state.current.total_ships > 0 {
+            if !state.cached.closest_label.is_empty() {
                 theme::status_pill(
                     ui,
-                    &state.cached.brackets_label,
-                    theme::HUD_CYAN,
+                    &state.cached.closest_label,
+                    theme::HUD_AMBER,
                     theme::VOID_PANEL,
                     theme::GRAPHITE_LIGHT,
                 );
-                if !state.cached.closest_label.is_empty() {
-                    theme::status_pill(
-                        ui,
-                        &state.cached.closest_label,
-                        theme::HUD_AMBER,
-                        theme::VOID_PANEL,
-                        theme::GRAPHITE_LIGHT,
-                    );
-                }
             }
-            for pill in &state.cached.tactical_pills {
-                theme::status_pill(
-                    ui,
-                    pill,
-                    theme::HUD_AMBER,
-                    theme::CARTEL_CRIMSON_DIM,
-                    theme::HUD_AMBER,
-                );
+        }
+        for pill in &state.cached.tactical_pills {
+            theme::status_pill(
+                ui,
+                pill,
+                theme::HUD_AMBER,
+                theme::CARTEL_CRIMSON_DIM,
+                theme::HUD_AMBER,
+            );
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.add(theme::slate_button("Copy Breakdown")).clicked() {
+                ui.ctx().copy_text(state.cached.copy_breakdown.clone());
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(theme::slate_button("Copy Breakdown")).clicked() {
-                    ui.ctx().copy_text(state.cached.copy_breakdown.clone());
-                }
-            });
         });
+    });
+}
 
+/// Render the striped ship-class breakdown matrix grid.
+fn render_breakdown_table(ui: &mut egui::Ui, state: &DScanTabState) {
+    egui::Grid::new("dscan_matrix_grid")
+        .striped(true)
+        .min_col_width(82.0)
+        .show(ui, |ui| {
+            ui.label(RichText::new("Ship Class / Category").strong());
+            ui.label(RichText::new("Threat").strong());
+            ui.label(RichText::new("Count").strong());
+            ui.label(RichText::new("Closest").strong());
+            ui.label(RichText::new("Vessel Breakdown (Types & Quantities)").strong());
+            ui.end_row();
+            for row in &state.cached.class_rows {
+                ui.label(
+                    RichText::new(&row.ship_class)
+                        .color(theme::HUD_AMBER)
+                        .strong(),
+                );
+                ui.label(
+                    RichText::new(&row.threat_classification)
+                        .color(theme::CARTEL_ALERT)
+                        .small(),
+                );
+                ui.label(
+                    RichText::new(&row.count_str)
+                        .color(theme::BONE_WHITE)
+                        .strong(),
+                );
+                ui.label(RichText::new(&row.closest_str).color(theme::HUD_CYAN));
+                ui.label(RichText::new(&row.ships_str).color(theme::BONE_IVORY));
+                ui.end_row();
+            }
+        });
+}
+
+/// Render the snapshot diff section below the breakdown table when a diff is available.
+fn render_snapshot_diff(ui: &mut egui::Ui, state: &DScanTabState) {
+    let Some(ref diff) = state.last_diff else {
+        return;
+    };
+    ui.add_space(10.0);
+    ui.separator();
+    ui.label(
+        RichText::new(&state.cached.diff_header)
+            .color(theme::HUD_CYAN)
+            .strong(),
+    );
+    if diff.added.is_empty() && diff.removed.is_empty() {
+        ui.label(RichText::new("Δ Grid Stable (No Changes)").color(theme::STATUS_ONLINE));
+    } else {
+        if !state.cached.diff_added.is_empty() {
+            ui.label(RichText::new(&state.cached.diff_added).color(theme::CARTEL_ALERT));
+        }
+        if !state.cached.diff_removed.is_empty() {
+            ui.label(RichText::new(&state.cached.diff_removed).color(theme::STATUS_ONLINE));
+        }
+    }
+}
+
+/// Render the bottom card containing the threat banner, breakdown matrix, and snapshot diff.
+fn render_analysis_card(ui: &mut egui::Ui, state: &DScanTabState) {
+    theme::card_frame().show(ui, |ui| {
+        render_threat_banner(ui, state);
         ui.add_space(4.0);
         let table_h = (ui.available_height() - 10.0).max(160.0);
         theme::well_frame().show(ui, |ui| {
@@ -327,69 +417,17 @@ pub fn show(ui: &mut egui::Ui, state: &mut DScanTabState, bus: &EventBus) {
                 .id_salt("dscan_table_scroll")
                 .max_height(table_h)
                 .show(ui, |ui| {
-                    egui::Grid::new("dscan_matrix_grid")
-                        .striped(true)
-                        .min_col_width(82.0)
-                        .show(ui, |ui| {
-                            ui.label(RichText::new("Ship Class / Category").strong());
-                            ui.label(RichText::new("Threat").strong());
-                            ui.label(RichText::new("Count").strong());
-                            ui.label(RichText::new("Closest").strong());
-                            ui.label(
-                                RichText::new("Vessel Breakdown (Types & Quantities)").strong(),
-                            );
-                            ui.end_row();
-                            for row in &state.cached.class_rows {
-                                ui.label(
-                                    RichText::new(&row.ship_class)
-                                        .color(theme::HUD_AMBER)
-                                        .strong(),
-                                );
-                                ui.label(
-                                    RichText::new(&row.threat_classification)
-                                        .color(theme::CARTEL_ALERT)
-                                        .small(),
-                                );
-                                ui.label(
-                                    RichText::new(&row.count_str)
-                                        .color(theme::BONE_WHITE)
-                                        .strong(),
-                                );
-                                ui.label(RichText::new(&row.closest_str).color(theme::HUD_CYAN));
-                                ui.label(RichText::new(&row.ships_str).color(theme::BONE_IVORY));
-                                ui.end_row();
-                            }
-                        });
-
-                    if let Some(ref diff) = state.last_diff {
-                        ui.add_space(10.0);
-                        ui.separator();
-                        ui.label(
-                            RichText::new(&state.cached.diff_header)
-                                .color(theme::HUD_CYAN)
-                                .strong(),
-                        );
-                        if diff.added.is_empty() && diff.removed.is_empty() {
-                            ui.label(
-                                RichText::new("Δ Grid Stable (No Changes)")
-                                    .color(theme::STATUS_ONLINE),
-                            );
-                        } else {
-                            if !state.cached.diff_added.is_empty() {
-                                ui.label(
-                                    RichText::new(&state.cached.diff_added)
-                                        .color(theme::CARTEL_ALERT),
-                                );
-                            }
-                            if !state.cached.diff_removed.is_empty() {
-                                ui.label(
-                                    RichText::new(&state.cached.diff_removed)
-                                        .color(theme::STATUS_ONLINE),
-                                );
-                            }
-                        }
-                    }
+                    render_breakdown_table(ui, state);
+                    render_snapshot_diff(ui, state);
                 });
         });
     });
+}
+
+/// Render Tab 3 (Directional Scanner Analyzer).
+pub fn show(ui: &mut egui::Ui, state: &mut DScanTabState, bus: &EventBus) {
+    poll_pending_analysis(ui, state);
+    theme::tab_kicker(ui, "D-SCAN");
+    render_input_card(ui, state, bus);
+    render_analysis_card(ui, state);
 }

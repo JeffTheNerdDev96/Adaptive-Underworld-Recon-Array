@@ -21,6 +21,7 @@ desktop.ini
 # Local dev tooling, screenshot scripts & artifacts
 tools/
 artifacts/
+release/builds/
 *.profraw
 *.profdata
 *.lcov

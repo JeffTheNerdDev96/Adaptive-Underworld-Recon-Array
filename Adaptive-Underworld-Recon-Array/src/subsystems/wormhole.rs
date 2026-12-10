@@ -21,13 +21,30 @@ use crate::core::fast_hash::{FxHashMap, FxHashSet};
 use chrono::Utc;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+/// Soft cap on total nodes stored in a [`WormholeChain`].
 const MAX_CHAIN_NODES: usize = 500;
+
+/// Soft cap on cosmic signatures stored per [`WormholeNode`].
 const MAX_SIGS_PER_NODE: usize = 500;
+
+/// Maximum input byte length accepted by [`WormholeChain::ingest_probe_scanner`].
 const MAX_PROBE_SCAN_INPUT_BYTES: usize = 2 * 1024 * 1024;
 
+/// Keyword-to-canonical-label mapping for cosmic signature groups.
+const SIG_GROUP_PATTERNS: &[(&str, &str)] = &[
+    ("wormhole", "Wormhole"),
+    ("data", "Data Site"),
+    ("relic", "Relic Site"),
+    ("gas", "Gas Site"),
+    ("combat", "Combat Site"),
+    ("ore", "Ore Site"),
+];
+
+/// Truncate `s` to at most `max_bytes` on a valid UTF-8 character boundary.
 #[inline]
 fn cap_utf8(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
@@ -40,6 +57,7 @@ fn cap_utf8(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
+/// Case-insensitive ASCII substring search where `needle_lower` is already lowercase.
 #[inline]
 fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
     let n = needle_lower.as_bytes();
@@ -52,6 +70,7 @@ fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
         .any(|w| w.eq_ignore_ascii_case(n))
 }
 
+/// Remaining mass condition of a wormhole connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MassState {
     Fresh,
@@ -61,6 +80,7 @@ pub enum MassState {
 }
 
 impl MassState {
+    /// Return a human-readable display label for this mass state.
     pub fn as_str(&self) -> &'static str {
         match self {
             MassState::Fresh => "Fresh (>50%)",
@@ -70,6 +90,7 @@ impl MassState {
         }
     }
 
+    /// All four mass states in descending remaining-mass order.
     pub const ALL: [MassState; 4] = [
         MassState::Fresh,
         MassState::Reduced,
@@ -78,6 +99,7 @@ impl MassState {
     ];
 }
 
+/// Remaining lifetime condition of a wormhole connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LifetimeState {
     Stable,
@@ -87,6 +109,7 @@ pub enum LifetimeState {
 }
 
 impl LifetimeState {
+    /// Return a human-readable display label for this lifetime state.
     pub fn as_str(&self) -> &'static str {
         match self {
             LifetimeState::Stable => "Stable (>4h)",
@@ -96,6 +119,7 @@ impl LifetimeState {
         }
     }
 
+    /// All four lifetime states in UI selector order.
     pub const ALL: [LifetimeState; 4] = [
         LifetimeState::Stable,
         LifetimeState::EndOfLife,
@@ -104,6 +128,7 @@ impl LifetimeState {
     ];
 }
 
+/// Standard EVE Online cosmic signature group labels.
 pub const SIGNATURE_GROUPS: &[&str] = &[
     "Wormhole",
     "Data Site",
@@ -114,14 +139,17 @@ pub const SIGNATURE_GROUPS: &[&str] = &[
     "Cosmic Signature",
 ];
 
+/// Wormhole and K-Space class selector options.
 pub const WH_CLASS_OPTIONS: &[&str] = &[
     "Auto", "C1", "C2", "C3", "C4", "C5", "C6", "Thera", "Pochven", "Highsec", "Lowsec", "Nullsec",
 ];
 
+/// Format the current UTC wall-clock time as `"HH:MM:SS"` for signature updates.
 fn default_updated_at() -> String {
     Utc::now().format("%H:%M:%S").to_string()
 }
 
+/// A scanned or manually entered cosmic signature attached to a [`WormholeNode`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CosmicSignature {
     pub sig_id: String,
@@ -132,10 +160,12 @@ pub struct CosmicSignature {
     pub updated_at: String,
 }
 
+/// Current UTC epoch timestamp in seconds, used as a serde default for [`WormholeNode`].
 fn default_timestamp() -> i64 {
     Utc::now().timestamp()
 }
 
+/// Default wormhole lifetime in hours (24h), used as a serde default for [`WormholeNode`].
 fn default_lifetime() -> u32 {
     24
 }
@@ -154,6 +184,7 @@ pub struct WormholeExtraLink {
     pub notes: String,
 }
 
+/// A solar system node in the mapped wormhole chain graph.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WormholeNode {
     pub id: usize,
@@ -180,6 +211,7 @@ pub struct WormholeNode {
 }
 
 impl WormholeNode {
+    /// Return estimated remaining lifetime hours, or `f64::INFINITY` for root/untimed nodes.
     pub fn remaining_hours(&self) -> f64 {
         if self.parent_id.is_none()
             || self.lifetime_hours == 0
@@ -194,6 +226,7 @@ impl WormholeNode {
         (self.lifetime_hours as f64) - (elapsed_secs / 3600.0)
     }
 
+    /// Return `true` if this non-root timed connection has elapsed past its expected lifetime.
     pub fn is_expired(&self) -> bool {
         self.parent_id.is_some()
             && self.lifetime_state != LifetimeState::NoTimer
@@ -201,6 +234,7 @@ impl WormholeNode {
     }
 }
 
+/// Mapped wormhole chain graph containing tree nodes, cross-links, and a monotonic revision counter.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WormholeChain {
     pub nodes: Vec<WormholeNode>,
@@ -245,26 +279,78 @@ fn classify_j_number(key: &str) -> &'static str {
     }
 }
 
+/// Normalize a raw signature group text into one of [`SIGNATURE_GROUPS`] when recognized.
 fn normalize_sig_group(raw: &str) -> String {
-    if contains_ascii_ci(raw, "wormhole") {
-        "Wormhole".to_string()
-    } else if contains_ascii_ci(raw, "data") {
-        "Data Site".to_string()
-    } else if contains_ascii_ci(raw, "relic") {
-        "Relic Site".to_string()
-    } else if contains_ascii_ci(raw, "gas") {
-        "Gas Site".to_string()
-    } else if contains_ascii_ci(raw, "combat") {
-        "Combat Site".to_string()
-    } else if contains_ascii_ci(raw, "ore") {
-        "Ore Site".to_string()
-    } else if raw.trim().is_empty() {
+    for &(needle, canonical) in SIG_GROUP_PATTERNS {
+        if contains_ascii_ci(raw, needle) {
+            return canonical.to_string();
+        }
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
         "Cosmic Signature".to_string()
     } else {
-        raw.trim().to_string()
+        trimmed.to_string()
     }
 }
 
+/// Return `true` if `col` contains any recognized signature group keyword.
+#[inline]
+fn is_known_sig_group_keyword(col: &str) -> bool {
+    SIG_GROUP_PATTERNS
+        .iter()
+        .any(|&(needle, _)| contains_ascii_ci(col, needle))
+}
+
+/// Lazily compiled regexes used by [`WormholeChain::ingest_probe_scanner`].
+struct ProbeScannerRegexes {
+    sig: Regex,
+    pct: Regex,
+    dist: Regex,
+}
+
+/// Return the lazily initialized [`ProbeScannerRegexes`] singleton.
+fn probe_scanner_re() -> &'static ProbeScannerRegexes {
+    static RE: OnceLock<ProbeScannerRegexes> = OnceLock::new();
+    RE.get_or_init(|| ProbeScannerRegexes {
+        sig: Regex::new(r"\b([A-Za-z]{3}-\d{3})\b").expect("valid static regex"),
+        pct: Regex::new(r"(\d{1,3}(?:[.,]\d+)?\s*%)").expect("valid static regex"),
+        dist: Regex::new(r"(?i)\b\d+(?:[.,]\d+)?\s*(?:au|km|m)\b").expect("valid static regex"),
+    })
+}
+
+/// Compute the next byte index in `chunk` at or after `pos` where a strippable token begins.
+fn next_collapsed_stop(
+    chunk: &str,
+    pos: usize,
+    next_dist: Option<regex::Match<'_>>,
+    next_pct: Option<regex::Match<'_>>,
+) -> usize {
+    let mut next_stop = chunk.len();
+    if let Some(m) = next_dist {
+        next_stop = next_stop.min(m.start());
+    }
+    if let Some(m) = next_pct {
+        next_stop = next_stop.min(m.start());
+    }
+    if let Some(rel) = chunk[pos..next_stop].find("Cosmic ") {
+        next_stop = pos + rel;
+    }
+    next_stop
+}
+
+/// Advance a cached regex match until it is `None` or starts at or after `pos`.
+#[inline]
+fn sync_regex_match<'a>(re: &Regex, text: &'a str, pos: usize, cur: &mut Option<regex::Match<'a>>) {
+    while let Some(m) = *cur
+        && m.start() < pos
+    {
+        *cur = re.find_at(text, pos);
+    }
+}
+
+/// Strip distances, signal percentages, and `"Cosmic Signature"`/`"Cosmic Anomaly"` literals
+/// from a collapsed single-line Probe Scanner chunk into `cleaned_out`.
 fn strip_collapsed_chunk_into(
     chunk: &str,
     re_dist: &Regex,
@@ -272,23 +358,14 @@ fn strip_collapsed_chunk_into(
     cleaned_out: &mut String,
 ) {
     cleaned_out.clear();
-    let bytes = chunk.as_bytes();
-    let len = bytes.len();
+    let len = chunk.len();
     let mut pos = 0usize;
     let mut next_dist = re_dist.find_at(chunk, 0);
     let mut next_pct = re_pct.find_at(chunk, 0);
 
     while pos < len {
-        while let Some(m) = next_dist
-            && m.start() < pos
-        {
-            next_dist = re_dist.find_at(chunk, pos);
-        }
-        while let Some(m) = next_pct
-            && m.start() < pos
-        {
-            next_pct = re_pct.find_at(chunk, pos);
-        }
+        sync_regex_match(re_dist, chunk, pos, &mut next_dist);
+        sync_regex_match(re_pct, chunk, pos, &mut next_pct);
 
         if let Some(m) = next_dist
             && m.start() == pos
@@ -304,26 +381,12 @@ fn strip_collapsed_chunk_into(
             next_pct = re_pct.find_at(chunk, pos);
             continue;
         }
-        if chunk[pos..].starts_with("Cosmic Signature") {
-            pos += "Cosmic Signature".len();
-            continue;
-        }
-        if chunk[pos..].starts_with("Cosmic Anomaly") {
-            pos += "Cosmic Anomaly".len();
+        if let Some(skip) = match_cosmic_prefix(&chunk[pos..]) {
+            pos += skip;
             continue;
         }
 
-        let mut next_stop = len;
-        if let Some(m) = next_dist {
-            next_stop = next_stop.min(m.start());
-        }
-        if let Some(m) = next_pct {
-            next_stop = next_stop.min(m.start());
-        }
-        if let Some(rel) = chunk[pos..next_stop].find("Cosmic ") {
-            next_stop = pos + rel;
-        }
-
+        let next_stop = next_collapsed_stop(chunk, pos, next_dist, next_pct);
         if next_stop > pos {
             cleaned_out.push_str(&chunk[pos..next_stop]);
             pos = next_stop;
@@ -336,6 +399,20 @@ fn strip_collapsed_chunk_into(
     }
 }
 
+/// Return the byte length of a leading `"Cosmic Signature"` or `"Cosmic Anomaly"` literal, if any.
+#[inline]
+fn match_cosmic_prefix(rest: &str) -> Option<usize> {
+    if rest.starts_with("Cosmic Signature") {
+        Some("Cosmic Signature".len())
+    } else if rest.starts_with("Cosmic Anomaly") {
+        Some("Cosmic Anomaly".len())
+    } else {
+        None
+    }
+}
+
+/// Strip canonical signature group literals (e.g. `"Wormhole"`, `"Data Site"`) from `cleaned`
+/// into `name_out` to isolate the site name in collapsed Probe Scanner pastes.
 fn strip_sig_group_literals_into(cleaned: &str, name_out: &mut String) {
     const LITERALS: [&str; 6] = [
         "Wormhole",
@@ -350,13 +427,10 @@ fn strip_sig_group_literals_into(cleaned: &str, name_out: &mut String) {
     let mut pos = 0usize;
     while pos < len {
         let rest = &cleaned[pos..];
-        let mut matched_len = 0usize;
-        for lit in LITERALS {
-            if rest.starts_with(lit) {
-                matched_len = lit.len();
-                break;
-            }
-        }
+        let matched_len = LITERALS
+            .iter()
+            .find(|&&lit| rest.starts_with(lit))
+            .map_or(0, |lit| lit.len());
         if matched_len > 0 {
             pos += matched_len;
             continue;
@@ -367,6 +441,152 @@ fn strip_sig_group_literals_into(cleaned: &str, name_out: &mut String) {
         } else {
             break;
         }
+    }
+}
+
+/// Normalize a 7-byte ASCII signature ID (`abc-123` -> `ABC-123`) using a stack buffer when possible.
+fn normalize_sig_id<'a>(raw: &'a str, stack_buf: &'a mut [u8; 7]) -> Cow<'a, str> {
+    let bytes = raw.as_bytes();
+    if bytes.len() == 7 && bytes.is_ascii() {
+        for (dst, &src) in stack_buf.iter_mut().zip(bytes) {
+            *dst = src.to_ascii_uppercase();
+        }
+        if let Ok(s) = std::str::from_utf8(stack_buf) {
+            return Cow::Borrowed(s);
+        }
+    }
+    Cow::Owned(raw.to_uppercase())
+}
+
+/// Copy `text` into `out` while stripping spaces (e.g. `"100.0 %"` -> `"100.0%"`).
+fn push_pct_stripped(text: &str, out: &mut String) {
+    for ch in text.chars() {
+        if ch != ' ' {
+            out.push(ch);
+        }
+    }
+}
+
+/// Parse a tab-delimited Probe Scanner chunk into `(group, name_slice)` and populate `pct_buf`.
+fn parse_tab_probe_chunk<'a>(
+    chunk: &'a str,
+    rx: &ProbeScannerRegexes,
+    pct_buf: &mut String,
+) -> (String, &'a str) {
+    let mut group = String::new();
+    let mut name_slice: &str = "";
+
+    for raw_col in chunk.split('\t') {
+        let col = raw_col.trim();
+        if col.is_empty()
+            || col.eq_ignore_ascii_case("cosmic signature")
+            || col.eq_ignore_ascii_case("cosmic anomaly")
+            || rx.dist.is_match(col)
+        {
+            continue;
+        }
+        if col.ends_with('%') {
+            pct_buf.clear();
+            push_pct_stripped(col, pct_buf);
+            continue;
+        }
+        if group.is_empty() && is_known_sig_group_keyword(col) {
+            group = normalize_sig_group(col);
+        } else if name_slice.is_empty() {
+            name_slice = col;
+        }
+    }
+
+    if pct_buf.is_empty() {
+        if let Some(m) = rx.pct.find(chunk) {
+            push_pct_stripped(m.as_str(), pct_buf);
+        } else {
+            pct_buf.push_str("0%");
+        }
+    }
+    if group.is_empty() {
+        group = "Cosmic Signature".to_string();
+    }
+    (group, name_slice)
+}
+
+/// Parse a collapsed (non-tab) Probe Scanner chunk into `(group, name_slice)` and populate `pct_buf`.
+fn parse_collapsed_probe_chunk<'a>(
+    chunk: &str,
+    rx: &ProbeScannerRegexes,
+    pct_buf: &mut String,
+    cleaned_buf: &mut String,
+    name_buf: &'a mut String,
+) -> (String, &'a str) {
+    if let Some(m) = rx.pct.find(chunk) {
+        push_pct_stripped(m.as_str(), pct_buf);
+    } else {
+        pct_buf.push_str("0%");
+    }
+    strip_collapsed_chunk_into(chunk, &rx.dist, &rx.pct, cleaned_buf);
+    let cleaned = cleaned_buf.trim();
+    let group = normalize_sig_group(cleaned);
+    strip_sig_group_literals_into(cleaned, name_buf);
+    (group, name_buf.trim())
+}
+
+/// Parsed fields for one Probe Scanner signature ready to upsert into a [`WormholeNode`].
+struct ParsedSignature<'a> {
+    sig_id: &'a str,
+    group: String,
+    name: &'a str,
+    signal_pct: &'a str,
+}
+
+/// Upsert a [`ParsedSignature`] into `node.signatures`; returns `(added_new, modified)`.
+fn upsert_parsed_signature(
+    node: &mut WormholeNode,
+    sig_index: &mut FxHashMap<String, usize>,
+    parsed: ParsedSignature<'_>,
+    now_str: &str,
+) -> (bool, bool) {
+    if let Some(&existing_idx) = sig_index.get(parsed.sig_id) {
+        let existing = &mut node.signatures[existing_idx];
+        if !parsed.group.is_empty() {
+            existing.group = parsed.group;
+        }
+        if !parsed.name.is_empty() {
+            existing.name = parsed.name.to_string();
+        }
+        if !parsed.signal_pct.is_empty() {
+            existing.signal_pct = parsed.signal_pct.to_string();
+        }
+        existing.updated_at.clear();
+        existing.updated_at.push_str(now_str);
+        return (false, true);
+    }
+    if node.signatures.len() >= MAX_SIGS_PER_NODE {
+        return (false, false);
+    }
+
+    let new_idx = node.signatures.len();
+    let id_owned = parsed.sig_id.to_string();
+    node.signatures.push(CosmicSignature {
+        sig_id: id_owned.clone(),
+        group: parsed.group,
+        name: parsed.name.to_string(),
+        signal_pct: if parsed.signal_pct.is_empty() {
+            "0%".to_string()
+        } else {
+            parsed.signal_pct.to_string()
+        },
+        updated_at: now_str.to_string(),
+    });
+    sig_index.insert(id_owned, new_idx);
+    (true, true)
+}
+
+/// Resolve an optional user class override, falling back to `auto_class` for empty/`"Auto"` values.
+#[inline]
+fn resolve_class_override(class_override: Option<&str>, auto_class: String) -> String {
+    match class_override {
+        Some(c) if !c.is_empty() && !c.eq_ignore_ascii_case("Auto") => c.to_string(),
+        _ => auto_class,
     }
 }
 
@@ -391,16 +611,19 @@ impl Default for WormholeSystemOptions<'_> {
 }
 
 impl WormholeChain {
+    /// Return the current monotonic revision counter incremented on every state mutation.
     #[inline]
     pub fn revision(&self) -> u64 {
         self.revision
     }
 
+    /// Increment the internal revision counter.
     #[inline]
     fn bump_revision(&mut self) {
         self.revision = self.revision.wrapping_add(1);
     }
 
+    /// Look up wormhole type specifications (mass, jump mass, lifetime) by code (e.g. `"K162"`, `"B274"`).
     pub fn lookup_wormhole_type(code: &str) -> Option<&'static WormholeTypeInfo> {
         let trimmed = code.trim();
         if trimmed.is_empty() {
@@ -421,6 +644,7 @@ impl WormholeChain {
         types.get(&key)
     }
 
+    /// Resolve `(wh_class, weather_effect, statics)` for a J-Space or K-Space solar system name.
     pub fn lookup_system_metadata(name: &str) -> (String, Option<String>, Vec<String>) {
         let trimmed = name.trim();
         let data = wormhole_data();
@@ -460,10 +684,12 @@ impl WormholeChain {
         ("Unknown".to_string(), None, Vec::new())
     }
 
+    /// Add a new solar system node to the chain with default [`WormholeSystemOptions`].
     pub fn add_system(&mut self, name: &str, parent_id: Option<usize>, wh_type: &str) -> usize {
         self.add_system_with_options(name, parent_id, wh_type, WormholeSystemOptions::default())
     }
 
+    /// Add a new solar system node to the chain with explicit class, mass, and lifetime overrides.
     pub fn add_system_with_options(
         &mut self,
         name: &str,
@@ -479,10 +705,7 @@ impl WormholeChain {
         let trimmed = name.trim();
         let wh_code = wh_type.trim().to_uppercase();
         let (auto_class, effect, statics) = Self::lookup_system_metadata(trimmed);
-        let wh_class = match opts.class_override {
-            Some(c) if !c.is_empty() && !c.eq_ignore_ascii_case("Auto") => c.to_string(),
-            _ => auto_class,
-        };
+        let wh_class = resolve_class_override(opts.class_override, auto_class);
         let wh_info = Self::lookup_wormhole_type(&wh_code);
         let max_mass_kg = wh_info.map(|w| w.max_mass_kg).unwrap_or(2_000_000_000);
         let jump_mass_kg = wh_info.map(|w| w.jump_mass_kg).unwrap_or(300_000_000);
@@ -514,6 +737,78 @@ impl WormholeChain {
         id
     }
 
+    /// Collect node indices walking from `start_idx` up to its root, guarded against cycles.
+    fn collect_path_to_root(&self, start_idx: usize) -> Vec<usize> {
+        let mut path = Vec::with_capacity(8);
+        let mut seen = FxHashSet::default();
+        let mut cur_idx = Some(start_idx);
+        while let Some(ci) = cur_idx {
+            if !seen.insert(ci) {
+                break;
+            }
+            path.push(ci);
+            cur_idx = self.nodes[ci]
+                .parent_id
+                .and_then(|pid| self.nodes.iter().position(|n| n.id == pid));
+        }
+        path
+    }
+
+    /// Reverse parent pointers and edge wormhole types along `path` (from new root up to old root).
+    fn reverse_parent_path(&mut self, path: &[usize]) {
+        if path.len() <= 1 {
+            return;
+        }
+        let prev_whs: Vec<String> = path
+            .iter()
+            .map(|&i| self.nodes[i].incoming_wh_type.clone())
+            .collect();
+        for k in 1..path.len() {
+            let child_node_idx = path[k];
+            let new_parent_id = self.nodes[path[k - 1]].id;
+            self.nodes[child_node_idx].parent_id = Some(new_parent_id);
+            let edge_wh = &prev_whs[k - 1];
+            self.nodes[child_node_idx].incoming_wh_type =
+                if edge_wh.is_empty() || edge_wh == "HOME" {
+                    "K162".to_string()
+                } else {
+                    edge_wh.clone()
+                };
+        }
+    }
+
+    /// Attach any disconnected root nodes other than `target_id` as children of `target_id`.
+    fn attach_stray_roots(&mut self, target_id: usize) {
+        for n in &mut self.nodes {
+            if n.parent_id.is_none() && n.id != target_id {
+                n.parent_id = Some(target_id);
+                if n.incoming_wh_type == "HOME" || n.incoming_wh_type.is_empty() {
+                    n.incoming_wh_type = "K162".to_string();
+                }
+            }
+        }
+    }
+
+    /// Promote an existing node at `idx` to be the chain's Home root, preserving tree invariants.
+    fn promote_existing_home(&mut self, idx: usize, class_override: Option<&str>) -> usize {
+        let target_id = self.nodes[idx].id;
+        let path = self.collect_path_to_root(idx);
+        self.reverse_parent_path(&path);
+        self.attach_stray_roots(target_id);
+
+        let node = &mut self.nodes[idx];
+        node.parent_id = None;
+        node.incoming_wh_type = "HOME".to_string();
+        if let Some(c) = class_override
+            && !c.is_empty()
+            && !c.eq_ignore_ascii_case("Auto")
+        {
+            node.wh_class = c.to_string();
+        }
+        self.bump_revision();
+        target_id
+    }
+
     /// Non-destructive Set Home: preserves all existing nodes, links, and signatures.
     /// If `name` already exists in the chain, promotes it to Home by reversing parent pointers
     /// along the path from `target_id` up to `old_root` (preserving the tree invariant).
@@ -525,72 +820,13 @@ impl WormholeChain {
             .iter()
             .position(|n| n.system_name.eq_ignore_ascii_case(trimmed))
         {
-            let target_id = self.nodes[idx].id;
-
-            // Collect path of indices from `idx` up to its root (with cycle guard)
-            let mut path = Vec::with_capacity(8);
-            let mut seen = FxHashSet::default();
-            let mut cur_idx = Some(idx);
-            while let Some(ci) = cur_idx {
-                if !seen.insert(ci) {
-                    break;
-                }
-                path.push(ci);
-                cur_idx = self.nodes[ci]
-                    .parent_id
-                    .and_then(|pid| self.nodes.iter().position(|n| n.id == pid));
-            }
-
-            // Reverse parent pointers along the path from target up to old_root
-            if path.len() > 1 {
-                let prev_whs: Vec<String> = path
-                    .iter()
-                    .map(|&i| self.nodes[i].incoming_wh_type.clone())
-                    .collect();
-                for k in 1..path.len() {
-                    let child_node_idx = path[k];
-                    let new_parent_id = self.nodes[path[k - 1]].id;
-                    self.nodes[child_node_idx].parent_id = Some(new_parent_id);
-                    let edge_wh = &prev_whs[k - 1];
-                    self.nodes[child_node_idx].incoming_wh_type =
-                        if edge_wh.is_empty() || edge_wh == "HOME" {
-                            "K162".to_string()
-                        } else {
-                            edge_wh.clone()
-                        };
-                }
-            }
-
-            // Attach any other stray roots (if chain had disconnected components) under target_id
-            for n in &mut self.nodes {
-                if n.parent_id.is_none() && n.id != target_id {
-                    n.parent_id = Some(target_id);
-                    if n.incoming_wh_type == "HOME" || n.incoming_wh_type.is_empty() {
-                        n.incoming_wh_type = "K162".to_string();
-                    }
-                }
-            }
-
-            let node = &mut self.nodes[idx];
-            node.parent_id = None;
-            node.incoming_wh_type = "HOME".to_string();
-            if let Some(c) = class_override
-                && !c.is_empty()
-                && !c.eq_ignore_ascii_case("Auto")
-            {
-                node.wh_class = c.to_string();
-            }
-            self.bump_revision();
-            return target_id;
+            return self.promote_existing_home(idx, class_override);
         }
 
         if let Some(root) = self.nodes.iter_mut().find(|n| n.parent_id.is_none()) {
             let (auto_cls, effect, statics) = Self::lookup_system_metadata(trimmed);
             root.system_name = trimmed.to_string();
-            root.wh_class = match class_override {
-                Some(c) if !c.is_empty() && !c.eq_ignore_ascii_case("Auto") => c.to_string(),
-                _ => auto_cls,
-            };
+            root.wh_class = resolve_class_override(class_override, auto_cls);
             root.effect = effect;
             root.statics = statics;
             let id = root.id;
@@ -642,6 +878,7 @@ impl WormholeChain {
         self.bump_revision();
     }
 
+    /// Log a ship mass jump (in kilograms) through `node_id` and update its [`MassState`].
     pub fn log_mass_jump(&mut self, node_id: usize, mass_kg: u64) {
         if let Some(node) = self.nodes.iter_mut().find(|n| n.id == node_id) {
             node.mass_used_kg = node.mass_used_kg.saturating_add(mass_kg);
@@ -662,6 +899,7 @@ impl WormholeChain {
         }
     }
 
+    /// Reset tracked mass usage on `node_id` back to zero and [`MassState::Fresh`].
     pub fn reset_mass(&mut self, node_id: usize) {
         if let Some(node) = self.nodes.iter_mut().find(|n| n.id == node_id) {
             node.mass_used_kg = 0;
@@ -737,6 +975,7 @@ impl WormholeChain {
         self.add_system(trimmed, parent, "K162")
     }
 
+    /// Remove `id`, all of its descendant nodes, and any `extra_links` touching removed nodes.
     pub fn remove_system(&mut self, id: usize) {
         let mut to_remove = vec![id];
         let mut idx = 0;
@@ -759,6 +998,7 @@ impl WormholeChain {
         }
     }
 
+    /// Remove a cosmic signature matching `sig_id` (case-insensitive) from `node_id`.
     pub fn remove_signature(&mut self, node_id: usize, sig_id: &str) {
         if let Some(node) = self.nodes.iter_mut().find(|n| n.id == node_id) {
             let before = node.signatures.len();
@@ -770,9 +1010,8 @@ impl WormholeChain {
         }
     }
 
-    /// Sanitize a deserialized chain: enforce node/sig soft caps, ensure `next_id > max(node.id)`,
-    /// clear dangling/self/cyclic `parent_id`s, and prune invalid or duplicate `extra_links`.
-    pub fn sanitize_after_load(&mut self) {
+    /// Enforce soft node and per-node signature limits after deserialization.
+    fn enforce_chain_caps(&mut self) {
         if self.nodes.len() > MAX_CHAIN_NODES {
             self.nodes.truncate(MAX_CHAIN_NODES);
         }
@@ -781,31 +1020,10 @@ impl WormholeChain {
                 node.signatures.truncate(MAX_SIGS_PER_NODE);
             }
         }
+    }
 
-        let mut valid_ids: FxHashSet<usize> =
-            FxHashSet::with_capacity_and_hasher(self.nodes.len(), Default::default());
-        let mut id_to_idx: FxHashMap<usize, usize> =
-            FxHashMap::with_capacity_and_hasher(self.nodes.len(), Default::default());
-        let mut max_id = 0usize;
-        for (idx, n) in self.nodes.iter().enumerate() {
-            valid_ids.insert(n.id);
-            id_to_idx.entry(n.id).or_insert(idx);
-            if n.id > max_id {
-                max_id = n.id;
-            }
-        }
-        self.next_id = self.next_id.max(max_id.saturating_add(1)).max(1);
-
-        // Clear self-parent and dangling parent_ids
-        for n in &mut self.nodes {
-            if let Some(pid) = n.parent_id
-                && (pid == n.id || !valid_ids.contains(&pid))
-            {
-                n.parent_id = None;
-            }
-        }
-
-        // Break any cycles in parent_id using 3-color DFS (0=unvisited, 1=visiting, 2=acyclic)
+    /// Break any cycles in `parent_id` links using 3-color DFS (0=unvisited, 1=visiting, 2=acyclic).
+    fn break_parent_cycles(&mut self, id_to_idx: &FxHashMap<usize, usize>) {
         let mut state = vec![0u8; self.nodes.len()];
         let mut trail = Vec::new();
         for start in 0..self.nodes.len() {
@@ -836,8 +1054,10 @@ impl WormholeChain {
                 state[vis] = 2;
             }
         }
+    }
 
-        // Prune invalid or duplicate extra_links
+    /// Remove self-loops, dangling endpoints, and duplicate edges from `extra_links`.
+    fn prune_invalid_extra_links(&mut self, valid_ids: &FxHashSet<usize>) {
         let mut seen_links: FxHashSet<(usize, usize)> =
             FxHashSet::with_capacity_and_hasher(self.extra_links.len(), Default::default());
         self.extra_links.retain(|l| {
@@ -846,7 +1066,35 @@ impl WormholeChain {
                 && valid_ids.contains(&l.to_id)
                 && seen_links.insert((l.from_id, l.to_id))
         });
+    }
 
+    /// Sanitize a deserialized chain: enforce node/sig soft caps, ensure `next_id > max(node.id)`,
+    /// clear dangling/self/cyclic `parent_id`s, and prune invalid or duplicate `extra_links`.
+    pub fn sanitize_after_load(&mut self) {
+        self.enforce_chain_caps();
+
+        let mut valid_ids: FxHashSet<usize> =
+            FxHashSet::with_capacity_and_hasher(self.nodes.len(), Default::default());
+        let mut id_to_idx: FxHashMap<usize, usize> =
+            FxHashMap::with_capacity_and_hasher(self.nodes.len(), Default::default());
+        let mut max_id = 0usize;
+        for (idx, n) in self.nodes.iter().enumerate() {
+            valid_ids.insert(n.id);
+            id_to_idx.entry(n.id).or_insert(idx);
+            max_id = max_id.max(n.id);
+        }
+        self.next_id = self.next_id.max(max_id.saturating_add(1)).max(1);
+
+        for n in &mut self.nodes {
+            if let Some(pid) = n.parent_id
+                && (pid == n.id || !valid_ids.contains(&pid))
+            {
+                n.parent_id = None;
+            }
+        }
+
+        self.break_parent_cycles(&id_to_idx);
+        self.prune_invalid_extra_links(&valid_ids);
         self.bump_revision();
     }
 
@@ -905,24 +1153,14 @@ impl WormholeChain {
     /// Supports both multi-line tab-delimited AND collapsed single-line pastes via
     /// `\b([A-Za-z]{3}-\d{3})\b`.
     pub fn ingest_probe_scanner(&mut self, node_id: usize, raw_text: &str) -> usize {
-        static RE_SIG: OnceLock<Regex> = OnceLock::new();
-        static RE_PCT: OnceLock<Regex> = OnceLock::new();
-        static RE_DIST: OnceLock<Regex> = OnceLock::new();
-
-        let re_sig = RE_SIG
-            .get_or_init(|| Regex::new(r"\b([A-Za-z]{3}-\d{3})\b").expect("valid static regex"));
-        let re_pct = RE_PCT
-            .get_or_init(|| Regex::new(r"(\d{1,3}(?:[.,]\d+)?\s*%)").expect("valid static regex"));
-        let re_dist = RE_DIST.get_or_init(|| {
-            Regex::new(r"(?i)\b\d+(?:[.,]\d+)?\s*(?:au|km|m)\b").expect("valid static regex")
-        });
-
+        let rx = probe_scanner_re();
         let raw_text = cap_utf8(raw_text, MAX_PROBE_SCAN_INPUT_BYTES);
         let Some(node_idx) = self.nodes.iter().position(|n| n.id == node_id) else {
             return 0;
         };
 
-        let spans: Vec<(usize, usize)> = re_sig
+        let spans: Vec<(usize, usize)> = rx
+            .sig
             .find_iter(raw_text)
             .map(|m| (m.start(), m.end()))
             .collect();
@@ -944,131 +1182,43 @@ impl WormholeChain {
         let mut added = 0usize;
         let mut modified = false;
 
-        for idx in 0..spans.len() {
-            let (start, end) = spans[idx];
+        for (idx, &(start, end)) in spans.iter().enumerate() {
             let chunk_end = spans
                 .get(idx + 1)
-                .map(|&(s, _)| s)
-                .unwrap_or(raw_text.len());
+                .map_or(raw_text.len(), |&(next_start, _)| next_start);
             let chunk = raw_text[end..chunk_end].trim();
 
             let mut sig_upper_buf = [0u8; 7];
-            let sig_bytes = &raw_text.as_bytes()[start..end];
-            let norm_id_str = if sig_bytes.len() == 7 && sig_bytes.is_ascii() {
-                for (dst, &src) in sig_upper_buf.iter_mut().zip(sig_bytes) {
-                    *dst = src.to_ascii_uppercase();
-                }
-                std::str::from_utf8(&sig_upper_buf).ok()
-            } else {
-                None
-            };
-            let norm_id_owned;
-            let norm_id: &str = match norm_id_str {
-                Some(s) => s,
-                None => {
-                    norm_id_owned = raw_text[start..end].to_uppercase();
-                    &norm_id_owned
-                }
-            };
+            let norm_id = normalize_sig_id(&raw_text[start..end], &mut sig_upper_buf);
 
             pct_buf.clear();
-            let (group, name_slice): (String, &str) = if chunk.contains('\t') {
-                let mut g = String::new();
-                let mut n_slice: &str = "";
-                for raw_col in chunk.split('\t') {
-                    let col = raw_col.trim();
-                    if col.is_empty()
-                        || col.eq_ignore_ascii_case("cosmic signature")
-                        || col.eq_ignore_ascii_case("cosmic anomaly")
-                        || re_dist.is_match(col)
-                    {
-                        continue;
-                    }
-                    if col.ends_with('%') {
-                        pct_buf.clear();
-                        for ch in col.chars() {
-                            if ch != ' ' {
-                                pct_buf.push(ch);
-                            }
-                        }
-                        continue;
-                    }
-                    if g.is_empty()
-                        && (contains_ascii_ci(col, "wormhole")
-                            || contains_ascii_ci(col, "data")
-                            || contains_ascii_ci(col, "relic")
-                            || contains_ascii_ci(col, "gas")
-                            || contains_ascii_ci(col, "combat")
-                            || contains_ascii_ci(col, "ore"))
-                    {
-                        g = normalize_sig_group(col);
-                    } else if n_slice.is_empty() {
-                        n_slice = col;
-                    }
-                }
-                if pct_buf.is_empty() {
-                    if let Some(m) = re_pct.find(chunk) {
-                        for ch in m.as_str().chars() {
-                            if ch != ' ' {
-                                pct_buf.push(ch);
-                            }
-                        }
-                    } else {
-                        pct_buf.push_str("0%");
-                    }
-                }
-                if g.is_empty() {
-                    g = "Cosmic Signature".to_string();
-                }
-                (g, n_slice)
+            let (group, name_slice) = if chunk.contains('\t') {
+                parse_tab_probe_chunk(chunk, rx, &mut pct_buf)
             } else {
-                if let Some(m) = re_pct.find(chunk) {
-                    for ch in m.as_str().chars() {
-                        if ch != ' ' {
-                            pct_buf.push(ch);
-                        }
-                    }
-                } else {
-                    pct_buf.push_str("0%");
-                }
-                strip_collapsed_chunk_into(chunk, re_dist, re_pct, &mut cleaned_buf);
-                let cleaned = cleaned_buf.trim();
-                let g = normalize_sig_group(cleaned);
-                strip_sig_group_literals_into(cleaned, &mut name_buf);
-                (g, name_buf.trim())
+                parse_collapsed_probe_chunk(
+                    chunk,
+                    rx,
+                    &mut pct_buf,
+                    &mut cleaned_buf,
+                    &mut name_buf,
+                )
             };
 
-            if let Some(&existing_idx) = sig_index.get(norm_id) {
-                let existing = &mut node.signatures[existing_idx];
-                if !group.is_empty() {
-                    existing.group = group;
-                }
-                if !name_slice.is_empty() {
-                    existing.name = name_slice.to_string();
-                }
-                if !pct_buf.is_empty() {
-                    existing.signal_pct = pct_buf.clone();
-                }
-                existing.updated_at.clone_from(&now_str);
-                modified = true;
-            } else if node.signatures.len() < MAX_SIGS_PER_NODE {
-                let new_idx = node.signatures.len();
-                let id_owned = norm_id.to_string();
-                node.signatures.push(CosmicSignature {
-                    sig_id: id_owned.clone(),
+            let (was_added, was_modified) = upsert_parsed_signature(
+                node,
+                &mut sig_index,
+                ParsedSignature {
+                    sig_id: &norm_id,
                     group,
-                    name: name_slice.to_string(),
-                    signal_pct: if pct_buf.is_empty() {
-                        "0%".to_string()
-                    } else {
-                        pct_buf.clone()
-                    },
-                    updated_at: now_str.clone(),
-                });
-                sig_index.insert(id_owned, new_idx);
+                    name: name_slice,
+                    signal_pct: &pct_buf,
+                },
+                &now_str,
+            );
+            if was_added {
                 added += 1;
-                modified = true;
             }
+            modified |= was_modified;
         }
 
         if modified {
@@ -1077,6 +1227,7 @@ impl WormholeChain {
         added
     }
 
+    /// Look up wormhole weather phenomenon description and stat modifiers for a given class (`C1`–`C6`).
     pub fn weather_effects(
         effect_name: &str,
         wh_class: &str,
@@ -1103,5 +1254,145 @@ impl WormholeChain {
             .get(tier)
             .unwrap_or_else(|| EMPTY_MODS.get_or_init(HashMap::new));
         Some((phenom.description.as_str(), mods))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ingest_probe_scanner_parses_tab_delimited_multiline_paste() {
+        let mut chain = WormholeChain::default();
+        let home_id = chain.nodes[0].id;
+        let paste = "\
+            abc-123\tCosmic Signature\tWormhole\tUnstable Wormhole\t100.0%\t4.20 AU\n\
+            DEF-456\tCosmic Signature\tRelic Site\tRuined Sansha Crystal Quarry\t75.5 %\t1.10 AU\n\
+            GHI-789\tCosmic Signature\t\t\t0.0%\t12.5 AU\n\
+        ";
+        let added = chain.ingest_probe_scanner(home_id, paste);
+        assert_eq!(added, 3);
+        let sigs = &chain.nodes[0].signatures;
+        assert_eq!(sigs.len(), 3);
+
+        assert_eq!(sigs[0].sig_id, "ABC-123");
+        assert_eq!(sigs[0].group, "Wormhole");
+        assert_eq!(sigs[0].name, "Unstable Wormhole");
+        assert_eq!(sigs[0].signal_pct, "100.0%");
+
+        assert_eq!(sigs[1].sig_id, "DEF-456");
+        assert_eq!(sigs[1].group, "Relic Site");
+        assert_eq!(sigs[1].name, "Ruined Sansha Crystal Quarry");
+        assert_eq!(sigs[1].signal_pct, "75.5%");
+
+        assert_eq!(sigs[2].sig_id, "GHI-789");
+        assert_eq!(sigs[2].group, "Cosmic Signature");
+        assert_eq!(sigs[2].name, "");
+        assert_eq!(sigs[2].signal_pct, "0.0%");
+    }
+
+    #[test]
+    fn ingest_probe_scanner_parses_collapsed_single_line_and_updates_existing() {
+        let mut chain = WormholeChain::default();
+        let home_id = chain.nodes[0].id;
+        let collapsed = "JKL-111 Cosmic Signature Gas Site Instrumental Core Reservoir 100.0% 2.3 AU MNO-222 Cosmic Signature Data Site Forgotten Perimeter 50.0% 800 km";
+        let added = chain.ingest_probe_scanner(home_id, collapsed);
+        assert_eq!(added, 2);
+
+        let sigs = &chain.nodes[0].signatures;
+        assert_eq!(sigs[0].sig_id, "JKL-111");
+        assert_eq!(sigs[0].group, "Gas Site");
+        assert_eq!(sigs[0].name, "Instrumental Core Reservoir");
+        assert_eq!(sigs[0].signal_pct, "100.0%");
+
+        assert_eq!(sigs[1].sig_id, "MNO-222");
+        assert_eq!(sigs[1].group, "Data Site");
+        assert_eq!(sigs[1].name, "Forgotten Perimeter");
+        assert_eq!(sigs[1].signal_pct, "50.0%");
+
+        // Re-ingesting updates existing sig without incrementing `added`
+        let updated = chain.ingest_probe_scanner(
+            home_id,
+            "MNO-222\tCosmic Signature\tData Site\tForgotten Perimeter\t100.0%\t1.0 AU",
+        );
+        assert_eq!(updated, 0);
+        assert_eq!(chain.nodes[0].signatures[1].signal_pct, "100.0%");
+    }
+
+    #[test]
+    fn ingest_probe_scanner_handles_invalid_node_and_empty_input() {
+        let mut chain = WormholeChain::default();
+        let home_id = chain.nodes[0].id;
+        assert_eq!(chain.ingest_probe_scanner(9999, "ABC-123\tWormhole\t100%"), 0);
+        assert_eq!(chain.ingest_probe_scanner(home_id, "no signatures here"), 0);
+    }
+
+    #[test]
+    fn set_home_system_promotes_child_and_reverses_parent_chain() {
+        let mut chain = WormholeChain::default();
+        let home_id = chain.nodes[0].id;
+        let child_id = chain.add_system("J123456", Some(home_id), "B274");
+        let grand_id = chain.add_system("J234567", Some(child_id), "U210");
+
+        let new_home = chain.set_home_system("J234567", None);
+        assert_eq!(new_home, grand_id);
+
+        let grand = chain.nodes.iter().find(|n| n.id == grand_id).expect("grand");
+        let child = chain.nodes.iter().find(|n| n.id == child_id).expect("child");
+        let old_home = chain.nodes.iter().find(|n| n.id == home_id).expect("home");
+
+        assert_eq!(grand.parent_id, None);
+        assert_eq!(grand.incoming_wh_type, "HOME");
+        assert_eq!(child.parent_id, Some(grand_id));
+        assert_eq!(child.incoming_wh_type, "U210");
+        assert_eq!(old_home.parent_id, Some(child_id));
+        assert_eq!(old_home.incoming_wh_type, "B274");
+    }
+
+    #[test]
+    fn sanitize_after_load_breaks_cycles_and_prunes_invalid_links() {
+        let mut chain = WormholeChain::default();
+        let n1 = chain.nodes[0].id;
+        let n2 = chain.add_system("J123456", Some(n1), "K162");
+        // Introduce a parent cycle (n1 -> n2 -> n1) and invalid/duplicate extra links
+        chain.nodes[0].parent_id = Some(n2);
+        chain.extra_links.push(WormholeExtraLink {
+            from_id: n1,
+            to_id: n1,
+            wh_type: "K162".to_string(),
+            source_sig_id: String::new(),
+            target_sig_id: String::new(),
+            mass_state: MassState::Fresh,
+            lifetime_state: LifetimeState::Stable,
+            is_locked: false,
+            notes: String::new(),
+        });
+        chain.extra_links.push(WormholeExtraLink {
+            from_id: n1,
+            to_id: n2,
+            wh_type: "K162".to_string(),
+            source_sig_id: String::new(),
+            target_sig_id: String::new(),
+            mass_state: MassState::Fresh,
+            lifetime_state: LifetimeState::Stable,
+            is_locked: false,
+            notes: String::new(),
+        });
+        chain.extra_links.push(WormholeExtraLink {
+            from_id: n1,
+            to_id: n2,
+            wh_type: "K162".to_string(),
+            source_sig_id: String::new(),
+            target_sig_id: String::new(),
+            mass_state: MassState::Fresh,
+            lifetime_state: LifetimeState::Stable,
+            is_locked: false,
+            notes: String::new(),
+        });
+
+        chain.sanitize_after_load();
+        assert!(chain.nodes.iter().any(|n| n.parent_id.is_none()));
+        assert_eq!(chain.extra_links.len(), 1);
+        assert!(chain.next_id > n2);
     }
 }

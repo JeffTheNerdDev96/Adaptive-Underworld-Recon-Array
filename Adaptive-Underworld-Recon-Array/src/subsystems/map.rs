@@ -21,56 +21,91 @@ use std::sync::OnceLock;
 
 /// Maximum systems rendered in the local 2D bubble subgraph.
 pub const MAX_SUBGRAPH_NODES: usize = 250;
+/// Hard cap on total subgraph nodes when active route hops are merged in.
 const MAX_ROUTE_SUBGRAPH_NODES: usize = MAX_SUBGRAPH_NODES + 80;
 
+/// Security-weighting strategy used by the Dijkstra route planner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteMode {
+    /// Minimize total jump count regardless of security status.
     Shortest,
+    /// Strongly penalize low-sec and null-sec hops while still allowing them if needed.
     PreferHighsec,
+    /// Reject intermediate low-sec and null-sec systems completely.
     AvoidLowNull,
 }
 
+/// Planned route summary returned by [`EveMap::find_route`] and [`EveMap::find_route_with_bridges`].
 #[derive(Debug, Clone)]
 pub struct RouteResult {
+    /// Name of the origin solar system.
     pub origin: String,
+    /// Name of the destination solar system.
     pub destination: String,
+    /// Ordered list of system names along the route, inclusive of origin and destination.
     pub hops: Vec<String>,
+    /// Number of stargate or jump-bridge transitions (`hops.len() - 1`).
     pub total_jumps: usize,
+    /// Number of high-sec systems (`security >= 0.45`) visited.
     pub highsec_count: usize,
+    /// Number of low-sec systems (`0.0 < security < 0.45`) visited.
     pub lowsec_count: usize,
+    /// Number of null-sec systems (`security <= 0.0`) visited.
     pub nullsec_count: usize,
+    /// Minimum security status encountered along the route.
     pub min_sec: f64,
+    /// Arithmetic mean security status across all systems in the route.
     pub avg_sec: f64,
 }
 
+/// Positioned node in a 2D local tactical subgraph layout.
 #[derive(Debug, Clone)]
 pub struct MapNodeLayout {
+    /// EVE Online `solarSystemID`.
     pub system_id: i64,
+    /// Canonical solar system name.
     pub name: String,
+    /// Region name containing this solar system.
     pub region: String,
+    /// True security status (`-1.0` to `1.0`).
     pub security: f64,
+    /// Hop ring distance from the subgraph center.
     pub hops_from_center: usize,
+    /// 2D layout X coordinate.
     pub x: f32,
+    /// 2D layout Y coordinate.
     pub y: f32,
 }
 
+/// Hop-limited 2D stargate subgraph around a center system, optionally merged with an active route.
 #[derive(Debug, Clone)]
 pub struct LocalSubgraph {
+    /// EVE Online `solarSystemID` of the center system.
     pub center_id: i64,
+    /// Laid-out nodes in the subgraph.
     pub nodes: Vec<MapNodeLayout>,
+    /// Undirected stargate edges as `(u, v)` indices into `nodes`.
     pub edges: Vec<(usize, usize)>,
+    /// Undirected Ansiblex Jump Bridge edges as `(u, v)` indices into `nodes`.
     pub bridge_edges: Vec<(usize, usize)>,
+    /// Total distinct systems reachable within the requested hop radius.
     pub total_reachable: usize,
+    /// Whether the BFS bubble was truncated by [`MAX_SUBGRAPH_NODES`].
     pub truncated: bool,
 }
 
+/// Borrowed zero-allocation view of a solar system's metadata.
 #[derive(Debug, Clone, Copy)]
 pub struct SystemView<'a> {
+    /// Canonical solar system name.
     pub name: &'a str,
+    /// Region name containing this solar system.
     pub region: &'a str,
+    /// True security status (`-1.0` to `1.0`).
     pub security: f64,
 }
 
+/// Compact internal representation of a solar system stored in [`EveMap`].
 struct CompactSystem {
     id: i64,
     name: String,
@@ -79,6 +114,7 @@ struct CompactSystem {
     security: f64,
 }
 
+/// In-memory New Eden stargate graph supporting fast name lookup, BFS, Dijkstra routing, and 2D layout.
 pub struct EveMap {
     regions: Vec<String>,
     systems: Vec<CompactSystem>,
@@ -90,18 +126,22 @@ pub struct EveMap {
     adj_neighbors: Vec<u16>,
 }
 
+/// Global singleton instance of the decoded New Eden stargate graph.
 static EVE_MAP: OnceLock<EveMap> = OnceLock::new();
 
+/// Return a shared reference to the lazily initialized New Eden stargate graph.
 pub fn eve_map() -> &'static EveMap {
     EVE_MAP.get_or_init(EveMap::build)
 }
 
+/// Bounds-checked little-endian binary reader for the embedded `eve_map.bin` blob.
 struct MapBinReader<'a> {
     data: &'a [u8],
     pos: usize,
 }
 
 impl<'a> MapBinReader<'a> {
+    /// Validate the `AURAMAP1` header and construct a reader positioned after the magic bytes.
     fn new(data: &'a [u8]) -> Result<Self, &'static str> {
         if data.len() < 8 || &data[..8] != b"AURAMAP1" {
             return Err("invalid eve_map.bin magic header");
@@ -109,6 +149,7 @@ impl<'a> MapBinReader<'a> {
         Ok(Self { data, pos: 8 })
     }
 
+    /// Read an exact byte slice of length `len`, advancing the cursor.
     fn read_exact(&mut self, len: usize) -> Result<&'a [u8], &'static str> {
         let end = self
             .pos
@@ -122,16 +163,19 @@ impl<'a> MapBinReader<'a> {
         Ok(slice)
     }
 
+    /// Read a little-endian `u16`.
     fn read_u16(&mut self) -> Result<u16, &'static str> {
         let b = self.read_exact(2)?;
         Ok(u16::from_le_bytes([b[0], b[1]]))
     }
 
+    /// Read a little-endian `u32`.
     fn read_u32(&mut self) -> Result<u32, &'static str> {
         let b = self.read_exact(4)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
+    /// Read a little-endian `i64`.
     fn read_i64(&mut self) -> Result<i64, &'static str> {
         let b = self.read_exact(8)?;
         Ok(i64::from_le_bytes([
@@ -139,6 +183,7 @@ impl<'a> MapBinReader<'a> {
         ]))
     }
 
+    /// Read a little-endian `f64`.
     fn read_f64(&mut self) -> Result<f64, &'static str> {
         let b = self.read_exact(8)?;
         Ok(f64::from_le_bytes([
@@ -146,6 +191,7 @@ impl<'a> MapBinReader<'a> {
         ]))
     }
 
+    /// Read a `u16`-length-prefixed UTF-8 string.
     fn read_str_u16(&mut self) -> Result<String, &'static str> {
         let len = usize::from(self.read_u16()?);
         let bytes = self.read_exact(len)?;
@@ -155,11 +201,13 @@ impl<'a> MapBinReader<'a> {
     }
 }
 
+/// Log an SDE integrity error and abort when embedded `eve_map.bin` decoding fails.
 fn map_bin_panic(err: &str) -> ! {
     log_diagnostic_error(AuraErrorCode::SdeIntegrityError, "eve_map.bin", err);
     panic!("Failed to decode embedded eve_map.bin: {}", err);
 }
 
+/// Return `true` if `c` is surrounding punctuation that should be stripped from system queries.
 #[inline]
 fn is_trim_punct(c: char) -> bool {
     matches!(
@@ -188,6 +236,7 @@ fn sanitize_system_query(raw: &str) -> Cow<'_, str> {
     Cow::Owned(cleaned)
 }
 
+/// Invoke `f` with a lowercase copy of `s`, using a stack buffer for short ASCII inputs.
 #[inline]
 fn with_lower_ascii<R>(s: &str, f: impl FnOnce(&str) -> R) -> R {
     let bytes = s.as_bytes();
@@ -204,89 +253,292 @@ fn with_lower_ascii<R>(s: &str, f: impl FnOnce(&str) -> R) -> R {
     f(&lower)
 }
 
+/// Read a `u32` count from `r` and convert it to `usize`, panicking with `overflow_msg` on error.
+fn read_bin_count(r: &mut MapBinReader<'_>, overflow_msg: &str) -> usize {
+    let raw = r.read_u32().unwrap_or_else(|e| map_bin_panic(e));
+    usize::try_from(raw).unwrap_or_else(|_| map_bin_panic(overflow_msg))
+}
+
+/// Decode the region name table from `eve_map.bin`.
+fn decode_regions(r: &mut MapBinReader<'_>) -> Vec<String> {
+    let region_count = read_bin_count(r, "region count overflow");
+    let mut regions = Vec::with_capacity(region_count);
+    for _ in 0..region_count {
+        regions.push(r.read_str_u16().unwrap_or_else(|e| map_bin_panic(e)));
+    }
+    regions.shrink_to_fit();
+    regions
+}
+
+/// Decode the compact solar system records and `solarSystemID` -> dense index map.
+fn decode_systems(
+    r: &mut MapBinReader<'_>,
+    region_count: usize,
+) -> (Vec<CompactSystem>, FxHashMap<i64, u16>) {
+    let sys_count = read_bin_count(r, "system count overflow");
+    if sys_count > usize::from(u16::MAX) {
+        map_bin_panic("system count exceeds u16 dense index range");
+    }
+
+    let mut systems = Vec::with_capacity(sys_count);
+    let mut id_to_idx = FxHashMap::with_capacity_and_hasher(sys_count, Default::default());
+
+    for idx in 0..sys_count {
+        let id = r.read_i64().unwrap_or_else(|e| map_bin_panic(e));
+        let region_idx = r.read_u16().unwrap_or_else(|e| map_bin_panic(e));
+        if usize::from(region_idx) >= region_count {
+            map_bin_panic("region index out of bounds");
+        }
+        let security = r.read_f64().unwrap_or_else(|e| map_bin_panic(e));
+        let name = r.read_str_u16().unwrap_or_else(|e| map_bin_panic(e));
+        let name_lower = r.read_str_u16().unwrap_or_else(|e| map_bin_panic(e));
+        id_to_idx.insert(id, idx as u16);
+        systems.push(CompactSystem {
+            id,
+            name,
+            name_lower,
+            region_idx,
+            security,
+        });
+    }
+
+    systems.shrink_to_fit();
+    id_to_idx.shrink_to_fit();
+    (systems, id_to_idx)
+}
+
+/// Decode a validated list of `count` system indices bounded by `sys_count`.
+fn decode_index_table(
+    r: &mut MapBinReader<'_>,
+    count: usize,
+    sys_count: usize,
+    oob_msg: &str,
+) -> Vec<u32> {
+    let mut table = Vec::with_capacity(count);
+    for _ in 0..count {
+        let idx = r.read_u32().unwrap_or_else(|e| map_bin_panic(e));
+        if idx as usize >= sys_count {
+            map_bin_panic(oob_msg);
+        }
+        table.push(idx);
+    }
+    table.shrink_to_fit();
+    table
+}
+
+/// Decode CSR adjacency offset and neighbor arrays from `eve_map.bin`.
+fn decode_adjacency(r: &mut MapBinReader<'_>, sys_count: usize) -> (Vec<u32>, Vec<u16>) {
+    let mut adj_offsets = Vec::with_capacity(sys_count + 1);
+    for _ in 0..=sys_count {
+        adj_offsets.push(r.read_u32().unwrap_or_else(|e| map_bin_panic(e)));
+    }
+
+    let adj_neighbors_len = read_bin_count(r, "neighbor count overflow");
+    let mut adj_neighbors = Vec::with_capacity(adj_neighbors_len);
+    for _ in 0..adj_neighbors_len {
+        let nb = r.read_u32().unwrap_or_else(|e| map_bin_panic(e));
+        if nb as usize >= sys_count {
+            map_bin_panic("neighbor index out of bounds");
+        }
+        adj_neighbors.push(nb as u16);
+    }
+
+    adj_offsets.shrink_to_fit();
+    adj_neighbors.shrink_to_fit();
+    (adj_offsets, adj_neighbors)
+}
+
+/// Compute the Dijkstra edge traversal cost for a candidate neighbor, or `None` if forbidden.
+#[inline]
+fn route_edge_cost(mode: RouteMode, sec: f64, is_goal: bool) -> Option<u64> {
+    match mode {
+        RouteMode::Shortest => Some(1),
+        RouteMode::PreferHighsec => {
+            if sec >= 0.45 {
+                Some(1)
+            } else if sec > 0.0 {
+                Some(25)
+            } else {
+                Some(60)
+            }
+        }
+        RouteMode::AvoidLowNull => {
+            if !is_goal && sec < 0.45 {
+                None
+            } else {
+                Some(1)
+            }
+        }
+    }
+}
+
+/// Reconstruct the ordered dense system index path from `start` to `goal` using Dijkstra parents.
+fn reconstruct_path(parent: &[u32], start: usize, goal: usize) -> Vec<usize> {
+    let mut path_indices = vec![goal];
+    let mut cur = goal;
+    while parent[cur] != u32::MAX {
+        let p = parent[cur] as usize;
+        path_indices.push(p);
+        cur = p;
+        if cur == start {
+            break;
+        }
+    }
+    path_indices.reverse();
+    path_indices
+}
+
+/// Scratch buffers for symmetric Fruchterman-Reingold force-directed layout iterations.
+struct ForceLayoutState {
+    pos_x: Vec<f32>,
+    pos_y: Vec<f32>,
+    fx: Vec<f32>,
+    fy: Vec<f32>,
+}
+
+impl ForceLayoutState {
+    /// Initialize flat coordinate and force arrays from the initial concentric ring layout.
+    fn from_nodes(nodes: &[MapNodeLayout]) -> Self {
+        let n = nodes.len();
+        Self {
+            pos_x: nodes.iter().map(|node| node.x).collect(),
+            pos_y: nodes.iter().map(|node| node.y).collect(),
+            fx: vec![0.0f32; n],
+            fy: vec![0.0f32; n],
+        }
+    }
+
+    /// Accumulate symmetric pairwise repulsive forces between all node pairs.
+    fn accumulate_repulsion(&mut self, k_rep: f32) {
+        let n = self.pos_x.len();
+        self.fx.fill(0.0);
+        self.fy.fill(0.0);
+        for i in 0..n {
+            let xi = self.pos_x[i];
+            let yi = self.pos_y[i];
+            for j in (i + 1)..n {
+                let dx = xi - self.pos_x[j];
+                let dy = yi - self.pos_y[j];
+                let dist_sq = (dx * dx + dy * dy).max(16.0);
+                let inv_dist = dist_sq.sqrt().recip();
+                let force = k_rep / dist_sq;
+                let ux = dx * inv_dist * force;
+                let uy = dy * inv_dist * force;
+                self.fx[i] += ux;
+                self.fy[i] += uy;
+                self.fx[j] -= ux;
+                self.fy[j] -= uy;
+            }
+        }
+    }
+
+    /// Accumulate symmetric spring attractive forces along all stargate and bridge edges.
+    fn accumulate_attraction(
+        &mut self,
+        edges: &[(usize, usize)],
+        bridge_edges: &[(usize, usize)],
+        ideal_len: f32,
+        k_att: f32,
+    ) {
+        for &(u, v) in edges.iter().chain(bridge_edges.iter()) {
+            let dx = self.pos_x[v] - self.pos_x[u];
+            let dy = self.pos_y[v] - self.pos_y[u];
+            let dist = (dx * dx + dy * dy).sqrt().max(1.0);
+            let force = (dist - ideal_len) * k_att;
+            let ux = (dx / dist) * force;
+            let uy = (dy / dist) * force;
+            self.fx[u] += ux;
+            self.fy[u] += uy;
+            self.fx[v] -= ux;
+            self.fy[v] -= uy;
+        }
+    }
+
+    /// Apply temperature-clamped displacements, pinning `center_id` at `(0, 0)`, and return max squared step.
+    fn step_positions(&mut self, nodes: &[MapNodeLayout], center_id: i64, temp: f32) -> f32 {
+        let mut max_step_sq = 0.0f32;
+        for (i, node) in nodes.iter().enumerate() {
+            if node.system_id == center_id {
+                self.pos_x[i] = 0.0;
+                self.pos_y[i] = 0.0;
+                continue;
+            }
+            let disp = (self.fx[i] * self.fx[i] + self.fy[i] * self.fy[i])
+                .sqrt()
+                .max(0.001);
+            let step = disp.min(temp);
+            let dx = (self.fx[i] / disp) * step;
+            let dy = (self.fy[i] / disp) * step;
+            self.pos_x[i] += dx;
+            self.pos_y[i] += dy;
+            let step_sq = dx * dx + dy * dy;
+            if step_sq > max_step_sq {
+                max_step_sq = step_sq;
+            }
+        }
+        max_step_sq
+    }
+
+    /// Copy converged 2D coordinates back into `nodes`.
+    fn write_back(&self, nodes: &mut [MapNodeLayout]) {
+        for (i, node) in nodes.iter_mut().enumerate() {
+            node.x = self.pos_x[i];
+            node.y = self.pos_y[i];
+        }
+    }
+}
+
+/// Run up to 45 symmetric Fruchterman-Reingold iterations to refine subgraph node coordinates.
+fn apply_force_directed_layout(
+    nodes: &mut [MapNodeLayout],
+    edges: &[(usize, usize)],
+    bridge_edges: &[(usize, usize)],
+    center_id: i64,
+) {
+    if nodes.len() <= 2 {
+        return;
+    }
+    let mut state = ForceLayoutState::from_nodes(nodes);
+    let ideal_len = 85.0f32;
+    let k_rep = ideal_len * ideal_len * 0.65;
+    let k_att = 1.0 / (ideal_len * 1.4);
+
+    for iter in 0..45 {
+        state.accumulate_repulsion(k_rep);
+        state.accumulate_attraction(edges, bridge_edges, ideal_len, k_att);
+        let temp = 18.0 * (1.0 - iter as f32 / 48.0);
+        let max_step_sq = state.step_positions(nodes, center_id, temp);
+        if iter > 0 && max_step_sq < 0.25 * 0.25 {
+            break;
+        }
+    }
+
+    state.write_back(nodes);
+}
+
 impl EveMap {
+    /// Decode the embedded `eve_map.bin` asset into an in-memory [`EveMap`].
     fn build() -> Self {
         let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/eve_map.bin"));
+        Self::from_bin_bytes(bytes)
+    }
+
+    /// Decode an `AURAMAP1` binary buffer into an [`EveMap`].
+    fn from_bin_bytes(bytes: &[u8]) -> Self {
         let mut r = MapBinReader::new(bytes).unwrap_or_else(|e| map_bin_panic(e));
-
-        let region_count = usize::try_from(r.read_u32().unwrap_or_else(|e| map_bin_panic(e)))
-            .unwrap_or_else(|_| map_bin_panic("region count overflow"));
-        let mut regions = Vec::with_capacity(region_count);
-        for _ in 0..region_count {
-            regions.push(r.read_str_u16().unwrap_or_else(|e| map_bin_panic(e)));
-        }
-
-        let sys_count = usize::try_from(r.read_u32().unwrap_or_else(|e| map_bin_panic(e)))
-            .unwrap_or_else(|_| map_bin_panic("system count overflow"));
-        if sys_count > usize::from(u16::MAX) {
-            map_bin_panic("system count exceeds u16 dense index range");
-        }
-
-        let mut systems = Vec::with_capacity(sys_count);
-        let mut id_to_idx = FxHashMap::with_capacity_and_hasher(sys_count, Default::default());
-
-        for idx in 0..sys_count {
-            let id = r.read_i64().unwrap_or_else(|e| map_bin_panic(e));
-            let region_idx = r.read_u16().unwrap_or_else(|e| map_bin_panic(e));
-            if usize::from(region_idx) >= regions.len() {
-                map_bin_panic("region index out of bounds");
-            }
-            let security = r.read_f64().unwrap_or_else(|e| map_bin_panic(e));
-            let name = r.read_str_u16().unwrap_or_else(|e| map_bin_panic(e));
-            let name_lower = r.read_str_u16().unwrap_or_else(|e| map_bin_panic(e));
-            id_to_idx.insert(id, idx as u16);
-            systems.push(CompactSystem {
-                id,
-                name,
-                name_lower,
-                region_idx,
-                security,
-            });
-        }
-
-        let mut sorted_name_indices = Vec::with_capacity(sys_count);
-        for _ in 0..sys_count {
-            let idx = r.read_u32().unwrap_or_else(|e| map_bin_panic(e));
-            if idx as usize >= sys_count {
-                map_bin_panic("sorted name index out of bounds");
-            }
-            sorted_name_indices.push(idx);
-        }
-
-        let multi_word_count = usize::try_from(r.read_u32().unwrap_or_else(|e| map_bin_panic(e)))
-            .unwrap_or_else(|_| map_bin_panic("multi-word count overflow"));
-        let mut multi_word_indices = Vec::with_capacity(multi_word_count);
-        for _ in 0..multi_word_count {
-            let idx = r.read_u32().unwrap_or_else(|e| map_bin_panic(e));
-            if idx as usize >= sys_count {
-                map_bin_panic("multi-word index out of bounds");
-            }
-            multi_word_indices.push(idx);
-        }
-
-        let mut adj_offsets = Vec::with_capacity(sys_count + 1);
-        for _ in 0..=sys_count {
-            adj_offsets.push(r.read_u32().unwrap_or_else(|e| map_bin_panic(e)));
-        }
-
-        let adj_neighbors_len = usize::try_from(r.read_u32().unwrap_or_else(|e| map_bin_panic(e)))
-            .unwrap_or_else(|_| map_bin_panic("neighbor count overflow"));
-        let mut adj_neighbors = Vec::with_capacity(adj_neighbors_len);
-        for _ in 0..adj_neighbors_len {
-            let nb = r.read_u32().unwrap_or_else(|e| map_bin_panic(e));
-            if nb as usize >= sys_count {
-                map_bin_panic("neighbor index out of bounds");
-            }
-            adj_neighbors.push(nb as u16);
-        }
-
-        regions.shrink_to_fit();
-        systems.shrink_to_fit();
-        id_to_idx.shrink_to_fit();
-        sorted_name_indices.shrink_to_fit();
-        multi_word_indices.shrink_to_fit();
-        adj_offsets.shrink_to_fit();
-        adj_neighbors.shrink_to_fit();
+        let regions = decode_regions(&mut r);
+        let (systems, id_to_idx) = decode_systems(&mut r, regions.len());
+        let sys_count = systems.len();
+        let sorted_name_indices =
+            decode_index_table(&mut r, sys_count, sys_count, "sorted name index out of bounds");
+        let multi_word_count = read_bin_count(&mut r, "multi-word count overflow");
+        let multi_word_indices = decode_index_table(
+            &mut r,
+            multi_word_count,
+            sys_count,
+            "multi-word index out of bounds",
+        );
+        let (adj_offsets, adj_neighbors) = decode_adjacency(&mut r, sys_count);
 
         Self {
             regions,
@@ -299,10 +551,12 @@ impl EveMap {
         }
     }
 
+    /// Return the total number of solar systems in the map.
     pub fn system_count(&self) -> usize {
         self.systems.len()
     }
 
+    /// Return the dense neighbor indices connected to `idx` by stargates.
     #[inline]
     fn neighbors(&self, idx: usize) -> &[u16] {
         let start = self.adj_offsets[idx] as usize;
@@ -310,6 +564,7 @@ impl EveMap {
         &self.adj_neighbors[start..end]
     }
 
+    /// Resolve a sanitized system query (ID or case-insensitive name) to its dense index.
     #[inline]
     fn lookup_idx(&self, name: &str) -> Option<usize> {
         let clean = sanitize_system_query(name);
@@ -342,6 +597,7 @@ impl EveMap {
         Some(self.systems[idx].id)
     }
 
+    /// Look up a solar system and return its `(solarSystemID, SolarSystem)` metadata.
     pub fn lookup_system(&self, name: &str) -> Option<(i64, SolarSystem)> {
         let idx = self.lookup_idx(name)?;
         let sys = &self.systems[idx];
@@ -355,6 +611,7 @@ impl EveMap {
         ))
     }
 
+    /// Look up a solar system and return its `(solarSystemID, SystemView)` without allocating.
     pub fn lookup_system_view(&self, name: &str) -> Option<(i64, SystemView<'_>)> {
         let idx = self.lookup_idx(name)?;
         let sys = &self.systems[idx];
@@ -368,17 +625,20 @@ impl EveMap {
         ))
     }
 
+    /// Look up a solar system and return its `(solarSystemID, canonical_name)`.
     pub fn lookup_system_name(&self, name: &str) -> Option<(i64, &str)> {
         let idx = self.lookup_idx(name)?;
         let sys = &self.systems[idx];
         Some((sys.id, sys.name.as_str()))
     }
 
+    /// Return the canonical solar system name for a given `solarSystemID`.
     pub fn system_name(&self, id: i64) -> Option<&str> {
         let &idx = self.id_to_idx.get(&id)?;
         Some(self.systems[usize::from(idx)].name.as_str())
     }
 
+    /// Search solar systems by case-insensitive prefix match first, then substring match, up to `limit`.
     pub fn search_systems(&self, query: &str, limit: usize) -> Vec<String> {
         if limit == 0 {
             return Vec::new();
@@ -511,33 +771,49 @@ impl EveMap {
     ) -> Option<RouteResult> {
         let start = self.lookup_idx(origin)?;
         let goal = self.lookup_idx(destination)?;
-        let n = self.systems.len();
 
         if start == goal {
-            let sys = &self.systems[start];
-            return Some(RouteResult {
-                origin: sys.name.clone(),
-                destination: sys.name.clone(),
-                hops: vec![sys.name.clone()],
-                total_jumps: 0,
-                highsec_count: usize::from(sys.security >= 0.45),
-                lowsec_count: usize::from(sys.security > 0.0 && sys.security < 0.45),
-                nullsec_count: usize::from(sys.security <= 0.0),
-                min_sec: sys.security,
-                avg_sec: sys.security,
-            });
+            return Some(self.single_system_route(start));
         }
 
-        let mut avoided_mask = vec![false; n];
+        let avoided_mask = self.build_avoided_mask(avoided, start, goal);
+        let extra_adj = self.build_bridge_adjacency(bridges);
+        let path_indices = self.run_dijkstra(start, goal, &avoided_mask, &extra_adj, mode)?;
+        Some(self.summarize_route(path_indices))
+    }
+
+    /// Construct a zero-jump [`RouteResult`] when origin and destination are identical.
+    fn single_system_route(&self, idx: usize) -> RouteResult {
+        let sys = &self.systems[idx];
+        RouteResult {
+            origin: sys.name.clone(),
+            destination: sys.name.clone(),
+            hops: vec![sys.name.clone()],
+            total_jumps: 0,
+            highsec_count: usize::from(sys.security >= 0.45),
+            lowsec_count: usize::from(sys.security > 0.0 && sys.security < 0.45),
+            nullsec_count: usize::from(sys.security <= 0.0),
+            min_sec: sys.security,
+            avg_sec: sys.security,
+        }
+    }
+
+    /// Build a dense boolean mask of avoided systems, never excluding `start` or `goal`.
+    fn build_avoided_mask(&self, avoided: &[String], start: usize, goal: usize) -> Vec<bool> {
+        let mut mask = vec![false; self.systems.len()];
         for s in avoided {
             if let Some(idx) = self.lookup_idx(s)
                 && idx != start
                 && idx != goal
             {
-                avoided_mask[idx] = true;
+                mask[idx] = true;
             }
         }
+        mask
+    }
 
+    /// Build bidirectional adjacency lists for custom Ansiblex Jump Bridge pairs.
+    fn build_bridge_adjacency(&self, bridges: &[(String, String)]) -> FxHashMap<u16, Vec<u16>> {
         let mut extra_adj: FxHashMap<u16, Vec<u16>> = FxHashMap::default();
         for (a, b) in bridges {
             if let (Some(ia), Some(ib)) = (self.lookup_idx(a), self.lookup_idx(b)) {
@@ -545,7 +821,19 @@ impl EveMap {
                 extra_adj.entry(ib as u16).or_default().push(ia as u16);
             }
         }
+        extra_adj
+    }
 
+    /// Run Dijkstra's shortest-path search from `start` to `goal` and return dense path indices.
+    fn run_dijkstra(
+        &self,
+        start: usize,
+        goal: usize,
+        avoided_mask: &[bool],
+        extra_adj: &FxHashMap<u16, Vec<u16>>,
+        mode: RouteMode,
+    ) -> Option<Vec<usize>> {
+        let n = self.systems.len();
         let mut dist = vec![u64::MAX; n];
         let mut parent = vec![u32::MAX; n];
         let mut heap: BinaryHeap<Reverse<(u64, u16)>> = BinaryHeap::new();
@@ -568,24 +856,10 @@ impl EveMap {
                 if avoided_mask[nxt] {
                     continue;
                 }
-                let sec = self.systems[nxt].security;
-                let edge_cost: u64 = match mode {
-                    RouteMode::Shortest => 1,
-                    RouteMode::PreferHighsec => {
-                        if sec >= 0.45 {
-                            1
-                        } else if sec > 0.0 {
-                            25
-                        } else {
-                            60
-                        }
-                    }
-                    RouteMode::AvoidLowNull => {
-                        if nxt != goal && sec < 0.45 {
-                            continue;
-                        }
-                        1
-                    }
+                let Some(edge_cost) =
+                    route_edge_cost(mode, self.systems[nxt].security, nxt == goal)
+                else {
+                    continue;
                 };
                 let next_cost = cost.saturating_add(edge_cost);
                 if next_cost < dist[nxt] {
@@ -599,19 +873,11 @@ impl EveMap {
         if parent[goal] == u32::MAX {
             return None;
         }
+        Some(reconstruct_path(&parent, start, goal))
+    }
 
-        let mut path_indices = vec![goal];
-        let mut cur = goal;
-        while parent[cur] != u32::MAX {
-            let p = parent[cur] as usize;
-            path_indices.push(p);
-            cur = p;
-            if cur == start {
-                break;
-            }
-        }
-        path_indices.reverse();
-
+    /// Aggregate system names and security statistics for a resolved route path.
+    fn summarize_route(&self, path_indices: Vec<usize>) -> RouteResult {
         let mut hops = Vec::with_capacity(path_indices.len());
         let mut high = 0;
         let mut low = 0;
@@ -632,7 +898,7 @@ impl EveMap {
             }
         }
         let len_f = hops.len().max(1) as f64;
-        Some(RouteResult {
+        RouteResult {
             origin: hops.first().cloned().unwrap_or_default(),
             destination: hops.last().cloned().unwrap_or_default(),
             total_jumps: hops.len().saturating_sub(1),
@@ -642,7 +908,7 @@ impl EveMap {
             nullsec_count: null,
             min_sec: if min_sec.is_finite() { min_sec } else { 0.0 },
             avg_sec: sum_sec / len_f,
-        })
+        }
     }
 
     /// Build a hop-limited subgraph around `center_name` (up to `MAX_SUBGRAPH_NODES`).
@@ -667,11 +933,37 @@ impl EveMap {
         let center_id = self.systems[center_idx].id;
         let clamped_hops = max_hops.clamp(1, 5);
 
+        let (mut hop_map, total_reachable, truncated) =
+            self.collect_bfs_hop_ring(center_idx, clamped_hops);
+        let max_ring = self.inject_route_nodes(&mut hop_map, route_hops, clamped_hops);
+        let (mut nodes, node_idx_by_sys) = self.layout_initial_rings(&hop_map, max_ring);
+        let edges = self.collect_subgraph_edges(&node_idx_by_sys);
+        let bridge_edges = self.collect_bridge_edges(bridges, &node_idx_by_sys);
+
+        apply_force_directed_layout(&mut nodes, &edges, &bridge_edges, center_id);
+
+        Some(LocalSubgraph {
+            center_id,
+            nodes,
+            edges,
+            bridge_edges,
+            total_reachable,
+            truncated,
+        })
+    }
+
+    /// Collect up to [`MAX_SUBGRAPH_NODES`] systems within `clamped_hops` of `center_idx` via BFS.
+    fn collect_bfs_hop_ring(
+        &self,
+        center_idx: usize,
+        clamped_hops: usize,
+    ) -> (FxHashMap<usize, usize>, usize, bool) {
         let mut hop_map: FxHashMap<usize, usize> =
             FxHashMap::with_capacity_and_hasher(MAX_SUBGRAPH_NODES, Default::default());
         let mut queue = VecDeque::with_capacity(MAX_SUBGRAPH_NODES);
         let mut reachable_seen = vec![false; self.systems.len()];
         let mut total_reachable = 1usize;
+
         hop_map.insert(center_idx, 0);
         reachable_seen[center_idx] = true;
         queue.push_back((center_idx, 0usize));
@@ -693,9 +985,17 @@ impl EveMap {
             }
         }
         let truncated = total_reachable > hop_map.len();
+        (hop_map, total_reachable, truncated)
+    }
 
-        // Inject active route systems up to hard node cap to prevent O(N^2) stalls on adversarial inputs
-        let mut max_ring = clamped_hops;
+    /// Merge active route systems into `hop_map` up to [`MAX_ROUTE_SUBGRAPH_NODES`], returning `max_ring`.
+    fn inject_route_nodes(
+        &self,
+        hop_map: &mut FxHashMap<usize, usize>,
+        route_hops: &[String],
+        initial_max_ring: usize,
+    ) -> usize {
+        let mut max_ring = initial_max_ring;
         for (idx, hop_name) in route_hops.iter().enumerate() {
             if hop_map.len() >= MAX_ROUTE_SUBGRAPH_NODES {
                 break;
@@ -710,12 +1010,20 @@ impl EveMap {
                 });
             }
         }
+        max_ring
+    }
 
+    /// Place subgraph nodes onto concentric hop rings sorted deterministically by `solarSystemID`.
+    fn layout_initial_rings(
+        &self,
+        hop_map: &FxHashMap<usize, usize>,
+        max_ring: usize,
+    ) -> (Vec<MapNodeLayout>, HashMap<usize, usize>) {
         let mut nodes: Vec<MapNodeLayout> = Vec::with_capacity(hop_map.len());
         let mut node_idx_by_sys: HashMap<usize, usize> = HashMap::with_capacity(hop_map.len());
 
         let mut by_ring: HashMap<usize, Vec<(i64, usize)>> = HashMap::new();
-        for (&sys_idx, &h) in &hop_map {
+        for (&sys_idx, &h) in hop_map {
             by_ring
                 .entry(h)
                 .or_default()
@@ -726,35 +1034,44 @@ impl EveMap {
         }
 
         for h in 0..=max_ring {
-            if let Some(ring) = by_ring.get(&h) {
-                let count = ring.len().max(1);
-                let radius = (h as f32) * 95.0;
-                for (i, &(id, sys_idx)) in ring.iter().enumerate() {
-                    let angle = (i as f32 / count as f32) * std::f32::consts::TAU;
-                    let (x, y) = if h == 0 {
-                        (0.0, 0.0)
-                    } else {
-                        (radius * angle.cos(), radius * angle.sin())
-                    };
-                    let sys = &self.systems[sys_idx];
-                    let node_idx = nodes.len();
-                    node_idx_by_sys.insert(sys_idx, node_idx);
-                    nodes.push(MapNodeLayout {
-                        system_id: id,
-                        name: sys.name.clone(),
-                        region: self.regions[usize::from(sys.region_idx)].clone(),
-                        security: sys.security,
-                        hops_from_center: h,
-                        x,
-                        y,
-                    });
-                }
+            let Some(ring) = by_ring.get(&h) else {
+                continue;
+            };
+            let count = ring.len().max(1);
+            let radius = (h as f32) * 95.0;
+            for (i, &(id, sys_idx)) in ring.iter().enumerate() {
+                let angle = (i as f32 / count as f32) * std::f32::consts::TAU;
+                let (x, y) = if h == 0 {
+                    (0.0, 0.0)
+                } else {
+                    (radius * angle.cos(), radius * angle.sin())
+                };
+                let sys = &self.systems[sys_idx];
+                let node_idx = nodes.len();
+                node_idx_by_sys.insert(sys_idx, node_idx);
+                nodes.push(MapNodeLayout {
+                    system_id: id,
+                    name: sys.name.clone(),
+                    region: self.regions[usize::from(sys.region_idx)].clone(),
+                    security: sys.security,
+                    hops_from_center: h,
+                    x,
+                    y,
+                });
             }
         }
 
+        (nodes, node_idx_by_sys)
+    }
+
+    /// Collect deduplicated undirected stargate edges between systems present in `node_idx_by_sys`.
+    fn collect_subgraph_edges(
+        &self,
+        node_idx_by_sys: &HashMap<usize, usize>,
+    ) -> Vec<(usize, usize)> {
         let mut edges = Vec::new();
         let mut seen_edges = HashSet::new();
-        for (&sys_idx, &u) in &node_idx_by_sys {
+        for (&sys_idx, &u) in node_idx_by_sys {
             for &nb_u16 in self.neighbors(sys_idx) {
                 let nb = usize::from(nb_u16);
                 if let Some(&v) = node_idx_by_sys.get(&nb) {
@@ -765,8 +1082,15 @@ impl EveMap {
                 }
             }
         }
+        edges
+    }
 
-        // Add Ansiblex bridge edges when both endpoints are in the visible subgraph
+    /// Collect deduplicated Ansiblex Jump Bridge edges whose endpoints both appear in the subgraph.
+    fn collect_bridge_edges(
+        &self,
+        bridges: &[(String, String)],
+        node_idx_by_sys: &HashMap<usize, usize>,
+    ) -> Vec<(usize, usize)> {
         let mut bridge_edges = Vec::new();
         let mut seen_bridges = HashSet::new();
         for (a, b) in bridges {
@@ -779,87 +1103,178 @@ impl EveMap {
                 }
             }
         }
+        bridge_edges
+    }
+}
 
-        // Fast symmetric Fruchterman-Reingold iterations using flat f32 position arrays
-        let n = nodes.len();
-        if n > 2 {
-            let mut pos_x: Vec<f32> = nodes.iter().map(|node| node.x).collect();
-            let mut pos_y: Vec<f32> = nodes.iter().map(|node| node.y).collect();
-            let mut fx = vec![0.0f32; n];
-            let mut fy = vec![0.0f32; n];
-            let ideal_len = 85.0f32;
-            let k_rep = ideal_len * ideal_len * 0.65;
-            let k_att = 1.0 / (ideal_len * 1.4);
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-            for iter in 0..45 {
-                fx.fill(0.0);
-                fy.fill(0.0);
-                for i in 0..n {
-                    let xi = pos_x[i];
-                    let yi = pos_y[i];
-                    for j in (i + 1)..n {
-                        let dx = xi - pos_x[j];
-                        let dy = yi - pos_y[j];
-                        let dist_sq = (dx * dx + dy * dy).max(16.0);
-                        let inv_dist = dist_sq.sqrt().recip();
-                        let force = k_rep / dist_sq;
-                        let ux = dx * inv_dist * force;
-                        let uy = dy * inv_dist * force;
-                        fx[i] += ux;
-                        fy[i] += uy;
-                        fx[j] -= ux;
-                        fy[j] -= uy;
-                    }
-                }
-                for &(u, v) in edges.iter().chain(bridge_edges.iter()) {
-                    let dx = pos_x[v] - pos_x[u];
-                    let dy = pos_y[v] - pos_y[u];
-                    let dist = (dx * dx + dy * dy).sqrt().max(1.0);
-                    let force = (dist - ideal_len) * k_att;
-                    let ux = (dx / dist) * force;
-                    let uy = (dy / dist) * force;
-                    fx[u] += ux;
-                    fy[u] += uy;
-                    fx[v] -= ux;
-                    fy[v] -= uy;
-                }
-                let temp = 18.0 * (1.0 - iter as f32 / 48.0);
-                let mut max_step_sq = 0.0f32;
-                for i in 0..n {
-                    if nodes[i].system_id == center_id {
-                        pos_x[i] = 0.0;
-                        pos_y[i] = 0.0;
-                        continue;
-                    }
-                    let disp = (fx[i] * fx[i] + fy[i] * fy[i]).sqrt().max(0.001);
-                    let step = disp.min(temp);
-                    let dx = (fx[i] / disp) * step;
-                    let dy = (fy[i] / disp) * step;
-                    pos_x[i] += dx;
-                    pos_y[i] += dy;
-                    let step_sq = dx * dx + dy * dy;
-                    if step_sq > max_step_sq {
-                        max_step_sq = step_sq;
-                    }
-                }
-                if iter > 0 && max_step_sq < 0.25 * 0.25 {
-                    break;
-                }
-            }
+    /// Build a small deterministic synthetic graph for unit testing routing and subgraph logic.
+    ///
+    /// Topology (undirected stargates):
+    ///   Alpha (0.9) -- Beta (0.7) -- Gamma (0.5) -- Delta (0.8)
+    ///        \                                        /
+    ///         +---- LowGate (0.2) --- NullPipe (-0.5)+
+    ///   Isolated (0.6) (disconnected)
+    fn sample_map() -> EveMap {
+        let regions = vec!["The Forge".to_string(), "Syndicate".to_string()];
+        let specs: &[(i64, &str, u16, f64)] = &[
+            (3000_0001, "Alpha", 0, 0.9),
+            (3000_0002, "Beta", 0, 0.7),
+            (3000_0003, "Gamma", 0, 0.5),
+            (3000_0004, "Delta", 0, 0.8),
+            (3000_0005, "LowGate", 1, 0.2),
+            (3000_0006, "NullPipe", 1, -0.5),
+            (3000_0007, "Isolated", 1, 0.6),
+        ];
 
-            for (i, node) in nodes.iter_mut().enumerate() {
-                node.x = pos_x[i];
-                node.y = pos_y[i];
-            }
+        let mut systems = Vec::with_capacity(specs.len());
+        let mut id_to_idx = FxHashMap::default();
+        for (idx, &(id, name, region_idx, security)) in specs.iter().enumerate() {
+            id_to_idx.insert(id, idx as u16);
+            systems.push(CompactSystem {
+                id,
+                name: name.to_string(),
+                name_lower: name.to_lowercase(),
+                region_idx,
+                security,
+            });
         }
 
-        Some(LocalSubgraph {
-            center_id,
-            nodes,
-            edges,
-            bridge_edges,
-            total_reachable,
-            truncated,
-        })
+        let mut sorted_name_indices: Vec<u32> = (0..systems.len() as u32).collect();
+        sorted_name_indices.sort_by(|&a, &b| {
+            systems[a as usize]
+                .name_lower
+                .cmp(&systems[b as usize].name_lower)
+        });
+
+        let undirected: &[(u16, u16)] = &[
+            (0, 1),
+            (1, 2),
+            (2, 3),
+            (0, 4),
+            (4, 5),
+            (5, 3),
+        ];
+        let mut lists = vec![Vec::<u16>::new(); systems.len()];
+        for &(u, v) in undirected {
+            lists[usize::from(u)].push(v);
+            lists[usize::from(v)].push(u);
+        }
+
+        let mut adj_offsets = Vec::with_capacity(systems.len() + 1);
+        let mut adj_neighbors = Vec::new();
+        adj_offsets.push(0u32);
+        for list in lists {
+            adj_neighbors.extend(list);
+            adj_offsets.push(adj_neighbors.len() as u32);
+        }
+
+        EveMap {
+            regions,
+            systems,
+            id_to_idx,
+            sorted_name_indices,
+            multi_word_indices: Vec::new(),
+            adj_offsets,
+            adj_neighbors,
+        }
+    }
+
+    #[test]
+    fn sanitize_and_lookup_handle_html_and_ids() {
+        let map = sample_map();
+        assert_eq!(sanitize_system_query("<url=showinfo:5//30000001>Alpha</url>"), "Alpha");
+        assert_eq!(sanitize_system_query("  (Beta)! "), "Beta");
+        assert_eq!(map.lookup_id("alpha"), Some(3000_0001));
+        assert_eq!(map.lookup_id("30000004"), Some(3000_0004));
+        assert_eq!(map.system_name(3000_0006), Some("NullPipe"));
+        assert!(map.lookup_id("NonExistent").is_none());
+    }
+
+    #[test]
+    fn route_modes_and_avoidance_select_expected_paths() {
+        let map = sample_map();
+
+        let same = map
+            .find_route("Alpha", "Alpha", &[], RouteMode::Shortest)
+            .expect("same-system route");
+        assert_eq!(same.total_jumps, 0);
+        assert_eq!(same.hops, vec!["Alpha"]);
+        assert_eq!(same.highsec_count, 1);
+
+        let prefer_hs = map
+            .find_route("Alpha", "Delta", &[], RouteMode::PreferHighsec)
+            .expect("highsec route");
+        assert_eq!(prefer_hs.hops, vec!["Alpha", "Beta", "Gamma", "Delta"]);
+        assert_eq!(prefer_hs.highsec_count, 4);
+        assert_eq!(prefer_hs.lowsec_count, 0);
+        assert_eq!(prefer_hs.nullsec_count, 0);
+
+        let avoided = vec!["Beta".to_string()];
+        let via_low_null = map
+            .find_route("Alpha", "Delta", &avoided, RouteMode::Shortest)
+            .expect("fallback low/null route");
+        assert_eq!(via_low_null.hops, vec!["Alpha", "LowGate", "NullPipe", "Delta"]);
+        assert_eq!(via_low_null.lowsec_count, 1);
+        assert_eq!(via_low_null.nullsec_count, 1);
+
+        let blocked = map.find_route("Alpha", "Delta", &avoided, RouteMode::AvoidLowNull);
+        assert!(blocked.is_none());
+
+        assert!(
+            map.find_route("Alpha", "Isolated", &[], RouteMode::Shortest)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn find_route_with_bridges_uses_ansiblex_shortcut() {
+        let map = sample_map();
+        let bridges = vec![("Alpha".to_string(), "Delta".to_string())];
+        let route = map
+            .find_route_with_bridges("Alpha", "Delta", &[], &bridges, RouteMode::Shortest)
+            .expect("bridge route");
+        assert_eq!(route.total_jumps, 1);
+        assert_eq!(route.hops, vec!["Alpha", "Delta"]);
+    }
+
+    #[test]
+    fn build_subgraph_with_route_merges_route_and_bridges_and_pins_center() {
+        let map = sample_map();
+        let route_hops = vec!["Alpha".to_string(), "Isolated".to_string()];
+        let bridges = vec![("Alpha".to_string(), "Isolated".to_string())];
+
+        let sg = map
+            .build_subgraph_with_route("Alpha", 1, &route_hops, &bridges)
+            .expect("subgraph");
+
+        assert_eq!(sg.center_id, 3000_0001);
+        assert!(!sg.truncated);
+        assert_eq!(sg.total_reachable, 3); // Alpha, Beta, LowGate within 1 hop
+        assert_eq!(sg.nodes.len(), 4); // + Isolated injected from route_hops
+        assert_eq!(sg.bridge_edges.len(), 1);
+        assert!(!sg.edges.is_empty());
+
+        let center = sg
+            .nodes
+            .iter()
+            .find(|n| n.system_id == sg.center_id)
+            .expect("center node present");
+        assert_eq!(center.x, 0.0);
+        assert_eq!(center.y, 0.0);
+        assert!(sg.nodes.iter().all(|n| n.x.is_finite() && n.y.is_finite()));
+    }
+
+    #[test]
+    fn route_edge_cost_matches_security_policies() {
+        assert_eq!(route_edge_cost(RouteMode::Shortest, -1.0, false), Some(1));
+        assert_eq!(route_edge_cost(RouteMode::PreferHighsec, 0.5, false), Some(1));
+        assert_eq!(route_edge_cost(RouteMode::PreferHighsec, 0.2, false), Some(25));
+        assert_eq!(route_edge_cost(RouteMode::PreferHighsec, 0.0, false), Some(60));
+        assert_eq!(route_edge_cost(RouteMode::AvoidLowNull, 0.2, false), None);
+        assert_eq!(route_edge_cost(RouteMode::AvoidLowNull, 0.2, true), Some(1));
     }
 }

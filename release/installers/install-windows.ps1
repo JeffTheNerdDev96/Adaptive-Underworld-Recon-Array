@@ -8,10 +8,10 @@
     and Windows Installed Apps (Add/Remove Programs) entry.
 
 .EXAMPLE
-    .\installers\install-windows.ps1
-    .\installers\install-windows.ps1 -DesktopShortcut
-    .\installers\install-windows.ps1 -SkipBuild
-    .\installers\install-windows.ps1 -Uninstall
+    .\release\installers\install-windows.ps1
+    .\release\installers\install-windows.ps1 -DesktopShortcut
+    .\release\installers\install-windows.ps1 -SkipBuild
+    .\release\installers\install-windows.ps1 -Uninstall
 #>
 [CmdletBinding()]
 param(
@@ -23,7 +23,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$RepoRoot   = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$RepoRoot   = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $CrateDir   = Join-Path $RepoRoot "Adaptive-Underworld-Recon-Array"
 $CargoToml  = Join-Path $CrateDir "Cargo.toml"
 $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\AURA-Standard"

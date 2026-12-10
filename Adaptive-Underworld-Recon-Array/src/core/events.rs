@@ -11,6 +11,7 @@
 
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 
+/// Cross-subsystem domain and UI coordination events published on [`EventBus`].
 #[derive(Debug, Clone)]
 pub enum AppEvent {
     PilotLocationChanged {
@@ -55,6 +56,7 @@ pub enum AppEvent {
     StatusMessage(String),
 }
 
+/// Bounded, lock-free MPSC event bus connecting tactical subsystems and the UI.
 pub struct EventBus {
     tx: Sender<AppEvent>,
     rx: Receiver<AppEvent>,
@@ -67,23 +69,27 @@ impl Default for EventBus {
 }
 
 impl EventBus {
+    /// Create a new bounded [`EventBus`] with capacity for 1,024 pending events.
     pub fn new() -> Self {
         let (tx, rx) = bounded(1024);
         Self { tx, rx }
     }
 
+    /// Publish an event without blocking; drops the event with a diagnostic log if full.
     pub fn publish(&self, event: AppEvent) {
         if let Err(TrySendError::Full(_)) = self.tx.try_send(event) {
             eprintln!("[AURA] EventBus overflow (capacity 1024): dropping event");
         }
     }
 
+    /// Drain all currently queued events into the caller-supplied buffer `out`.
     pub fn drain_into(&self, out: &mut Vec<AppEvent>) {
         while let Ok(ev) = self.rx.try_recv() {
             out.push(ev);
         }
     }
 
+    /// Drain and return all currently queued events as a new [`Vec`].
     pub fn drain(&self) -> Vec<AppEvent> {
         let mut events = Vec::new();
         self.drain_into(&mut events);

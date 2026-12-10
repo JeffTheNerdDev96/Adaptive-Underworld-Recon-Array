@@ -7,9 +7,12 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+//! Desktop entry point for the Adaptive Underworld Recon Array (A.U.R.A.) application.
+
 use aura_rust::core::{error_handler, paths, version};
 use aura_rust::ui::app::AuraApp;
 
+/// Load the embedded 64x64 RGBA application window icon generated at build time.
 fn load_app_icon() -> Option<egui::IconData> {
     let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/app_icon_64.rgba"));
     Some(egui::IconData {
@@ -19,6 +22,7 @@ fn load_app_icon() -> Option<egui::IconData> {
     })
 }
 
+/// Initialize crash logging, configure the native viewport, and launch `AuraApp`.
 fn main() -> eframe::Result<()> {
     // Install pure-Rust crash logger; run stale log cleanup asynchronously so cold boot never blocks on disk I/O.
     error_handler::install_panic_hook();

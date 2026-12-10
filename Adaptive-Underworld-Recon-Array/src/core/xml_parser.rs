@@ -26,6 +26,7 @@ pub const MAX_INCOMPLETE_STANZA_BYTES: usize = 256 * 1024;
 /// Maximum allowed XML element nesting depth.
 pub const MAX_XML_DEPTH: usize = 32;
 
+/// Errors returned by the streaming XML stanza framer and DOM parser.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum XmlError {
     /// Rejects `<!DOCTYPE` or `<!ENTITY` to prevent XXE / entity-expansion attacks.
@@ -91,6 +92,7 @@ impl XmlElement {
         out
     }
 
+    /// Recursively append this element's text and all descendant text into `out`.
     fn collect_all_text(&self, out: &mut String) {
         out.push_str(&self.text);
         for c in &self.children {
@@ -118,6 +120,7 @@ impl XmlElement {
         out
     }
 
+    /// Recursively append matching descendants in depth-first order into `out`.
     fn collect_descendants<'a>(&'a self, local: &str, out: &mut Vec<&'a XmlElement>) {
         for c in &self.children {
             if c.local_name() == local {
@@ -143,6 +146,25 @@ pub fn contains_forbidden_dtd(buf: &str) -> bool {
     false
 }
 
+/// Decode a single XML entity body (between `&` and `;`) into its Unicode character.
+fn decode_xml_entity(entity: &str) -> Option<char> {
+    match entity {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+            u32::from_str_radix(&entity[2..], 16)
+                .ok()
+                .and_then(char::from_u32)
+        }
+        _ if entity.starts_with('#') => entity[1..].parse::<u32>().ok().and_then(char::from_u32),
+        _ => None,
+    }
+}
+
+/// Unescape standard XML entities without allocating when no `&` is present.
 fn unescape_xml_cow(input: &str) -> Cow<'_, str> {
     if !input.contains('&') {
         return Cow::Borrowed(input);
@@ -152,27 +174,12 @@ fn unescape_xml_cow(input: &str) -> Cow<'_, str> {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after = &rest[amp + 1..];
-        if let Some(semi) = after.find(';') {
-            let ent = &after[..semi];
-            let decoded: Option<char> = match ent {
-                "amp" => Some('&'),
-                "lt" => Some('<'),
-                "gt" => Some('>'),
-                "quot" => Some('"'),
-                "apos" => Some('\''),
-                _ if ent.starts_with("#x") || ent.starts_with("#X") => {
-                    u32::from_str_radix(&ent[2..], 16)
-                        .ok()
-                        .and_then(char::from_u32)
-                }
-                _ if ent.starts_with('#') => ent[1..].parse::<u32>().ok().and_then(char::from_u32),
-                _ => None,
-            };
-            if let Some(ch) = decoded {
-                out.push(ch);
-                rest = &after[semi + 1..];
-                continue;
-            }
+        if let Some(semi) = after.find(';')
+            && let Some(ch) = decode_xml_entity(&after[..semi])
+        {
+            out.push(ch);
+            rest = &after[semi + 1..];
+            continue;
         }
         out.push('&');
         rest = after;
@@ -185,6 +192,274 @@ fn unescape_xml_cow(input: &str) -> Cow<'_, str> {
 /// and numeric character references (`&#NNN;`, `&#xHHH;`).
 pub fn unescape_xml(input: &str) -> String {
     unescape_xml_cow(input).into_owned()
+}
+
+/// Result of scanning forward for the closing `>` of an XML tag.
+enum TagEndScan {
+    /// Found the closing `>` at this byte index.
+    Found(usize),
+    /// Reached end of input while still inside a quoted attribute value.
+    UnterminatedQuote,
+    /// Reached end of input before encountering `>`.
+    UnterminatedTag,
+}
+
+/// Scan `bytes` from `start` for the closing `>` of a tag, ignoring `>` inside quotes.
+fn scan_tag_end(bytes: &[u8], start: usize) -> TagEndScan {
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return TagEndScan::Found(i);
+        }
+        i += 1;
+    }
+    if quote.is_some() {
+        TagEndScan::UnterminatedQuote
+    } else {
+        TagEndScan::UnterminatedTag
+    }
+}
+
+/// Single-step classification of a non-whitespace token in the stream preamble.
+enum PreambleStep {
+    /// Advance the cursor by the given byte count and keep skipping preamble tokens.
+    Advance(usize),
+    /// Emit a complete `</stream:stream>` stanza and advance by the given byte count.
+    StreamClose(String, usize),
+    /// Encountered an incomplete preamble token; stop scanning and wait for more bytes.
+    Incomplete,
+    /// Positioned at the start of a regular XML stanza.
+    Ready,
+}
+
+/// Outcome of advancing past leading whitespace, comments, PIs, and stream headers.
+enum PreambleOutcome {
+    /// Ready to scan a regular XML stanza starting at this byte offset.
+    Ready(usize),
+    /// Encountered a complete `</stream:stream>` tag and the byte offset immediately after it.
+    StreamClose(String, usize),
+    /// Buffer ends in whitespace or an incomplete preamble construct; safe to drain up to this offset.
+    Incomplete(usize),
+}
+
+/// Returns `true` if `rem` begins with a `<stream:stream` open-tag prefix.
+fn is_stream_open_tag(rem: &str) -> bool {
+    if !rem.starts_with("<stream:stream") {
+        return false;
+    }
+    let bytes = rem.as_bytes();
+    bytes.len() == 14
+        || bytes[14].is_ascii_whitespace()
+        || bytes[14] == b'>'
+        || bytes[14] == b'/'
+}
+
+/// Classify the leading non-whitespace token in `rem` for stream preamble skipping.
+fn classify_preamble_token(rem: &str) -> PreambleStep {
+    if rem.starts_with("<?") {
+        return match rem.find("?>") {
+            Some(end) => PreambleStep::Advance(end + 2),
+            None => PreambleStep::Incomplete,
+        };
+    }
+    if rem.starts_with("<!--") {
+        return match rem.find("-->") {
+            Some(end) => PreambleStep::Advance(end + 3),
+            None => PreambleStep::Incomplete,
+        };
+    }
+    if is_stream_open_tag(rem) {
+        return match scan_tag_end(rem.as_bytes(), 14) {
+            TagEndScan::Found(end_idx) => PreambleStep::Advance(end_idx + 1),
+            TagEndScan::UnterminatedQuote | TagEndScan::UnterminatedTag => PreambleStep::Incomplete,
+        };
+    }
+    if rem.starts_with("</stream:stream") {
+        return match rem.find('>') {
+            Some(end) => PreambleStep::StreamClose(rem[..=end].to_string(), end + 1),
+            None => PreambleStep::Incomplete,
+        };
+    }
+    if !rem.starts_with('<') {
+        return match rem.find('<') {
+            Some(lt) => PreambleStep::Advance(lt),
+            None => PreambleStep::Advance(rem.len()),
+        };
+    }
+    PreambleStep::Ready
+}
+
+/// Advance `cursor` past leading whitespace, PIs, comments, and `<stream:stream>` open tags.
+fn skip_stream_preamble(buf: &str, mut cursor: usize) -> PreambleOutcome {
+    loop {
+        let rem = &buf[cursor..];
+        let trimmed = rem.trim_start();
+        cursor += rem.len() - trimmed.len();
+        let rem = &buf[cursor..];
+        if rem.is_empty() {
+            return PreambleOutcome::Incomplete(cursor);
+        }
+        match classify_preamble_token(rem) {
+            PreambleStep::Advance(delta) => cursor += delta,
+            PreambleStep::StreamClose(stanza, delta) => {
+                return PreambleOutcome::StreamClose(stanza, cursor + delta);
+            }
+            PreambleStep::Incomplete => return PreambleOutcome::Incomplete(cursor),
+            PreambleStep::Ready => return PreambleOutcome::Ready(cursor),
+        }
+    }
+}
+
+/// Result of checking for a verbatim `<![CDATA[...]]>` or `<!--...-->` block.
+enum VerbatimSkip {
+    /// Input does not begin with a CDATA section or XML comment.
+    NotVerbatim,
+    /// Skipped a complete verbatim block of the given byte length.
+    Skipped(usize),
+    /// Verbatim block is incomplete and awaits more bytes.
+    Incomplete,
+}
+
+/// Skip a `<![CDATA[...]]>` or `<!--...-->` block at the start of `rest` if present.
+fn try_skip_verbatim_block(rest: &str) -> VerbatimSkip {
+    if let Some(after) = rest.strip_prefix("<![CDATA[") {
+        return match after.find("]]>") {
+            Some(rel) => VerbatimSkip::Skipped(9 + rel + 3),
+            None => VerbatimSkip::Incomplete,
+        };
+    }
+    if let Some(after) = rest.strip_prefix("<!--") {
+        return match after.find("-->") {
+            Some(rel) => VerbatimSkip::Skipped(4 + rel + 3),
+            None => VerbatimSkip::Incomplete,
+        };
+    }
+    VerbatimSkip::NotVerbatim
+}
+
+/// Mutable depth-tracking state while scanning a single top-level stanza.
+struct StanzaDepthState {
+    /// Current element nesting depth.
+    depth: usize,
+    /// Whether the opening tag of the top-level stanza has been seen.
+    started: bool,
+    /// Byte offset where the current stanza begins (or safe discard boundary).
+    stanza_start: usize,
+}
+
+impl StanzaDepthState {
+    /// Update nesting depth for one tag token; returns `Ok(true)` if the top-level stanza closed.
+    fn apply_tag(
+        &mut self,
+        trimmed_tag: &str,
+        tag_start: usize,
+        after_tag: usize,
+    ) -> Result<bool, XmlError> {
+        if trimmed_tag.starts_with('?') || trimmed_tag.starts_with('!') {
+            return Ok(false);
+        }
+        let is_closing = trimmed_tag.starts_with('/');
+        let is_self_closing = !is_closing && trimmed_tag.ends_with('/');
+        if is_closing {
+            if !self.started || self.depth == 0 {
+                // Discard stray depth-0 closing tags `</foo>` cleanly instead of stalling framing.
+                self.stanza_start = after_tag;
+                return Ok(false);
+            }
+            self.depth -= 1;
+        } else {
+            if !self.started {
+                self.stanza_start = tag_start;
+                self.started = true;
+            }
+            if !is_self_closing {
+                self.depth += 1;
+                if self.depth > MAX_XML_DEPTH {
+                    return Err(XmlError::DepthExceeded);
+                }
+            }
+        }
+        Ok(self.started && self.depth == 0)
+    }
+}
+
+/// Outcome of scanning `buf` for one complete top-level XML stanza.
+enum StanzaScanOutcome {
+    /// Found a complete stanza spanning `start..=end_inclusive`.
+    Complete {
+        /// Byte index of the opening `<`.
+        start: usize,
+        /// Byte index of the closing `>`.
+        end_inclusive: usize,
+    },
+    /// Stanza is incomplete; bytes before `discard_until` can be drained safely.
+    Incomplete {
+        /// Byte offset safe to drain from the front of the buffer.
+        discard_until: usize,
+    },
+}
+
+/// Scan `buf` starting at `start` for one complete depth-balanced top-level XML stanza.
+fn scan_one_stanza(buf: &str, start: usize) -> Result<StanzaScanOutcome, XmlError> {
+    let bytes = buf.as_bytes();
+    let len = bytes.len();
+    let mut i = start;
+    let mut state = StanzaDepthState {
+        depth: 0,
+        started: false,
+        stanza_start: start,
+    };
+
+    while i < len {
+        let Some(rel_lt) = buf[i..].find('<') else {
+            break;
+        };
+        i += rel_lt;
+        match try_skip_verbatim_block(&buf[i..]) {
+            VerbatimSkip::Skipped(delta) => {
+                i += delta;
+                continue;
+            }
+            VerbatimSkip::Incomplete => break,
+            VerbatimSkip::NotVerbatim => {}
+        }
+        let tag_start = i;
+        let TagEndScan::Found(end_idx) = scan_tag_end(bytes, tag_start + 1) else {
+            break;
+        };
+        i = end_idx + 1;
+        let trimmed_tag = buf[tag_start + 1..end_idx].trim();
+        if state.apply_tag(trimmed_tag, tag_start, i)? {
+            return Ok(StanzaScanOutcome::Complete {
+                start: state.stanza_start,
+                end_inclusive: end_idx,
+            });
+        }
+    }
+
+    Ok(StanzaScanOutcome::Incomplete {
+        discard_until: state.stanza_start,
+    })
+}
+
+/// Drain consumed prefix bytes and enforce `MAX_INCOMPLETE_STANZA_BYTES` on the remainder.
+fn finalize_incomplete_buffer(buf: &mut String, drain_to: usize) -> Result<(), XmlError> {
+    if drain_to > 0 {
+        buf.drain(..drain_to);
+    }
+    if buf.len() > MAX_INCOMPLETE_STANZA_BYTES {
+        buf.clear();
+        return Err(XmlError::StanzaTooLarge);
+    }
+    Ok(())
 }
 
 /// Extract the next complete top-level XML stanza (`<message>`, `<presence>`, `<iq>`,
@@ -201,208 +476,36 @@ pub fn extract_next_stanza(buf: &mut String) -> Result<Option<String>, XmlError>
         return Err(XmlError::StanzaTooLarge);
     }
 
-    // Track cursor offset while skipping leading whitespace, PIs, comments, and `<stream:stream ...>`
-    let mut cursor = 0usize;
-    loop {
-        let rem = &buf[cursor..];
-        let trimmed = rem.trim_start();
-        cursor += rem.len() - trimmed.len();
-        let rem = &buf[cursor..];
-        if rem.is_empty() {
-            if cursor > 0 {
-                buf.drain(..cursor);
-            }
+    let cursor = match skip_stream_preamble(buf, 0) {
+        PreambleOutcome::Incomplete(drain_to) => {
+            finalize_incomplete_buffer(buf, drain_to)?;
             return Ok(None);
         }
-        if rem.starts_with("<?") {
-            if let Some(end) = rem.find("?>") {
-                cursor += end + 2;
-                continue;
-            }
-            if cursor > 0 {
-                buf.drain(..cursor);
-            }
-            if buf.len() > MAX_INCOMPLETE_STANZA_BYTES {
-                buf.clear();
-                return Err(XmlError::StanzaTooLarge);
-            }
-            return Ok(None);
-        }
-        if rem.starts_with("<!--") {
-            if let Some(end) = rem.find("-->") {
-                cursor += end + 3;
-                continue;
-            }
-            if cursor > 0 {
-                buf.drain(..cursor);
-            }
-            if buf.len() > MAX_INCOMPLETE_STANZA_BYTES {
-                buf.clear();
-                return Err(XmlError::StanzaTooLarge);
-            }
-            return Ok(None);
-        }
-        if rem.starts_with("<stream:stream") {
-            let bytes = rem.as_bytes();
-            let is_stream_tag = bytes.len() == 14
-                || bytes[14].is_ascii_whitespace()
-                || bytes[14] == b'>'
-                || bytes[14] == b'/';
-            if is_stream_tag {
-                let mut idx = 14usize;
-                let mut quote: Option<u8> = None;
-                let mut end = None;
-                while idx < bytes.len() {
-                    let b = bytes[idx];
-                    if let Some(q) = quote {
-                        if b == q {
-                            quote = None;
-                        }
-                    } else if b == b'"' || b == b'\'' {
-                        quote = Some(b);
-                    } else if b == b'>' {
-                        end = Some(idx);
-                        break;
-                    }
-                    idx += 1;
-                }
-                if let Some(end_idx) = end {
-                    cursor += end_idx + 1;
-                    continue;
-                }
-                if cursor > 0 {
-                    buf.drain(..cursor);
-                }
-                if buf.len() > MAX_INCOMPLETE_STANZA_BYTES {
-                    buf.clear();
-                    return Err(XmlError::StanzaTooLarge);
-                }
-                return Ok(None);
-            }
-        }
-        if rem.starts_with("</stream:stream") {
-            if let Some(end) = rem.find('>') {
-                let stanza = rem[..=end].to_string();
-                buf.drain(..cursor + end + 1);
-                return Ok(Some(stanza));
-            }
-            if cursor > 0 {
-                buf.drain(..cursor);
-            }
-            if buf.len() > MAX_INCOMPLETE_STANZA_BYTES {
-                buf.clear();
-                return Err(XmlError::StanzaTooLarge);
-            }
-            return Ok(None);
-        }
-        if !rem.starts_with('<') {
-            if let Some(lt) = rem.find('<') {
-                cursor += lt;
-                continue;
-            }
-            buf.clear();
-            return Ok(None);
-        }
-        break;
-    }
-
-    // Walk tag tokens tracking depth, respecting quotes, comments, and CDATA
-    let bytes = buf.as_bytes();
-    let len = bytes.len();
-    let mut i = cursor;
-    let mut depth = 0usize;
-    let mut started = false;
-    let mut stanza_start = cursor;
-
-    while i < len {
-        if bytes[i] != b'<' {
-            i += 1;
-            continue;
-        }
-        // Skip CDATA blocks verbatim
-        if buf[i..].starts_with("<![CDATA[") {
-            if let Some(rel) = buf[i + 9..].find("]]>") {
-                i += 9 + rel + 3;
-                continue;
-            }
-            break; // Incomplete CDATA
-        }
-        // Skip XML comments
-        if buf[i..].starts_with("<!--") {
-            if let Some(rel) = buf[i + 4..].find("-->") {
-                i += 4 + rel + 3;
-                continue;
-            }
-            break; // Incomplete comment
-        }
-        // Scan to matching '>' respecting quoted attribute values
-        let tag_start = i;
-        i += 1;
-        let mut quote: Option<u8> = None;
-        let mut tag_end: Option<usize> = None;
-        while i < len {
-            let b = bytes[i];
-            if let Some(q) = quote {
-                if b == q {
-                    quote = None;
-                }
-            } else if b == b'"' || b == b'\'' {
-                quote = Some(b);
-            } else if b == b'>' {
-                tag_end = Some(i);
-                i += 1;
-                break;
-            }
-            i += 1;
-        }
-        let Some(end_idx) = tag_end else {
-            break; // Incomplete tag
-        };
-        let tag_slice = &buf[tag_start + 1..end_idx];
-        let trimmed_tag = tag_slice.trim();
-        if trimmed_tag.starts_with('?') || trimmed_tag.starts_with('!') {
-            continue;
-        }
-        let is_closing = trimmed_tag.starts_with('/');
-        let is_self_closing = !is_closing && trimmed_tag.ends_with('/');
-
-        if is_closing {
-            if !started || depth == 0 {
-                // Discard stray depth-0 closing tags `</foo>` cleanly instead of stalling framing.
-                stanza_start = i;
-                continue;
-            }
-            depth -= 1;
-        } else {
-            if !started {
-                stanza_start = tag_start;
-                started = true;
-            }
-            if !is_self_closing {
-                depth += 1;
-                if depth > MAX_XML_DEPTH {
-                    buf.clear();
-                    return Err(XmlError::DepthExceeded);
-                }
-            }
-        }
-
-        if started && depth == 0 {
-            let stanza = buf[stanza_start..=end_idx].to_string();
-            buf.drain(..=end_idx);
+        PreambleOutcome::StreamClose(stanza, next_cursor) => {
+            buf.drain(..next_cursor);
             return Ok(Some(stanza));
         }
-    }
+        PreambleOutcome::Ready(cursor) => cursor,
+    };
 
-    if stanza_start > 0 {
-        buf.drain(..stanza_start);
+    match scan_one_stanza(buf, cursor) {
+        Ok(StanzaScanOutcome::Complete {
+            start,
+            end_inclusive,
+        }) => {
+            let stanza = buf[start..=end_inclusive].to_string();
+            buf.drain(..=end_inclusive);
+            Ok(Some(stanza))
+        }
+        Ok(StanzaScanOutcome::Incomplete { discard_until }) => {
+            finalize_incomplete_buffer(buf, discard_until)?;
+            Ok(None)
+        }
+        Err(err) => {
+            buf.clear();
+            Err(err)
+        }
     }
-    if buf.len() > MAX_INCOMPLETE_STANZA_BYTES {
-        buf.clear();
-        return Err(XmlError::StanzaTooLarge);
-    }
-
-    Ok(None)
 }
 
 /// Extract all complete top-level XML stanzas currently buffered in `buf` in a single
@@ -416,174 +519,200 @@ pub fn extract_all_stanzas(buf: &mut String) -> Result<Vec<String>, XmlError> {
     let mut cursor = 0usize;
 
     loop {
-        // Skip leading whitespace, PIs, comments, and `<stream:stream ...>` open tags.
-        let mut hit_eof = false;
-        loop {
-            let rem = &buf[cursor..];
-            let trimmed = rem.trim_start();
-            cursor += rem.len() - trimmed.len();
-            let rem = &buf[cursor..];
-            if rem.is_empty() {
-                hit_eof = true;
+        let start = match skip_stream_preamble(buf, cursor) {
+            PreambleOutcome::Incomplete(drain_to) => {
+                cursor = drain_to;
                 break;
             }
-            if rem.starts_with("<?") {
-                if let Some(end) = rem.find("?>") {
-                    cursor += end + 2;
-                    continue;
-                }
-                hit_eof = true;
-                break;
-            }
-            if rem.starts_with("<!--") {
-                if let Some(end) = rem.find("-->") {
-                    cursor += end + 3;
-                    continue;
-                }
-                hit_eof = true;
-                break;
-            }
-            if rem.starts_with("<stream:stream") {
-                let bytes = rem.as_bytes();
-                let mut idx = 14usize;
-                let mut quote: Option<u8> = None;
-                let mut end = None;
-                while idx < bytes.len() {
-                    let b = bytes[idx];
-                    if let Some(q) = quote {
-                        if b == q {
-                            quote = None;
-                        }
-                    } else if b == b'"' || b == b'\'' {
-                        quote = Some(b);
-                    } else if b == b'>' {
-                        end = Some(idx);
-                        break;
-                    }
-                    idx += 1;
-                }
-                if let Some(end_idx) = end {
-                    cursor += end_idx + 1;
-                    continue;
-                }
-                hit_eof = true;
-                break;
-            }
-            if rem.starts_with("</stream:stream") {
-                if let Some(end) = rem.find('>') {
-                    out.push(rem[..=end].to_string());
-                    cursor += end + 1;
-                    continue;
-                }
-                hit_eof = true;
-                break;
-            }
-            break;
-        }
-        if hit_eof {
-            break;
-        }
-
-        // Depth-counted scan for one complete top-level stanza starting at `cursor`.
-        let bytes = buf.as_bytes();
-        let len = bytes.len();
-        let mut i = cursor;
-        let mut depth = 0usize;
-        let mut started = false;
-        let mut stanza_start = cursor;
-        let mut found_end: Option<usize> = None;
-
-        while i < len {
-            let Some(rel_lt) = buf[i..].find('<') else {
-                break;
-            };
-            i += rel_lt;
-            if buf[i..].starts_with("<![CDATA[") {
-                if let Some(rel_end) = buf[i + 9..].find("]]>") {
-                    i = i + 9 + rel_end + 3;
-                    continue;
-                }
-                break;
-            }
-            if buf[i..].starts_with("<!--") {
-                if let Some(rel_end) = buf[i + 4..].find("-->") {
-                    i = i + 4 + rel_end + 3;
-                    continue;
-                }
-                break;
-            }
-            let tag_start = i;
-            i += 1;
-            let mut quote: Option<u8> = None;
-            let mut tag_end: Option<usize> = None;
-            while i < len {
-                let b = bytes[i];
-                if let Some(q) = quote {
-                    if b == q {
-                        quote = None;
-                    }
-                } else if b == b'"' || b == b'\'' {
-                    quote = Some(b);
-                } else if b == b'>' {
-                    tag_end = Some(i);
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            let Some(end_idx) = tag_end else {
-                break;
-            };
-            let trimmed_tag = buf[tag_start + 1..end_idx].trim();
-            if trimmed_tag.starts_with('?') || trimmed_tag.starts_with('!') {
+            PreambleOutcome::StreamClose(stanza, next_cursor) => {
+                out.push(stanza);
+                cursor = next_cursor;
                 continue;
             }
-            let is_closing = trimmed_tag.starts_with('/');
-            let is_self_closing = !is_closing && trimmed_tag.ends_with('/');
+            PreambleOutcome::Ready(start) => start,
+        };
 
-            if is_closing {
-                if !started || depth == 0 {
-                    stanza_start = i;
-                    continue;
-                }
-                depth -= 1;
-            } else {
-                if !started {
-                    stanza_start = tag_start;
-                    started = true;
-                }
-                if !is_self_closing {
-                    depth += 1;
-                    if depth > MAX_XML_DEPTH {
-                        buf.clear();
-                        return Err(XmlError::DepthExceeded);
-                    }
-                }
+        match scan_one_stanza(buf, start) {
+            Ok(StanzaScanOutcome::Complete {
+                start: stanza_start,
+                end_inclusive,
+            }) => {
+                out.push(buf[stanza_start..=end_inclusive].to_string());
+                cursor = end_inclusive + 1;
             }
-
-            if started && depth == 0 {
-                out.push(buf[stanza_start..=end_idx].to_string());
-                found_end = Some(end_idx + 1);
+            Ok(StanzaScanOutcome::Incomplete { discard_until }) => {
+                cursor = discard_until;
                 break;
             }
-        }
-
-        if let Some(next_cursor) = found_end {
-            cursor = next_cursor;
-        } else {
-            cursor = stanza_start;
-            break;
+            Err(err) => {
+                buf.clear();
+                return Err(err);
+            }
         }
     }
 
-    if cursor > 0 {
-        buf.drain(..cursor);
-    }
-    if buf.len() > MAX_INCOMPLETE_STANZA_BYTES {
-        buf.clear();
-        return Err(XmlError::StanzaTooLarge);
-    }
+    finalize_incomplete_buffer(buf, cursor)?;
     Ok(out)
+}
+
+/// Incremental stack-based builder for constructing an `XmlElement` DOM tree.
+struct DomBuilder {
+    /// Open ancestor elements from root to current parent.
+    stack: Vec<XmlElement>,
+    /// Completed root element once closed.
+    root: Option<XmlElement>,
+}
+
+impl DomBuilder {
+    /// Create an empty DOM builder.
+    fn new() -> Self {
+        Self {
+            stack: Vec::new(),
+            root: None,
+        }
+    }
+
+    /// Append raw (already literal, e.g. CDATA) text to the current open element.
+    fn push_raw_text(&mut self, text: &str) {
+        if let Some(top) = self.stack.last_mut() {
+            top.text.push_str(text);
+        }
+    }
+
+    /// Append entity-unescaped text to the current open element.
+    fn push_escaped_text(&mut self, chunk: &str) {
+        if !chunk.is_empty()
+            && let Some(top) = self.stack.last_mut()
+        {
+            top.text.push_str(&unescape_xml_cow(chunk));
+        }
+    }
+
+    /// Attach a completed element to its parent, or set it as the single document root.
+    fn attach_completed(&mut self, elem: XmlElement) -> Result<(), XmlError> {
+        if let Some(parent) = self.stack.last_mut() {
+            parent.children.push(elem);
+            return Ok(());
+        }
+        if self.root.is_some() {
+            return Err(XmlError::Malformed("Multiple root elements".into()));
+        }
+        self.root = Some(elem);
+        Ok(())
+    }
+
+    /// Close the top open element, validating that `close_name` matches.
+    fn close_element(&mut self, close_name: &str) -> Result<(), XmlError> {
+        let expected = close_name.trim();
+        let finished = self
+            .stack
+            .pop()
+            .ok_or_else(|| XmlError::Malformed(format!("Unexpected </{}>", expected)))?;
+        if expected != finished.name {
+            return Err(XmlError::Malformed(format!(
+                "Mismatched closing tag </{}> for <{}>",
+                expected, finished.name
+            )));
+        }
+        self.attach_completed(finished)
+    }
+
+    /// Open a new element (or immediately attach a self-closing element).
+    fn open_element(&mut self, inner: &str) -> Result<(), XmlError> {
+        if self.stack.is_empty() && self.root.is_some() {
+            return Err(XmlError::Malformed("Multiple root elements".into()));
+        }
+        let self_closing = inner.ends_with('/');
+        let body = if self_closing {
+            inner[..inner.len() - 1].trim()
+        } else {
+            inner
+        };
+        let (name, attrs) = parse_tag_head(body)?;
+        let elem = XmlElement {
+            name,
+            attrs,
+            text: String::new(),
+            children: Vec::new(),
+        };
+        if self_closing {
+            self.attach_completed(elem)
+        } else {
+            if self.stack.len() >= MAX_XML_DEPTH {
+                return Err(XmlError::DepthExceeded);
+            }
+            self.stack.push(elem);
+            Ok(())
+        }
+    }
+
+    /// Finalize parsing and return the single root `XmlElement`.
+    fn finish(self) -> Result<XmlElement, XmlError> {
+        if !self.stack.is_empty() {
+            return Err(XmlError::Malformed("Unclosed XML element".into()));
+        }
+        self.root
+            .ok_or_else(|| XmlError::Malformed("No root element found".into()))
+    }
+}
+
+/// Handle `<![CDATA[...]]>`, `<!--...-->`, or `<?...?>` at `pos`, returning the next byte index.
+fn try_parse_special_markup(
+    xml: &str,
+    pos: usize,
+    builder: &mut DomBuilder,
+) -> Result<Option<usize>, XmlError> {
+    let rest = &xml[pos..];
+    if let Some(after) = rest.strip_prefix("<![CDATA[") {
+        let end = after
+            .find("]]>")
+            .ok_or_else(|| XmlError::Malformed("Unterminated CDATA".into()))?;
+        builder.push_raw_text(&after[..end]);
+        return Ok(Some(pos + 9 + end + 3));
+    }
+    if let Some(after) = rest.strip_prefix("<!--") {
+        let end = after
+            .find("-->")
+            .ok_or_else(|| XmlError::Malformed("Unterminated comment".into()))?;
+        return Ok(Some(pos + 4 + end + 3));
+    }
+    if let Some(after) = rest.strip_prefix("<?") {
+        let end = after
+            .find("?>")
+            .ok_or_else(|| XmlError::Malformed("Unterminated PI".into()))?;
+        return Ok(Some(pos + 2 + end + 2));
+    }
+    Ok(None)
+}
+
+/// Parse one `<...>` markup construct starting at `pos` and return the next byte index.
+fn parse_markup_node(
+    xml: &str,
+    pos: usize,
+    builder: &mut DomBuilder,
+) -> Result<usize, XmlError> {
+    if let Some(next_pos) = try_parse_special_markup(xml, pos, builder)? {
+        return Ok(next_pos);
+    }
+    let tag_start = pos + 1;
+    let end_idx = match scan_tag_end(xml.as_bytes(), tag_start) {
+        TagEndScan::Found(idx) => idx,
+        TagEndScan::UnterminatedQuote => {
+            return Err(XmlError::Malformed("Unterminated attribute quote".into()));
+        }
+        TagEndScan::UnterminatedTag => {
+            return Err(XmlError::Malformed("Unterminated tag".into()));
+        }
+    };
+    let inner = xml[tag_start..end_idx].trim();
+    if !inner.is_empty() {
+        if let Some(close_name) = inner.strip_prefix('/') {
+            builder.close_element(close_name)?;
+        } else {
+            builder.open_element(inner)?;
+        }
+    }
+    Ok(end_idx + 1)
 }
 
 /// Parse a single complete XML element string into an `XmlElement` DOM tree.
@@ -594,136 +723,58 @@ pub fn parse_xml_element(xml: &str) -> Result<XmlElement, XmlError> {
     let bytes = xml.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
-    let mut stack: Vec<XmlElement> = Vec::new();
-    let mut root: Option<XmlElement> = None;
+    let mut builder = DomBuilder::new();
 
     while i < len {
         if bytes[i] == b'<' {
-            // CDATA
-            if xml[i..].starts_with("<![CDATA[") {
-                let end = xml[i + 9..]
-                    .find("]]>")
-                    .ok_or_else(|| XmlError::Malformed("Unterminated CDATA".into()))?;
-                if let Some(top) = stack.last_mut() {
-                    top.text.push_str(&xml[i + 9..i + 9 + end]);
-                }
-                i += 9 + end + 3;
-                continue;
-            }
-            // Comment
-            if xml[i..].starts_with("<!--") {
-                let end = xml[i + 4..]
-                    .find("-->")
-                    .ok_or_else(|| XmlError::Malformed("Unterminated comment".into()))?;
-                i += 4 + end + 3;
-                continue;
-            }
-            // Processing instruction
-            if xml[i..].starts_with("<?") {
-                let end = xml[i + 2..]
-                    .find("?>")
-                    .ok_or_else(|| XmlError::Malformed("Unterminated PI".into()))?;
-                i += 2 + end + 2;
-                continue;
-            }
-
-            let tag_start = i + 1;
-            i += 1;
-            let mut quote: Option<u8> = None;
-            let mut tag_end = None;
-            while i < len {
-                let b = bytes[i];
-                if let Some(q) = quote {
-                    if b == q {
-                        quote = None;
-                    }
-                } else if b == b'"' || b == b'\'' {
-                    quote = Some(b);
-                } else if b == b'>' {
-                    tag_end = Some(i);
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            if quote.is_some() {
-                return Err(XmlError::Malformed("Unterminated attribute quote".into()));
-            }
-            let end_idx = tag_end.ok_or_else(|| XmlError::Malformed("Unterminated tag".into()))?;
-            let inner = xml[tag_start..end_idx].trim();
-            if inner.is_empty() {
-                continue;
-            }
-            if let Some(close_name) = inner.strip_prefix('/') {
-                let expected = close_name.trim();
-                let finished = stack
-                    .pop()
-                    .ok_or_else(|| XmlError::Malformed(format!("Unexpected </{}>", expected)))?;
-                if expected != finished.name {
-                    return Err(XmlError::Malformed(format!(
-                        "Mismatched closing tag </{}> for <{}>",
-                        expected, finished.name
-                    )));
-                }
-                if let Some(parent) = stack.last_mut() {
-                    parent.children.push(finished);
-                } else {
-                    if root.is_some() {
-                        return Err(XmlError::Malformed("Multiple root elements".into()));
-                    }
-                    root = Some(finished);
-                }
-            } else {
-                if stack.is_empty() && root.is_some() {
-                    return Err(XmlError::Malformed("Multiple root elements".into()));
-                }
-                let self_closing = inner.ends_with('/');
-                let body = if self_closing {
-                    inner[..inner.len() - 1].trim()
-                } else {
-                    inner
-                };
-                let (name, attrs) = parse_tag_head(body)?;
-                let elem = XmlElement {
-                    name,
-                    attrs,
-                    text: String::new(),
-                    children: Vec::new(),
-                };
-                if self_closing {
-                    if let Some(parent) = stack.last_mut() {
-                        parent.children.push(elem);
-                    } else {
-                        root = Some(elem);
-                    }
-                } else {
-                    if stack.len() >= MAX_XML_DEPTH {
-                        return Err(XmlError::DepthExceeded);
-                    }
-                    stack.push(elem);
-                }
-            }
+            i = parse_markup_node(xml, i, &mut builder)?;
         } else {
             let text_start = i;
             while i < len && bytes[i] != b'<' {
                 i += 1;
             }
-            if let Some(top) = stack.last_mut() {
-                let chunk = &xml[text_start..i];
-                if !chunk.is_empty() {
-                    top.text.push_str(&unescape_xml_cow(chunk));
-                }
-            }
+            builder.push_escaped_text(&xml[text_start..i]);
         }
     }
 
-    if !stack.is_empty() {
-        return Err(XmlError::Malformed("Unclosed XML element".into()));
-    }
-
-    root.ok_or_else(|| XmlError::Malformed("No root element found".into()))
+    builder.finish()
 }
 
+/// Advance `i` past any ASCII whitespace bytes in `bytes`.
+fn skip_ascii_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+/// Parse a single- or double-quoted attribute value starting at `*i` and advance `*i` past it.
+fn parse_quoted_attr_value(head: &str, i: &mut usize) -> Result<String, XmlError> {
+    let bytes = head.as_bytes();
+    let len = bytes.len();
+    if *i >= len {
+        return Err(XmlError::Malformed("Missing attribute value".into()));
+    }
+    let quote = bytes[*i];
+    if quote != b'"' && quote != b'\'' {
+        return Err(XmlError::Malformed(
+            "Expected quoted attribute value".into(),
+        ));
+    }
+    *i += 1;
+    let val_start = *i;
+    while *i < len && bytes[*i] != quote {
+        *i += 1;
+    }
+    if *i >= len {
+        return Err(XmlError::Malformed("Unterminated attribute quote".into()));
+    }
+    let val = unescape_xml_cow(&head[val_start..*i]).into_owned();
+    *i += 1; // skip closing quote
+    Ok(val)
+}
+
+/// Parse an opening tag's name and `key="value"` attributes from its inner slice.
 fn parse_tag_head(head: &str) -> Result<(String, BTreeMap<String, String>), XmlError> {
     let bytes = head.as_bytes();
     let len = bytes.len();
@@ -737,9 +788,7 @@ fn parse_tag_head(head: &str) -> Result<(String, BTreeMap<String, String>), XmlE
     }
     let mut attrs = BTreeMap::new();
     while i < len {
-        while i < len && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
+        i = skip_ascii_ws(bytes, i);
         if i >= len {
             break;
         }
@@ -748,37 +797,153 @@ fn parse_tag_head(head: &str) -> Result<(String, BTreeMap<String, String>), XmlE
             i += 1;
         }
         let key = head[k_start..i].to_string();
-        while i < len && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
+        i = skip_ascii_ws(bytes, i);
         if i >= len || bytes[i] != b'=' {
             continue;
         }
-        i += 1; // skip '='
-        while i < len && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= len {
-            return Err(XmlError::Malformed("Missing attribute value".into()));
-        }
-        let q = bytes[i];
-        if q == b'"' || q == b'\'' {
-            i += 1;
-            let v_start = i;
-            while i < len && bytes[i] != q {
-                i += 1;
-            }
-            if i >= len {
-                return Err(XmlError::Malformed("Unterminated attribute quote".into()));
-            }
-            let val = unescape_xml_cow(&head[v_start..i]).into_owned();
-            i += 1; // skip closing quote
-            attrs.insert(key, val);
-        } else {
-            return Err(XmlError::Malformed(
-                "Expected quoted attribute value".into(),
-            ));
-        }
+        i = skip_ascii_ws(bytes, i + 1);
+        let val = parse_quoted_attr_value(head, &mut i)?;
+        attrs.insert(key, val);
     }
     Ok((name, attrs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unescape_xml_handles_named_numeric_and_invalid_entities() {
+        assert_eq!(unescape_xml("plain text"), "plain text");
+        assert_eq!(
+            unescape_xml("&lt;tag attr=&quot;a&apos;b&quot;&gt;1 &amp; 2&lt;/tag&gt;"),
+            "<tag attr=\"a'b\">1 & 2</tag>"
+        );
+        assert_eq!(unescape_xml("&#65;&#x42;&#X43;"), "ABC");
+        assert_eq!(unescape_xml("&unknown; &amp &#x110000;"), "&unknown; &amp &#x110000;");
+    }
+
+    #[test]
+    fn contains_forbidden_dtd_detects_case_insensitive_doctype_and_entity() {
+        assert!(contains_forbidden_dtd("<!DOCTYPE foo [<!ENTITY x 'y'>]>"));
+        assert!(contains_forbidden_dtd("  <!doctype html>"));
+        assert!(contains_forbidden_dtd("<!entity lol 'lol'>"));
+        assert!(!contains_forbidden_dtd("<!-- safe --><msg><![CDATA[ok]]></msg>"));
+    }
+
+    #[test]
+    fn extract_next_stanza_skips_preamble_and_handles_nested_and_partial() {
+        let mut buf = String::from(
+            "  <?xml version='1.0'?><!-- hi --><stream:stream from='srv' attr='a>b'>\
+             <message id='1'><forwarded><message id='2'>inner</message></forwarded></message>\
+             <iq id='3'/><incomplete",
+        );
+
+        let first = extract_next_stanza(&mut buf).expect("first stanza");
+        assert_eq!(
+            first.as_deref(),
+            Some("<message id='1'><forwarded><message id='2'>inner</message></forwarded></message>")
+        );
+
+        let second = extract_next_stanza(&mut buf).expect("second stanza");
+        assert_eq!(second.as_deref(), Some("<iq id='3'/>"));
+
+        let third = extract_next_stanza(&mut buf).expect("incomplete stanza");
+        assert_eq!(third, None);
+        assert_eq!(buf, "<incomplete");
+    }
+
+    #[test]
+    fn extract_next_stanza_handles_stream_close_and_stray_closing_tag() {
+        let mut buf = String::from("</stray><ping/></stream:stream>");
+        assert_eq!(
+            extract_next_stanza(&mut buf).expect("ping"),
+            Some("<ping/>".to_string())
+        );
+        assert_eq!(
+            extract_next_stanza(&mut buf).expect("stream close"),
+            Some("</stream:stream>".to_string())
+        );
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn extract_all_stanzas_drains_complete_and_preserves_incomplete_tail() {
+        let mut buf = String::from(
+            "<?xml version='1.0'?><stream:stream>\
+             <a/><b attr='x>y'><![CDATA[</b>]]><!-- </b> --></b>\
+             </stream:stream><partial>",
+        );
+        let stanzas = extract_all_stanzas(&mut buf).expect("all stanzas");
+        assert_eq!(
+            stanzas,
+            vec![
+                "<a/>".to_string(),
+                "<b attr='x>y'><![CDATA[</b>]]><!-- </b> --></b>".to_string(),
+                "</stream:stream>".to_string(),
+            ]
+        );
+        assert_eq!(buf, "<partial>");
+    }
+
+    #[test]
+    fn extract_stanzas_enforce_security_limits() {
+        let mut dtd_buf = String::from("<!DOCTYPE foo><a/>");
+        assert_eq!(extract_next_stanza(&mut dtd_buf), Err(XmlError::ForbiddenDtd));
+        assert!(dtd_buf.is_empty());
+
+        let mut deep_buf = format!(
+            "{}{}",
+            "<a>".repeat(MAX_XML_DEPTH + 1),
+            "</a>".repeat(MAX_XML_DEPTH + 1)
+        );
+        assert_eq!(extract_all_stanzas(&mut deep_buf), Err(XmlError::DepthExceeded));
+        assert!(deep_buf.is_empty());
+
+        let mut large_buf = format!("<a {}", "x".repeat(MAX_INCOMPLETE_STANZA_BYTES + 1));
+        assert_eq!(extract_next_stanza(&mut large_buf), Err(XmlError::StanzaTooLarge));
+        assert!(large_buf.is_empty());
+    }
+
+    #[test]
+    fn parse_xml_element_builds_dom_and_query_helpers() {
+        let xml = r#"<stream:features xmlns:stream="http://etherx.jabber.org/streams">
+            <!-- comment -->
+            <mechanisms xmlns='urn:ietf:params:xml:ns:xmpp-sasl'>
+                <mechanism>PLAIN &amp; <![CDATA[<RAW>]]></mechanism>
+                <mechanism>SCRAM-SHA-1</mechanism>
+            </mechanisms>
+            <bind/>
+        </stream:features>"#;
+
+        let root = parse_xml_element(xml).expect("valid xml");
+        assert_eq!(root.local_name(), "features");
+        assert_eq!(
+            root.attr("stream"),
+            Some("http://etherx.jabber.org/streams")
+        );
+        assert!(root.child("bind").is_some());
+
+        let mechs = root.child("mechanisms").expect("mechanisms child");
+        assert_eq!(mechs.attr("xmlns"), Some("urn:ietf:params:xml:ns:xmpp-sasl"));
+        let items = mechs.children_named("mechanism");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].text, "PLAIN & <RAW>");
+        assert_eq!(root.find_all_descendants("mechanism").len(), 2);
+        assert_eq!(
+            root.find_descendant("mechanism").map(|e| e.text.as_str()),
+            Some("PLAIN & <RAW>")
+        );
+        assert!(mechs.all_text().contains("SCRAM-SHA-1"));
+    }
+
+    #[test]
+    fn parse_xml_element_rejects_malformed_and_forbidden_inputs() {
+        assert_eq!(parse_xml_element("<!ENTITY a 'b'><x/>"), Err(XmlError::ForbiddenDtd));
+        assert!(matches!(parse_xml_element("<a></b>"), Err(XmlError::Malformed(_))));
+        assert!(matches!(parse_xml_element("<a/><b/>"), Err(XmlError::Malformed(_))));
+        assert!(matches!(parse_xml_element("<a>"), Err(XmlError::Malformed(_))));
+        assert!(matches!(parse_xml_element("<a k=unquoted/>"), Err(XmlError::Malformed(_))));
+        assert!(matches!(parse_xml_element("   "), Err(XmlError::Malformed(_))));
+    }
 }

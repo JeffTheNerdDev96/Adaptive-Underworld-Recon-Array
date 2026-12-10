@@ -251,9 +251,105 @@ fn encode_dogma_domain(s: &str) -> u8 {
     }
 }
 
-fn compile_eve_dogma(out_dir: &Path) -> Result<(), Box<dyn Error>> {
+struct PackedDogmaType {
+    type_id: i32,
+    group_id: i32,
+    category_id: i32,
+    mass: f64,
+    volume: f64,
+    capacity: f64,
+    attr_start: u32,
+    attr_len: u16,
+    eff_start: u32,
+    eff_len: u16,
+    name: String,
+}
+
+struct PackedDogmaArenas {
+    attr_arena: Vec<(i32, f64)>,
+    eff_arena: Vec<i32>,
+    types: Vec<PackedDogmaType>,
+}
+
+fn pack_dogma_types(mut raw_types: Vec<RawTypeEntry>) -> Result<PackedDogmaArenas, Box<dyn Error>> {
     const ATTR_MASS: i32 = 4;
 
+    raw_types.sort_by_key(|t| t.0);
+    let mut attr_arena: Vec<(i32, f64)> = Vec::new();
+    let mut eff_arena: Vec<i32> = Vec::new();
+    let mut types: Vec<PackedDogmaType> = Vec::with_capacity(raw_types.len());
+
+    for (tid, name, gid, cid, mass, vol, cap, attrs_vec, effs_vec) in raw_types {
+        let mut attr_map: BTreeMap<i32, f64> = attrs_vec.into_iter().collect();
+        if mass > 0.0 && attr_map.get(&ATTR_MASS).copied().unwrap_or(0.0) <= 0.0 {
+            attr_map.insert(ATTR_MASS, mass);
+        }
+        let attr_start = u32::try_from(attr_arena.len())?;
+        let attr_len = u16::try_from(attr_map.len())?;
+        for (aid, val) in attr_map {
+            attr_arena.push((aid, val));
+        }
+
+        let eff_start = u32::try_from(eff_arena.len())?;
+        let eff_len = u16::try_from(effs_vec.len())?;
+        eff_arena.extend_from_slice(&effs_vec);
+
+        types.push(PackedDogmaType {
+            type_id: tid,
+            group_id: gid,
+            category_id: cid,
+            mass,
+            volume: vol,
+            capacity: cap,
+            attr_start,
+            attr_len,
+            eff_start,
+            eff_len,
+            name,
+        });
+    }
+
+    Ok(PackedDogmaArenas {
+        attr_arena,
+        eff_arena,
+        types,
+    })
+}
+
+fn write_dogma_arenas_and_types(
+    w: &mut impl Write,
+    packed: &PackedDogmaArenas,
+) -> Result<(), Box<dyn Error>> {
+    w.write_all(&u32::try_from(packed.attr_arena.len())?.to_le_bytes())?;
+    for &(aid, val) in &packed.attr_arena {
+        w.write_all(&aid.to_le_bytes())?;
+        w.write_all(&val.to_le_bytes())?;
+    }
+
+    w.write_all(&u32::try_from(packed.eff_arena.len())?.to_le_bytes())?;
+    for &eid in &packed.eff_arena {
+        w.write_all(&eid.to_le_bytes())?;
+    }
+
+    w.write_all(&u32::try_from(packed.types.len())?.to_le_bytes())?;
+    for t in &packed.types {
+        w.write_all(&t.type_id.to_le_bytes())?;
+        w.write_all(&t.group_id.to_le_bytes())?;
+        w.write_all(&t.category_id.to_le_bytes())?;
+        w.write_all(&t.mass.to_le_bytes())?;
+        w.write_all(&t.volume.to_le_bytes())?;
+        w.write_all(&t.capacity.to_le_bytes())?;
+        w.write_all(&t.attr_start.to_le_bytes())?;
+        w.write_all(&t.attr_len.to_le_bytes())?;
+        w.write_all(&t.eff_start.to_le_bytes())?;
+        w.write_all(&t.eff_len.to_le_bytes())?;
+        write_str_u16(w, &t.name)?;
+    }
+
+    Ok(())
+}
+
+fn compile_eve_dogma(out_dir: &Path) -> Result<(), Box<dyn Error>> {
     let raw_str = fs::read_to_string("data/eve_dogma.json")?;
     let raw: RawDogmaJson = serde_json::from_str(&raw_str)?;
 
@@ -282,56 +378,7 @@ fn compile_eve_dogma(out_dir: &Path) -> Result<(), Box<dyn Error>> {
         .collect();
     effects.sort_by_key(|(eid, _)| *eid);
 
-    let mut raw_types = raw.types;
-    raw_types.sort_by_key(|t| t.0);
-
-    let mut attr_arena: Vec<(i32, f64)> = Vec::new();
-    let mut eff_arena: Vec<i32> = Vec::new();
-
-    struct PackedType {
-        type_id: i32,
-        group_id: i32,
-        category_id: i32,
-        mass: f64,
-        volume: f64,
-        capacity: f64,
-        attr_start: u32,
-        attr_len: u16,
-        eff_start: u32,
-        eff_len: u16,
-        name: String,
-    }
-
-    let mut packed_types: Vec<PackedType> = Vec::with_capacity(raw_types.len());
-    for (tid, name, gid, cid, mass, vol, cap, attrs_vec, effs_vec) in raw_types {
-        let mut attr_map: BTreeMap<i32, f64> = attrs_vec.into_iter().collect();
-        if mass > 0.0 && attr_map.get(&ATTR_MASS).copied().unwrap_or(0.0) <= 0.0 {
-            attr_map.insert(ATTR_MASS, mass);
-        }
-        let attr_start = u32::try_from(attr_arena.len())?;
-        let attr_len = u16::try_from(attr_map.len())?;
-        for (aid, val) in attr_map {
-            attr_arena.push((aid, val));
-        }
-
-        let eff_start = u32::try_from(eff_arena.len())?;
-        let eff_len = u16::try_from(effs_vec.len())?;
-        eff_arena.extend_from_slice(&effs_vec);
-
-        packed_types.push(PackedType {
-            type_id: tid,
-            group_id: gid,
-            category_id: cid,
-            mass,
-            volume: vol,
-            capacity: cap,
-            attr_start,
-            attr_len,
-            eff_start,
-            eff_len,
-            name,
-        });
-    }
+    let packed = pack_dogma_types(raw.types)?;
 
     let mut w = BufWriter::new(File::create(out_dir.join("eve_dogma.bin"))?);
     w.write_all(b"AURADGM1")?;
@@ -367,31 +414,7 @@ fn compile_eve_dogma(out_dir: &Path) -> Result<(), Box<dyn Error>> {
         }
     }
 
-    w.write_all(&u32::try_from(attr_arena.len())?.to_le_bytes())?;
-    for &(aid, val) in &attr_arena {
-        w.write_all(&aid.to_le_bytes())?;
-        w.write_all(&val.to_le_bytes())?;
-    }
-
-    w.write_all(&u32::try_from(eff_arena.len())?.to_le_bytes())?;
-    for &eid in &eff_arena {
-        w.write_all(&eid.to_le_bytes())?;
-    }
-
-    w.write_all(&u32::try_from(packed_types.len())?.to_le_bytes())?;
-    for t in &packed_types {
-        w.write_all(&t.type_id.to_le_bytes())?;
-        w.write_all(&t.group_id.to_le_bytes())?;
-        w.write_all(&t.category_id.to_le_bytes())?;
-        w.write_all(&t.mass.to_le_bytes())?;
-        w.write_all(&t.volume.to_le_bytes())?;
-        w.write_all(&t.capacity.to_le_bytes())?;
-        w.write_all(&t.attr_start.to_le_bytes())?;
-        w.write_all(&t.attr_len.to_le_bytes())?;
-        w.write_all(&t.eff_start.to_le_bytes())?;
-        w.write_all(&t.eff_len.to_le_bytes())?;
-        write_str_u16(&mut w, &t.name)?;
-    }
+    write_dogma_arenas_and_types(&mut w, &packed)?;
 
     w.flush()?;
     Ok(())

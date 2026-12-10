@@ -4,12 +4,13 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // ==============================================================================
-//
-// Main Desktop Application Shell:
-// - Top status pill bar (System · Region · Hull · Edition) + Settings / Credits
-// - Connected 10-tab strip with crimson top accent bar
-// - Burnt-iron framed central content pane
-// - Bottom Orbitron brand footer with GitHub / issue links
+
+//! Main Desktop Application Shell:
+//! - Top status pill bar (`System · Region · Hull · Edition`) + Settings / Credits
+//! - Connected 10-tab strip with crimson top accent bar
+//! - Burnt-iron framed central content pane
+//! - Bottom Orbitron brand footer with GitHub / issue links
+//! - Background log monitoring worker and global Push-to-Talk (PTT) poller
 
 use crate::core::alerts::{
     AlertManager, AlertRequest, AlertTone, PTT_KEY_OPTIONS, is_global_ptt_key_pressed,
@@ -46,12 +47,17 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-/// Reference window dimensions (in OS logical points) that the UI layout is designed around.
+/// Reference window width (in OS logical points) that the UI layout is designed around.
 pub const BASE_WINDOW_WIDTH: f32 = 1360.0;
+/// Reference window height (in OS logical points) that the UI layout is designed around.
 pub const BASE_WINDOW_HEIGHT: f32 = 840.0;
+/// Lower bound for automatic window-size scaling before user multiplier.
 const MIN_WINDOW_SCALE: f32 = 0.55;
+/// Upper bound for automatic window-size scaling before user multiplier.
 const MAX_WINDOW_SCALE: f32 = 1.85;
+/// Lower bound for final effective `egui` zoom factor.
 const MIN_EFFECTIVE_ZOOM: f32 = 0.55;
+/// Upper bound for final effective `egui` zoom factor.
 const MAX_EFFECTIVE_ZOOM: f32 = 2.25;
 
 /// Compute the target egui `zoom_factor` from the OS logical window size and user scale preference.
@@ -86,6 +92,7 @@ pub fn compute_responsive_zoom(
     (window_scale * manual.clamp(0.75, 1.75)).clamp(MIN_EFFECTIVE_ZOOM, MAX_EFFECTIVE_ZOOM)
 }
 
+/// Snapshot of log-monitoring settings pushed to the background I/O worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LogWorkerConfig {
     intel_active: bool,
@@ -99,6 +106,7 @@ struct LogWorkerConfig {
     pilot_system: String,
 }
 
+/// Raw configuration/state key used to detect when [`LogWorkerConfig`] needs rebuilding.
 struct LogWorkerSourceKey {
     intel_active: bool,
     combat_active: bool,
@@ -113,6 +121,7 @@ struct LogWorkerSourceKey {
 }
 
 impl LogWorkerSourceKey {
+    /// Captures a source key snapshot from the current app config and subsystem state.
     fn from_state(config: &AppConfig, intel: &IntelService, combat: &CombatService) -> Self {
         Self {
             intel_active: intel.monitoring_active,
@@ -128,6 +137,7 @@ impl LogWorkerSourceKey {
         }
     }
 
+    /// Returns `true` if all tracked source fields match the live app config and subsystems.
     fn matches(&self, config: &AppConfig, intel: &IntelService, combat: &CombatService) -> bool {
         self.intel_active == intel.monitoring_active
             && self.combat_active == combat.monitoring_active
@@ -141,6 +151,7 @@ impl LogWorkerSourceKey {
             && self.intel_channels == config.intel_channels
     }
 
+    /// Updates this key in-place from the live app config and subsystems.
     fn update_from(&mut self, config: &AppConfig, intel: &IntelService, combat: &CombatService) {
         self.intel_active = intel.monitoring_active;
         self.combat_active = combat.monitoring_active;
@@ -157,16 +168,19 @@ impl LogWorkerSourceKey {
     }
 }
 
+/// Control messages sent from the UI thread to the background log worker.
 enum LogWorkerCmd {
     UpdateConfig(LogWorkerConfig),
     Shutdown,
 }
 
+/// Parsed log batches emitted by the background log worker back to the UI thread.
 enum LogWorkerMsg {
     Intel(IntelPollBatch),
     Combat(CombatPollBatch),
 }
 
+/// RAII guard that marks a worker's completion condvar on thread exit (including panics).
 struct WorkerDoneGuard(Arc<(Mutex<bool>, Condvar)>);
 
 impl Drop for WorkerDoneGuard {
@@ -178,6 +192,7 @@ impl Drop for WorkerDoneGuard {
     }
 }
 
+/// Waits up to 150 ms for a worker thread to signal completion, then joins it if finished.
 fn wait_and_join_bounded(done: Arc<(Mutex<bool>, Condvar)>, join: Option<thread::JoinHandle<()>>) {
     let (lock, cvar) = &*done;
     let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -192,6 +207,7 @@ fn wait_and_join_bounded(done: Arc<(Mutex<bool>, Condvar)>, join: Option<thread:
     }
 }
 
+/// Handle owning channels and lifecycle state for the background EVE log-monitoring thread.
 struct LogWorkerHandle {
     cmd_tx: Sender<LogWorkerCmd>,
     ev_rx: Receiver<LogWorkerMsg>,
@@ -201,6 +217,7 @@ struct LogWorkerHandle {
 }
 
 impl LogWorkerHandle {
+    /// Signals the log worker to exit, drops channels to unblock waits, and joins boundedly.
     fn shutdown_and_join(mut self) {
         self.stop_flag.store(true, Ordering::Release);
         let _ = self.cmd_tx.try_send(LogWorkerCmd::Shutdown);
@@ -212,6 +229,7 @@ impl LogWorkerHandle {
     }
 }
 
+/// Drains queued [`LogWorkerCmd`] updates, returning `false` if a shutdown command is seen.
 fn drain_log_cmds(cmd_rx: &Receiver<LogWorkerCmd>, cfg: &mut LogWorkerConfig) -> bool {
     while let Ok(cmd) = cmd_rx.try_recv() {
         match cmd {
@@ -222,12 +240,163 @@ fn drain_log_cmds(cmd_rx: &Receiver<LogWorkerCmd>, cfg: &mut LogWorkerConfig) ->
     true
 }
 
+/// Cached directory scan of EVE `Gamelogs/` shared between intel and combat tailers.
 struct CachedGamelogsScan {
     scanned_at: Instant,
     dir: PathBuf,
     entries: Vec<(SystemTime, PathBuf)>,
 }
 
+/// Outcome of waiting for the next background log-worker polling cycle.
+enum LogWorkerTick {
+    /// Proceed to poll active log tailers.
+    Poll,
+    /// Skip polling this cycle (both monitors are disabled) and wait again.
+    Skip,
+    /// Terminate the worker thread cleanly.
+    Shutdown,
+}
+
+/// Encapsulates state and polling logic executed on the `aura-log-worker` thread.
+struct LogWorkerRunner {
+    cfg: LogWorkerConfig,
+    intel_tailer: IntelLogTailer,
+    combat_tailer: CombatLogTailer,
+    cached_gamelogs: Option<CachedGamelogsScan>,
+    cmd_rx: Receiver<LogWorkerCmd>,
+    ev_tx: Sender<LogWorkerMsg>,
+    stop_flag: Arc<AtomicBool>,
+    ctx: egui::Context,
+}
+
+impl LogWorkerRunner {
+    /// Runs the background log-monitoring loop until shutdown or channel disconnect.
+    fn run(mut self) {
+        loop {
+            if self.stop_flag.load(Ordering::Acquire) {
+                return;
+            }
+            match self.wait_for_tick() {
+                LogWorkerTick::Poll => {}
+                LogWorkerTick::Skip => continue,
+                LogWorkerTick::Shutdown => return,
+            }
+            if self.stop_flag.load(Ordering::Acquire) {
+                return;
+            }
+            self.refresh_shared_gamelogs();
+            if !self.poll_and_dispatch() {
+                return;
+            }
+        }
+    }
+
+    /// Blocks indefinitely when idle or waits 250 ms between active log polls.
+    fn wait_for_tick(&mut self) -> LogWorkerTick {
+        if !self.cfg.intel_active && !self.cfg.combat_active {
+            self.cached_gamelogs = None;
+            // Zero idle CPU wakeups: block indefinitely until re-enabled or Shutdown.
+            return match self.cmd_rx.recv() {
+                Ok(LogWorkerCmd::UpdateConfig(new_cfg)) => self.apply_config_update(new_cfg),
+                Ok(LogWorkerCmd::Shutdown) | Err(_) => LogWorkerTick::Shutdown,
+            };
+        }
+
+        match self.cmd_rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(LogWorkerCmd::UpdateConfig(new_cfg)) => self.apply_config_update(new_cfg),
+            Ok(LogWorkerCmd::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
+                LogWorkerTick::Shutdown
+            }
+            Err(RecvTimeoutError::Timeout) => LogWorkerTick::Poll,
+        }
+    }
+
+    /// Applies a received config update and drains any newer queued commands.
+    fn apply_config_update(&mut self, new_cfg: LogWorkerConfig) -> LogWorkerTick {
+        self.cfg = new_cfg;
+        if !drain_log_cmds(&self.cmd_rx, &mut self.cfg) {
+            return LogWorkerTick::Shutdown;
+        }
+        if !self.cfg.intel_active && !self.cfg.combat_active {
+            LogWorkerTick::Skip
+        } else {
+            LogWorkerTick::Poll
+        }
+    }
+
+    /// Refreshes the shared `Gamelogs/` directory listing on a 4-second cadence when both
+    /// intel and combat monitoring are active.
+    fn refresh_shared_gamelogs(&mut self) {
+        if !(self.cfg.intel_active && self.cfg.combat_active && self.cfg.gamelogs_dir.is_dir()) {
+            self.cached_gamelogs = None;
+            return;
+        }
+        let refresh = self.cached_gamelogs.as_ref().is_none_or(|c| {
+            c.dir != self.cfg.gamelogs_dir || c.scanned_at.elapsed() >= Duration::from_secs(4)
+        });
+        if !refresh {
+            return;
+        }
+        self.cached_gamelogs =
+            crate::subsystems::intel::scan_txt_logs_by_mtime(&self.cfg.gamelogs_dir)
+                .ok()
+                .map(|entries| CachedGamelogsScan {
+                    scanned_at: Instant::now(),
+                    dir: self.cfg.gamelogs_dir.clone(),
+                    entries,
+                });
+    }
+
+    /// Polls active intel and combat tailers, forwarding non-empty batches to the UI thread.
+    /// Returns `false` if the UI event channel has disconnected.
+    fn poll_and_dispatch(&mut self) -> bool {
+        let shared_gamelogs = self.cached_gamelogs.as_ref().map(|c| c.entries.as_slice());
+        let mut sent_any = false;
+
+        if self.cfg.intel_active {
+            let batch = self.intel_tailer.poll_with_gamelog_entries(
+                IntelPollParams {
+                    chatlogs_dir: &self.cfg.chatlogs_dir,
+                    gamelogs_dir: &self.cfg.gamelogs_dir,
+                    allowed_channels: &self.cfg.allowed_channels,
+                    allow_local_as_intel: self.cfg.allow_local_intel,
+                    monitored_character: &self.cfg.monitored_character,
+                    max_multibox_clients: self.cfg.max_multibox_clients,
+                    pilot_system: &self.cfg.pilot_system,
+                },
+                shared_gamelogs,
+            );
+            if !batch.is_empty() {
+                if self.ev_tx.send(LogWorkerMsg::Intel(batch)).is_err() {
+                    return false;
+                }
+                sent_any = true;
+            }
+        }
+
+        if self.cfg.combat_active {
+            let batch = self.combat_tailer.poll_with_entries(
+                &self.cfg.gamelogs_dir,
+                shared_gamelogs,
+                &self.cfg.monitored_character,
+                self.cfg.max_multibox_clients,
+            );
+            if !batch.events.is_empty() || !batch.discovered_characters.is_empty() {
+                if self.ev_tx.send(LogWorkerMsg::Combat(batch)).is_err() {
+                    return false;
+                }
+                sent_any = true;
+            }
+        }
+
+        if sent_any {
+            self.ctx.request_repaint();
+        }
+        true
+    }
+}
+
+/// Spawns the background EVE chat/gamelog polling worker thread and returns its handle.
 fn spawn_log_monitor_worker(initial_cfg: LogWorkerConfig, ctx: egui::Context) -> LogWorkerHandle {
     let (cmd_tx, cmd_rx) = bounded::<LogWorkerCmd>(64);
     let (ev_tx, ev_rx) = bounded::<LogWorkerMsg>(64);
@@ -240,117 +409,17 @@ fn spawn_log_monitor_worker(initial_cfg: LogWorkerConfig, ctx: egui::Context) ->
         .name("aura-log-worker".to_string())
         .spawn(move || {
             let _done_guard = WorkerDoneGuard(done_clone);
-            let mut cfg = initial_cfg;
-            let mut intel_tailer = IntelLogTailer::new();
-            let mut combat_tailer = CombatLogTailer::new();
-            let mut cached_gamelogs: Option<CachedGamelogsScan> = None;
-
-            loop {
-                if stop_clone.load(Ordering::Acquire) {
-                    return;
-                }
-
-                if !cfg.intel_active && !cfg.combat_active {
-                    cached_gamelogs = None;
-                    // Zero idle CPU wakeups: block indefinitely until re-enabled or Shutdown.
-                    match cmd_rx.recv() {
-                        Ok(LogWorkerCmd::UpdateConfig(new_cfg)) => {
-                            cfg = new_cfg;
-                            if !drain_log_cmds(&cmd_rx, &mut cfg) {
-                                return;
-                            }
-                            if !cfg.intel_active && !cfg.combat_active {
-                                continue;
-                            }
-                        }
-                        Ok(LogWorkerCmd::Shutdown) | Err(_) => return,
-                    }
-                } else {
-                    match cmd_rx.recv_timeout(Duration::from_millis(250)) {
-                        Ok(LogWorkerCmd::UpdateConfig(new_cfg)) => {
-                            cfg = new_cfg;
-                            if !drain_log_cmds(&cmd_rx, &mut cfg) {
-                                return;
-                            }
-                            if !cfg.intel_active && !cfg.combat_active {
-                                continue;
-                            }
-                        }
-                        Ok(LogWorkerCmd::Shutdown) | Err(RecvTimeoutError::Disconnected) => return,
-                        Err(RecvTimeoutError::Timeout) => {}
-                    }
-                }
-
-                if stop_clone.load(Ordering::Acquire) {
-                    return;
-                }
-
-                // Shared Gamelogs/ scan on 4s cadence when both intel and combat are active.
-                if cfg.intel_active && cfg.combat_active && cfg.gamelogs_dir.is_dir() {
-                    let refresh = cached_gamelogs.as_ref().is_none_or(|c| {
-                        c.dir != cfg.gamelogs_dir
-                            || c.scanned_at.elapsed() >= Duration::from_secs(4)
-                    });
-                    if refresh {
-                        if let Ok(entries) =
-                            crate::subsystems::intel::scan_txt_logs_by_mtime(&cfg.gamelogs_dir)
-                        {
-                            cached_gamelogs = Some(CachedGamelogsScan {
-                                scanned_at: Instant::now(),
-                                dir: cfg.gamelogs_dir.clone(),
-                                entries,
-                            });
-                        } else {
-                            cached_gamelogs = None;
-                        }
-                    }
-                } else {
-                    cached_gamelogs = None;
-                }
-                let shared_gamelogs = cached_gamelogs.as_ref().map(|c| c.entries.as_slice());
-
-                let mut sent_any = false;
-
-                if cfg.intel_active {
-                    let batch = intel_tailer.poll_with_gamelog_entries(
-                        IntelPollParams {
-                            chatlogs_dir: &cfg.chatlogs_dir,
-                            gamelogs_dir: &cfg.gamelogs_dir,
-                            allowed_channels: &cfg.allowed_channels,
-                            allow_local_as_intel: cfg.allow_local_intel,
-                            monitored_character: &cfg.monitored_character,
-                            max_multibox_clients: cfg.max_multibox_clients,
-                            pilot_system: &cfg.pilot_system,
-                        },
-                        shared_gamelogs,
-                    );
-                    if !batch.is_empty() {
-                        if ev_tx.send(LogWorkerMsg::Intel(batch)).is_err() {
-                            return;
-                        }
-                        sent_any = true;
-                    }
-                }
-
-                if cfg.combat_active {
-                    let batch = combat_tailer.poll_with_entries(
-                        &cfg.gamelogs_dir,
-                        shared_gamelogs,
-                        &cfg.monitored_character,
-                        cfg.max_multibox_clients,
-                    );
-                    if !batch.events.is_empty() || !batch.discovered_characters.is_empty() {
-                        if ev_tx.send(LogWorkerMsg::Combat(batch)).is_err() {
-                            return;
-                        }
-                        sent_any = true;
-                    }
-                }
-
-                if sent_any {
-                    ctx.request_repaint();
-                }
+            LogWorkerRunner {
+                cfg: initial_cfg,
+                intel_tailer: IntelLogTailer::new(),
+                combat_tailer: CombatLogTailer::new(),
+                cached_gamelogs: None,
+                cmd_rx,
+                ev_tx,
+                stop_flag: stop_clone,
+                ctx,
             }
+            .run();
         })
         .ok();
 
@@ -363,6 +432,7 @@ fn spawn_log_monitor_worker(initial_cfg: LogWorkerConfig, ctx: egui::Context) ->
     }
 }
 
+/// Handle for the background global Push-to-Talk (PTT) key polling thread.
 struct PttPollerHandle {
     ptt_key: String,
     stop_signal: Arc<(Mutex<bool>, Condvar)>,
@@ -372,6 +442,7 @@ struct PttPollerHandle {
 }
 
 impl PttPollerHandle {
+    /// Signals the PTT poller thread to stop and waits boundedly for it to join.
     fn stop_and_join(mut self) {
         {
             let (lock, cvar) = &*self.stop_signal;
@@ -386,6 +457,7 @@ impl PttPollerHandle {
     }
 }
 
+/// Spawns a 50 Hz background thread that polls the configured global PTT key state.
 fn spawn_ptt_poller(ptt_key: String, ctx: egui::Context) -> PttPollerHandle {
     let (ev_tx, ev_rx) = bounded::<bool>(8);
     let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
@@ -430,20 +502,32 @@ fn spawn_ptt_poller(ptt_key: String, ctx: egui::Context) -> PttPollerHandle {
     }
 }
 
+/// Top-level tactical workspace tabs displayed in the central tab strip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
+    /// Tab 1: Live intel chat monitor and threat radar.
     Intel,
+    /// Tab 2: Live gamelog combat threat HUD and DPS tracker.
     Combat,
+    /// Tab 3: Directional scanner (D-Scan) fleet analyzer.
     DScan,
+    /// Tab 4: Friendly vs. hostile fleet composition matchup evaluator.
     Composition,
+    /// Tab 5: Offline New Eden star map and jump-bridge router.
     Map,
+    /// Tab 6: Wormhole chain mapper (Anokis).
     Anokis,
+    /// Tab 7: Industrial & tactical utilities suite.
     Utilities,
+    /// Tab 8: Offline ship fitting simulator and EFT importer.
     Fitting,
+    /// Tab 9: Fleet XMPP jabber/ping client.
     Xmpp,
+    /// Tab 10: Mumble VoIP voice communications client.
     Voip,
 }
 
+/// Root `eframe` application state owning all subsystems, tab UI states, and worker handles.
 pub struct AuraApp {
     active_tab: ActiveTab,
     config: AppConfig,
@@ -480,6 +564,7 @@ pub struct AuraApp {
 }
 
 impl AuraApp {
+    /// Builds a [`LogWorkerConfig`] snapshot from the current app config and subsystem states.
     fn build_log_worker_config(
         config: &AppConfig,
         intel: &IntelService,
@@ -508,6 +593,8 @@ impl AuraApp {
         }
     }
 
+    /// Constructs the desktop application, applies the Angel Cartel theme, loads persisted
+    /// config, and starts background workers when monitoring is enabled.
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::apply_angel_cartel_theme(&cc.egui_ctx);
         let config = AppConfig::load();
@@ -580,6 +667,7 @@ impl AuraApp {
         }
     }
 
+    /// Spawns or pushes updated settings to the background EVE log-monitoring worker.
     fn sync_log_worker(&mut self, ctx: &egui::Context) {
         let any_active = self.intel.monitoring_active || self.combat.monitoring_active;
         if self.log_worker.is_none() {
@@ -623,6 +711,7 @@ impl AuraApp {
         }
     }
 
+    /// Starts, stops, or restarts the global PTT key poller when VoIP connection or key changes.
     fn sync_ptt_poller(&mut self, ctx: &egui::Context) {
         let want_poller = self.voip.state == VoipConnectionState::Connected
             && self.config.voip_tx_mode == VoipTxMode::Ptt;
@@ -650,6 +739,7 @@ impl AuraApp {
         }
     }
 
+    /// Updates the map tab focus (immediately if visible, or deferred until the Map tab opens).
     fn update_map_location(&mut self, system_name: &str) {
         if self.active_tab == ActiveTab::Map {
             self.map_ui
@@ -661,6 +751,7 @@ impl AuraApp {
         }
     }
 
+    /// Applies a parsed intel or combat log batch and triggers matching threat alerts.
     fn handle_log_worker_msg(&mut self, msg: LogWorkerMsg, min_lvl: ThreatLevel) {
         match msg {
             LogWorkerMsg::Intel(batch) => {
@@ -715,6 +806,7 @@ impl AuraApp {
         }
     }
 
+    /// Dispatches a cross-tab [`AppEvent`] received from the internal event bus.
     fn handle_bus_event(&mut self, ev: AppEvent) {
         match ev {
             AppEvent::FocusSystemOnMap { system_name } => {
@@ -797,9 +889,8 @@ impl AuraApp {
         }
     }
 
-    fn poll_subsystems(&mut self, ctx: &egui::Context) {
-        self.alerts.prune_expired_toasts();
-
+    /// Polls the asynchronous native folder picker for the Settings modal.
+    fn poll_settings_folder_picker(&mut self) {
         if let Some(ref rx) = self.settings_folder_rx {
             match rx.try_recv() {
                 Ok(Some(dir)) => {
@@ -812,27 +903,30 @@ impl AuraApp {
                 Err(TryRecvError::Empty) => {}
             }
         }
+    }
 
-        self.sync_log_worker(ctx);
-
-        // Drain non-blocking log batches produced on the background I/O thread
-        if let Some(ref worker) = self.log_worker {
-            let min_lvl = match self.config.alert_min_level.to_ascii_uppercase().as_str() {
-                "LOW" => ThreatLevel::Low,
-                "HIGH" => ThreatLevel::High,
-                "CRITICAL" => ThreatLevel::Critical,
-                _ => ThreatLevel::Elevated,
-            };
-            let mut drained = Vec::new();
-            while let Ok(msg) = worker.ev_rx.try_recv() {
-                drained.push(msg);
-            }
-            for msg in drained {
-                self.handle_log_worker_msg(msg, min_lvl);
-            }
+    /// Drains non-blocking intel and combat batches produced on the background I/O thread.
+    fn drain_log_worker_batches(&mut self) {
+        let Some(ref worker) = self.log_worker else {
+            return;
+        };
+        let min_lvl = match self.config.alert_min_level.to_ascii_uppercase().as_str() {
+            "LOW" => ThreatLevel::Low,
+            "HIGH" => ThreatLevel::High,
+            "CRITICAL" => ThreatLevel::Critical,
+            _ => ThreatLevel::Elevated,
+        };
+        let mut drained = Vec::new();
+        while let Ok(msg) = worker.ev_rx.try_recv() {
+            drained.push(msg);
         }
+        for msg in drained {
+            self.handle_log_worker_msg(msg, min_lvl);
+        }
+    }
 
-        // Trigger XMPP broadcast ping alerts for CTA / StratOp / Formup
+    /// Polls incoming XMPP messages and triggers broadcast ping alerts for CTA/StratOp/Formup.
+    fn poll_xmpp_alerts(&mut self) {
         for msg in self.xmpp.poll() {
             if matches!(
                 msg.urgency,
@@ -855,21 +949,26 @@ impl AuraApp {
                 });
             }
         }
+    }
 
-        self.voip.poll();
-        self.sync_ptt_poller(ctx);
-        if let Some(ref ptt) = self.ptt_poller {
-            let mut latest_ptt = None;
-            while let Ok(held) = ptt.ev_rx.try_recv() {
-                latest_ptt = Some(held);
-            }
-            if let Some(held) = latest_ptt
-                && held != self.voip.ptt_active
-            {
-                self.voip.set_ptt_active(held);
-            }
+    /// Applies the latest global PTT key transition from the background poller to VoIP.
+    fn poll_ptt_updates(&mut self) {
+        let Some(ref ptt) = self.ptt_poller else {
+            return;
+        };
+        let mut latest_ptt = None;
+        while let Ok(held) = ptt.ev_rx.try_recv() {
+            latest_ptt = Some(held);
         }
+        if let Some(held) = latest_ptt
+            && held != self.voip.ptt_active
+        {
+            self.voip.set_ptt_active(held);
+        }
+    }
 
+    /// Drains and handles all queued cross-tab events from the shared event bus.
+    fn drain_event_bus(&mut self) {
         let mut events = std::mem::take(&mut self.bus_scratch);
         events.clear();
         self.bus.drain_into(&mut events);
@@ -877,6 +976,19 @@ impl AuraApp {
             self.handle_bus_event(ev);
         }
         self.bus_scratch = events;
+    }
+
+    /// Runs one frame's non-blocking subsystem polling, alert expiry, and event-bus dispatch.
+    fn poll_subsystems(&mut self, ctx: &egui::Context) {
+        self.alerts.prune_expired_toasts();
+        self.poll_settings_folder_picker();
+        self.sync_log_worker(ctx);
+        self.drain_log_worker_batches();
+        self.poll_xmpp_alerts();
+        self.voip.poll();
+        self.sync_ptt_poller(ctx);
+        self.poll_ptt_updates();
+        self.drain_event_bus();
 
         if self.last_threat_expiry.elapsed() >= Duration::from_secs(2) {
             self.last_threat_expiry = Instant::now();
@@ -884,6 +996,7 @@ impl AuraApp {
         }
     }
 
+    /// Returns the cached top-bar telemetry string (`System · Hull · Edition`), rebuilding on change.
     fn header_telemetry_text(&mut self) -> &str {
         let hull = if self.fit_ui.fit.hull.is_empty() {
             "Unspecified"
@@ -922,6 +1035,7 @@ impl AuraApp {
 }
 
 impl AuraApp {
+    /// Renders the top status pill bar (`System · Region · Hull · Edition`) and Settings/Credits buttons.
     fn show_header_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("aura_header_bar")
             .frame(
@@ -992,6 +1106,7 @@ impl AuraApp {
             });
     }
 
+    /// Renders the bottom Orbitron brand footer with GitHub and issue-tracker links.
     fn show_footer_bar(ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("aura_footer_bar")
             .frame(
@@ -1049,6 +1164,7 @@ impl AuraApp {
             });
     }
 
+    /// Renders the central panel containing the 10-tab navigation strip and active tab body.
     fn show_central_tabs(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default()
             .frame(
@@ -1057,75 +1173,7 @@ impl AuraApp {
                     .inner_margin(egui::Margin::symmetric(10, 8)),
             )
             .show(ctx, |ui| {
-                let tabs = [
-                    (ActiveTab::Intel, "Live Intel Radar"),
-                    (ActiveTab::Combat, "Combat Threat HUD"),
-                    (ActiveTab::DScan, "D-Scan"),
-                    (ActiveTab::Composition, "Composition"),
-                    (ActiveTab::Map, "Map"),
-                    (ActiveTab::Anokis, "Anokis"),
-                    (ActiveTab::Utilities, "Utilities"),
-                    (ActiveTab::Fitting, "Fitting"),
-                    (ActiveTab::Xmpp, "XMPP"),
-                    (ActiveTab::Voip, "VOIP"),
-                ];
-
-                ui.spacing_mut().item_spacing.x = 4.0;
-                ui.spacing_mut().item_spacing.y = 0.0;
-                egui::ScrollArea::horizontal()
-                    .id_salt("aura_main_tabs_scroll")
-                    .scroll_bar_visibility(
-                        egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
-                    )
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            for (tab, label) in tabs {
-                                let selected = self.active_tab == tab;
-                                let fill = if selected {
-                                    theme::BURNT_IRON
-                                } else {
-                                    theme::BURNT_IRON_DARK
-                                };
-                                let stroke = if selected {
-                                    Stroke::new(1.0_f32, theme::BURNT_IRON_BORDER)
-                                } else {
-                                    Stroke::new(1.0_f32, theme::GRAPHITE)
-                                };
-                                let text_col = if selected {
-                                    theme::BONE_WHITE
-                                } else {
-                                    theme::BONE_IVORY
-                                };
-                                let btn = egui::Button::new(
-                                    RichText::new(label).color(text_col).size(12.5).strong(),
-                                )
-                                .fill(fill)
-                                .stroke(stroke)
-                                .corner_radius(CornerRadius {
-                                    nw: 6,
-                                    ne: 6,
-                                    sw: 0,
-                                    se: 0,
-                                })
-                                .min_size(egui::vec2(64.0, 32.0));
-                                let resp = ui.add(btn);
-                                if selected {
-                                    let r = resp.rect;
-                                    ui.painter().line_segment(
-                                        [
-                                            egui::pos2(r.left() + 3.0, r.top() + 1.0),
-                                            egui::pos2(r.right() - 3.0, r.top() + 1.0),
-                                        ],
-                                        Stroke::new(2.5_f32, theme::CARTEL_VERMILION),
-                                    );
-                                }
-                                if resp.clicked() {
-                                    self.active_tab = tab;
-                                }
-                            }
-                        });
-                    });
-
+                self.show_tab_strip(ui);
                 egui::Frame::NONE
                     .fill(theme::BURNT_IRON)
                     .stroke(Stroke::new(1.0_f32, theme::BURNT_IRON_BORDER))
@@ -1139,58 +1187,124 @@ impl AuraApp {
                     .show(ui, |ui| {
                         ui.set_min_size(ui.available_size());
                         ui.spacing_mut().item_spacing.y = 6.0;
-                        match self.active_tab {
-                            ActiveTab::Intel => {
-                                intel_tab::show(
-                                    ui,
-                                    &mut self.intel_ui,
-                                    &mut self.intel,
-                                    &mut self.config,
-                                    &self.bus,
-                                );
-                            }
-                            ActiveTab::Combat => {
-                                combat_tab::show(ui, &mut self.combat_ui, &mut self.combat);
-                            }
-                            ActiveTab::DScan => {
-                                dscan_tab::show(ui, &mut self.dscan_ui, &self.bus);
-                            }
-                            ActiveTab::Composition => {
-                                composition_tab::show(ui, &mut self.comp_ui);
-                            }
-                            ActiveTab::Map => {
-                                map_tab::show(ui, &mut self.map_ui, &self.intel, &mut self.config);
-                            }
-                            ActiveTab::Anokis => {
-                                wormhole_tab::show(ui, &mut self.wh_ui);
-                            }
-                            ActiveTab::Utilities => {
-                                utilities_tab::show(
-                                    ui,
-                                    &mut self.util_ui,
-                                    &mut self.combat,
-                                    &self.bus,
-                                );
-                            }
-                            ActiveTab::Fitting => {
-                                fitting_tab::show(ui, &mut self.fit_ui);
-                            }
-                            ActiveTab::Xmpp => {
-                                xmpp_tab::show(ui, &mut self.xmpp_ui, &mut self.xmpp, &self.bus);
-                            }
-                            ActiveTab::Voip => {
-                                voip_tab::show(
-                                    ui,
-                                    &mut self.voip_ui,
-                                    &mut self.voip,
-                                    &mut self.config,
-                                );
-                            }
-                        }
+                        self.show_active_tab_content(ui);
                     });
             });
     }
 
+    /// Renders the horizontally scrollable 10-tab strip with a vermilion top accent on the active tab.
+    fn show_tab_strip(&mut self, ui: &mut egui::Ui) {
+        let tabs = [
+            (ActiveTab::Intel, "Live Intel Radar"),
+            (ActiveTab::Combat, "Combat Threat HUD"),
+            (ActiveTab::DScan, "D-Scan"),
+            (ActiveTab::Composition, "Composition"),
+            (ActiveTab::Map, "Map"),
+            (ActiveTab::Anokis, "Anokis"),
+            (ActiveTab::Utilities, "Utilities"),
+            (ActiveTab::Fitting, "Fitting"),
+            (ActiveTab::Xmpp, "XMPP"),
+            (ActiveTab::Voip, "VOIP"),
+        ];
+
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().item_spacing.y = 0.0;
+        egui::ScrollArea::horizontal()
+            .id_salt("aura_main_tabs_scroll")
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for (tab, label) in tabs {
+                        let selected = self.active_tab == tab;
+                        let fill = if selected {
+                            theme::BURNT_IRON
+                        } else {
+                            theme::BURNT_IRON_DARK
+                        };
+                        let stroke = if selected {
+                            Stroke::new(1.0_f32, theme::BURNT_IRON_BORDER)
+                        } else {
+                            Stroke::new(1.0_f32, theme::GRAPHITE)
+                        };
+                        let text_col = if selected {
+                            theme::BONE_WHITE
+                        } else {
+                            theme::BONE_IVORY
+                        };
+                        let btn = egui::Button::new(
+                            RichText::new(label).color(text_col).size(12.5).strong(),
+                        )
+                        .fill(fill)
+                        .stroke(stroke)
+                        .corner_radius(CornerRadius {
+                            nw: 6,
+                            ne: 6,
+                            sw: 0,
+                            se: 0,
+                        })
+                        .min_size(egui::vec2(64.0, 32.0));
+                        let resp = ui.add(btn);
+                        if selected {
+                            let r = resp.rect;
+                            ui.painter().line_segment(
+                                [
+                                    egui::pos2(r.left() + 3.0, r.top() + 1.0),
+                                    egui::pos2(r.right() - 3.0, r.top() + 1.0),
+                                ],
+                                Stroke::new(2.5_f32, theme::CARTEL_VERMILION),
+                            );
+                        }
+                        if resp.clicked() {
+                            self.active_tab = tab;
+                        }
+                    }
+                });
+            });
+    }
+
+    /// Dispatches rendering to the currently selected tab module.
+    fn show_active_tab_content(&mut self, ui: &mut egui::Ui) {
+        match self.active_tab {
+            ActiveTab::Intel => {
+                intel_tab::show(
+                    ui,
+                    &mut self.intel_ui,
+                    &mut self.intel,
+                    &mut self.config,
+                    &self.bus,
+                );
+            }
+            ActiveTab::Combat => {
+                combat_tab::show(ui, &mut self.combat_ui, &mut self.combat);
+            }
+            ActiveTab::DScan => {
+                dscan_tab::show(ui, &mut self.dscan_ui, &self.bus);
+            }
+            ActiveTab::Composition => {
+                composition_tab::show(ui, &mut self.comp_ui);
+            }
+            ActiveTab::Map => {
+                map_tab::show(ui, &mut self.map_ui, &self.intel, &mut self.config);
+            }
+            ActiveTab::Anokis => {
+                wormhole_tab::show(ui, &mut self.wh_ui);
+            }
+            ActiveTab::Utilities => {
+                utilities_tab::show(ui, &mut self.util_ui, &mut self.combat, &self.bus);
+            }
+            ActiveTab::Fitting => {
+                fitting_tab::show(ui, &mut self.fit_ui);
+            }
+            ActiveTab::Xmpp => {
+                xmpp_tab::show(ui, &mut self.xmpp_ui, &mut self.xmpp, &self.bus);
+            }
+            ActiveTab::Voip => {
+                voip_tab::show(ui, &mut self.voip_ui, &mut self.voip, &mut self.config);
+            }
+        }
+    }
+
+    /// Renders floating dismissible alert toast banners anchored to the top-right corner.
     fn show_toast_overlay(&mut self, ctx: &egui::Context) {
         if self.alerts.toasts.is_empty() {
             return;
@@ -1235,6 +1349,7 @@ impl AuraApp {
         }
     }
 
+    /// Renders the A.U.R.A. Settings modal window when open.
     fn show_settings_modal(&mut self, ctx: &egui::Context) {
         if !self.show_settings_modal {
             return;
@@ -1249,148 +1364,8 @@ impl AuraApp {
                     .id_salt("aura_settings_modal_scroll")
                     .max_height(520.0)
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label("EVE Logs Directory:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.config.eve_logs_dir)
-                                    .desired_width(280.0),
-                            );
-                            let picking = self.settings_folder_rx.is_some();
-                            let browse_lbl = if picking { "Picking..." } else { "Browse..." };
-                            if ui
-                                .add_enabled(!picking, theme::slate_button(browse_lbl))
-                                .clicked()
-                            {
-                                let (tx, rx) = bounded(1);
-                                let repaint_ctx = ctx.clone();
-                                self.settings_folder_rx = Some(rx);
-                                thread::spawn(move || {
-                                    let picked = rfd::FileDialog::new().pick_folder();
-                                    let _ = tx.send(picked);
-                                    repaint_ctx.request_repaint();
-                                });
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Intel TTL (minutes):");
-                            ui.add(
-                                egui::DragValue::new(&mut self.config.intel_ttl_minutes)
-                                    .range(1..=120),
-                            );
-                            ui.label("Alert Hops:");
-                            ui.add(
-                                egui::DragValue::new(&mut self.config.alert_max_hops).range(0..=20),
-                            );
-                            ui.label("Multibox Clients:");
-                            ui.add(
-                                egui::DragValue::new(&mut self.config.max_multibox_clients)
-                                    .range(1..=32),
-                            );
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Channel Filter:");
-                            egui::ComboBox::from_id_salt("settings_ch_filter")
-                                .selected_text(self.config.channel_filter_mode.label())
-                                .width(230.0)
-                                .show_ui(ui, |ui| {
-                                    for m in ChannelFilterMode::ALL {
-                                        ui.selectable_value(
-                                            &mut self.config.channel_filter_mode,
-                                            m,
-                                            m.label(),
-                                        );
-                                    }
-                                });
-                            ui.label("Character:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.config.monitored_character)
-                                    .desired_width(110.0),
-                            );
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Custom Keywords:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.config.custom_intel_channels)
-                                    .desired_width(340.0),
-                            );
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Alert Min Level:");
-                            egui::ComboBox::from_id_salt("settings_alert_min")
-                                .selected_text(&self.config.alert_min_level)
-                                .width(100.0)
-                                .show_ui(ui, |ui| {
-                                    for lvl in ["LOW", "ELEVATED", "HIGH", "CRITICAL"] {
-                                        ui.selectable_value(
-                                            &mut self.config.alert_min_level,
-                                            lvl.to_string(),
-                                            lvl,
-                                        );
-                                    }
-                                });
-                            ui.label("Debounce (s):");
-                            ui.add(
-                                egui::DragValue::new(&mut self.config.alert_debounce_sec)
-                                    .range(0..=120),
-                            );
-                            ui.checkbox(&mut self.config.feed_in_range_only, "In-Range Only");
-                            ui.checkbox(&mut self.config.feed_hide_system_clears, "Hide CLR");
-                        });
-                        ui.horizontal(|ui| {
-                            ui.checkbox(
-                                &mut self.config.alert_sound_enabled,
-                                "Audio Alert Chimes",
-                            );
-                            ui.checkbox(
-                                &mut self.config.desktop_alerts_enabled,
-                                "Desktop Notifications",
-                            );
-                        });
-                        ui.horizontal(|ui| {
-                            ui.checkbox(&mut self.config.auto_ui_scale, "Auto-Scale to Window")
-                                .on_hover_text(
-                                    "Automatically scale the UI proportionally to the window dimensions",
-                                );
-                            ui.label("UI Scale:");
-                            ui.add(
-                                egui::Slider::new(&mut self.config.ui_scale, 0.75..=1.75)
-                                    .step_by(0.05)
-                                    .suffix("x"),
-                            );
-                            ui.label(
-                                RichText::new(format!("({:.0}%)", ctx.zoom_factor() * 100.0))
-                                    .color(theme::BONE_MUTED)
-                                    .small(),
-                            );
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Alert Volume:");
-                            ui.add(
-                                egui::Slider::new(&mut self.config.alert_volume_pct, 0..=100)
-                                    .suffix("%"),
-                            );
-                            if ui.add(theme::slate_button("Test Chime")).clicked() {
-                                crate::core::alerts::play_alert_tone(
-                                    AlertTone::IntelWarning,
-                                    self.config.alert_volume_pct,
-                                );
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Global VOIP PTT Key:");
-                            egui::ComboBox::from_id_salt("settings_ptt_key")
-                                .selected_text(&self.config.voip_ptt_key)
-                                .width(160.0)
-                                .show_ui(ui, |ui| {
-                                    for &k in PTT_KEY_OPTIONS {
-                                        ui.selectable_value(
-                                            &mut self.config.voip_ptt_key,
-                                            k.to_string(),
-                                            k,
-                                        );
-                                    }
-                                });
-                        });
+                        self.show_settings_intel_rows(ui, ctx);
+                        self.show_settings_alert_and_display_rows(ui, ctx);
                         ui.add_space(6.0);
                         if ui.add(theme::crimson_button("Save Settings")).clicked() {
                             let _ = self.config.save();
@@ -1405,6 +1380,131 @@ impl AuraApp {
         }
     }
 
+    /// Renders the EVE logs directory, TTL/hops/multibox, channel filter, and keyword settings rows.
+    fn show_settings_intel_rows(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.horizontal(|ui| {
+            ui.label("EVE Logs Directory:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.config.eve_logs_dir).desired_width(280.0),
+            );
+            let picking = self.settings_folder_rx.is_some();
+            let browse_lbl = if picking { "Picking..." } else { "Browse..." };
+            if ui
+                .add_enabled(!picking, theme::slate_button(browse_lbl))
+                .clicked()
+            {
+                let (tx, rx) = bounded(1);
+                let repaint_ctx = ctx.clone();
+                self.settings_folder_rx = Some(rx);
+                thread::spawn(move || {
+                    let picked = rfd::FileDialog::new().pick_folder();
+                    let _ = tx.send(picked);
+                    repaint_ctx.request_repaint();
+                });
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Intel TTL (minutes):");
+            ui.add(egui::DragValue::new(&mut self.config.intel_ttl_minutes).range(1..=120));
+            ui.label("Alert Hops:");
+            ui.add(egui::DragValue::new(&mut self.config.alert_max_hops).range(0..=20));
+            ui.label("Multibox Clients:");
+            ui.add(egui::DragValue::new(&mut self.config.max_multibox_clients).range(1..=32));
+        });
+        ui.horizontal(|ui| {
+            ui.label("Channel Filter:");
+            egui::ComboBox::from_id_salt("settings_ch_filter")
+                .selected_text(self.config.channel_filter_mode.label())
+                .width(230.0)
+                .show_ui(ui, |ui| {
+                    for m in ChannelFilterMode::ALL {
+                        ui.selectable_value(&mut self.config.channel_filter_mode, m, m.label());
+                    }
+                });
+            ui.label("Character:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.config.monitored_character)
+                    .desired_width(110.0),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label("Custom Keywords:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.config.custom_intel_channels)
+                    .desired_width(340.0),
+            );
+        });
+    }
+
+    /// Renders alert thresholds, notification toggles, UI scaling, chime volume, and VoIP PTT key rows.
+    fn show_settings_alert_and_display_rows(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.horizontal(|ui| {
+            ui.label("Alert Min Level:");
+            egui::ComboBox::from_id_salt("settings_alert_min")
+                .selected_text(&self.config.alert_min_level)
+                .width(100.0)
+                .show_ui(ui, |ui| {
+                    for lvl in ["LOW", "ELEVATED", "HIGH", "CRITICAL"] {
+                        ui.selectable_value(
+                            &mut self.config.alert_min_level,
+                            lvl.to_string(),
+                            lvl,
+                        );
+                    }
+                });
+            ui.label("Debounce (s):");
+            ui.add(egui::DragValue::new(&mut self.config.alert_debounce_sec).range(0..=120));
+            ui.checkbox(&mut self.config.feed_in_range_only, "In-Range Only");
+            ui.checkbox(&mut self.config.feed_hide_system_clears, "Hide CLR");
+        });
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.config.alert_sound_enabled, "Audio Alert Chimes");
+            ui.checkbox(
+                &mut self.config.desktop_alerts_enabled,
+                "Desktop Notifications",
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.config.auto_ui_scale, "Auto-Scale to Window")
+                .on_hover_text(
+                    "Automatically scale the UI proportionally to the window dimensions",
+                );
+            ui.label("UI Scale:");
+            ui.add(
+                egui::Slider::new(&mut self.config.ui_scale, 0.75..=1.75)
+                    .step_by(0.05)
+                    .suffix("x"),
+            );
+            ui.label(
+                RichText::new(format!("({:.0}%)", ctx.zoom_factor() * 100.0))
+                    .color(theme::BONE_MUTED)
+                    .small(),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label("Alert Volume:");
+            ui.add(egui::Slider::new(&mut self.config.alert_volume_pct, 0..=100).suffix("%"));
+            if ui.add(theme::slate_button("Test Chime")).clicked() {
+                crate::core::alerts::play_alert_tone(
+                    AlertTone::IntelWarning,
+                    self.config.alert_volume_pct,
+                );
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Global VOIP PTT Key:");
+            egui::ComboBox::from_id_salt("settings_ptt_key")
+                .selected_text(&self.config.voip_ptt_key)
+                .width(160.0)
+                .show_ui(ui, |ui| {
+                    for &k in PTT_KEY_OPTIONS {
+                        ui.selectable_value(&mut self.config.voip_ptt_key, k.to_string(), k);
+                    }
+                });
+        });
+    }
+
+    /// Renders the About & Credits modal window when open.
     fn show_credits_modal(&mut self, ctx: &egui::Context) {
         if !self.show_credits_modal {
             return;
@@ -1451,6 +1551,55 @@ impl AuraApp {
             self.show_credits_modal = false;
         }
     }
+    /// Synchronizes `egui` zoom factor with the current logical window size and user scale.
+    fn update_responsive_zoom(&mut self, ctx: &egui::Context) {
+        let (screen_size, minimized) = ctx.input(|i| {
+            (
+                i.screen_rect().size(),
+                i.viewport().minimized.unwrap_or(false),
+            )
+        });
+        if minimized || screen_size.x <= 1.0 || screen_size.y <= 1.0 {
+            return;
+        }
+        let current_zoom = ctx.zoom_factor().max(0.1);
+        // Multiply by current zoom to recover the zoom-independent OS logical window size.
+        let logical_size = screen_size * current_zoom;
+        let target_zoom = compute_responsive_zoom(
+            logical_size.x,
+            logical_size.y,
+            self.config.ui_scale,
+            self.config.auto_ui_scale,
+        );
+        if (current_zoom - target_zoom).abs() > 0.005 {
+            ctx.set_zoom_factor(target_zoom);
+            self.zoom_sync_pending = true;
+        } else if self.zoom_sync_pending {
+            self.zoom_sync_pending = false;
+            ctx.request_repaint();
+        }
+    }
+
+    /// Schedules bounded background repaints for intel expiry, VoIP level meters, and toast TTLs.
+    fn schedule_periodic_repaints(&self, ctx: &egui::Context) {
+        if !self.intel.active_threats.is_empty() || !self.intel.reports.is_empty() {
+            ctx.request_repaint_after(Duration::from_secs(2));
+        }
+        if self.voip.state == VoipConnectionState::Connected && self.active_tab == ActiveTab::Voip {
+            ctx.request_repaint_after(Duration::from_millis(80));
+        }
+        if !self.alerts.toasts.is_empty() {
+            let ttl = Duration::from_secs(8);
+            let min_remaining = self
+                .alerts
+                .toasts
+                .iter()
+                .map(|t| ttl.saturating_sub(t.created_at.elapsed()))
+                .min()
+                .unwrap_or(Duration::from_millis(50));
+            ctx.request_repaint_after(min_remaining.max(Duration::from_millis(50)));
+        }
+    }
 }
 
 impl eframe::App for AuraApp {
@@ -1471,30 +1620,7 @@ impl eframe::App for AuraApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let (screen_size, minimized) = ctx.input(|i| {
-            (
-                i.screen_rect().size(),
-                i.viewport().minimized.unwrap_or(false),
-            )
-        });
-        if !minimized && screen_size.x > 1.0 && screen_size.y > 1.0 {
-            let current_zoom = ctx.zoom_factor().max(0.1);
-            // Multiply by current zoom to recover the zoom-independent OS logical window size.
-            let logical_size = screen_size * current_zoom;
-            let target_zoom = compute_responsive_zoom(
-                logical_size.x,
-                logical_size.y,
-                self.config.ui_scale,
-                self.config.auto_ui_scale,
-            );
-            if (current_zoom - target_zoom).abs() > 0.005 {
-                ctx.set_zoom_factor(target_zoom);
-                self.zoom_sync_pending = true;
-            } else if self.zoom_sync_pending {
-                self.zoom_sync_pending = false;
-                ctx.request_repaint();
-            }
-        }
+        self.update_responsive_zoom(ctx);
         self.poll_subsystems(ctx);
 
         self.show_header_bar(ctx);
@@ -1508,22 +1634,6 @@ impl eframe::App for AuraApp {
         self.sync_log_worker(ctx);
         self.sync_ptt_poller(ctx);
 
-        if !self.intel.active_threats.is_empty() || !self.intel.reports.is_empty() {
-            ctx.request_repaint_after(Duration::from_secs(2));
-        }
-        if self.voip.state == VoipConnectionState::Connected && self.active_tab == ActiveTab::Voip {
-            ctx.request_repaint_after(Duration::from_millis(80));
-        }
-        if !self.alerts.toasts.is_empty() {
-            let ttl = Duration::from_secs(8);
-            let min_remaining = self
-                .alerts
-                .toasts
-                .iter()
-                .map(|t| ttl.saturating_sub(t.created_at.elapsed()))
-                .min()
-                .unwrap_or(Duration::from_millis(50));
-            ctx.request_repaint_after(min_remaining.max(Duration::from_millis(50)));
-        }
+        self.schedule_periodic_repaints(ctx);
     }
 }

@@ -6,14 +6,14 @@
 # ==============================================================================
 #
 # Usage:
-#   ./installers/install-linux.sh              # Build release & install to ~/.local
-#   ./installers/install-linux.sh --install-deps  # Also install system dev packages (sudo)
-#   ./installers/install-linux.sh --uninstall  # Remove installed binary & desktop entry
+#   ./release/installers/install-linux.sh              # Build release & install to ~/.local
+#   ./release/installers/install-linux.sh --install-deps  # Also install system dev packages (sudo)
+#   ./release/installers/install-linux.sh --uninstall  # Remove installed binary & desktop entry
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 CRATE_DIR="${REPO_ROOT}/Adaptive-Underworld-Recon-Array"
 
 BIN_DIR="${HOME}/.local/bin"

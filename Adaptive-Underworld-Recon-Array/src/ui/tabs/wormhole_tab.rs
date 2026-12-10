@@ -7,10 +7,14 @@
 //
 // Tab 6: Anokis Wormhole Chain Mapper (Pan/Zoom 2D Graph + Mass/EOL Tracker)
 
+//! Anokis Wormhole Chain Mapper tab: pan/zoom 2D topology graph, mass/EOL jump logger,
+//! cosmic signature table, Probe Scanner paste parser, and async JSON chain persistence.
+
 use crate::core::alerts::read_system_clipboard_text;
 use crate::core::fast_hash::{FxHashMap, FxHashSet};
 use crate::subsystems::wormhole::{
-    LifetimeState, MassState, SIGNATURE_GROUPS, WH_CLASS_OPTIONS, WormholeChain,
+    CosmicSignature, LifetimeState, MassState, SIGNATURE_GROUPS, WH_CLASS_OPTIONS, WormholeChain,
+    WormholeNode,
 };
 use crate::ui::theme;
 use crossbeam_channel::{Receiver, bounded};
@@ -27,6 +31,7 @@ use std::time::{Duration, Instant};
 
 const LAZY_HOME_CHAIN_JSON: &str = r#"{"nodes":[{"id":1,"system_name":"J115405","wh_class":"C3","effect":null,"statics":[],"parent_id":null,"incoming_wh_type":"HOME","mass_state":"Fresh","lifetime_state":"Stable","created_at_utc":0,"max_mass_kg":2000000000,"jump_mass_kg":300000000,"mass_used_kg":0,"lifetime_hours":24,"notes":"","signatures":[]}],"next_id":2,"extra_links":[]}"#;
 
+/// Result message returned from background wormhole chain file dialogs.
 enum WhFileOpResult {
     Loaded {
         chain: WormholeChain,
@@ -37,6 +42,7 @@ enum WhFileOpResult {
     Cancelled,
 }
 
+/// Persistent UI state, layout caches, and async dialog handle for the Wormhole Chain tab.
 pub struct WormholeTabState {
     pub chain: WormholeChain,
     pub selected_node_id: usize,
@@ -130,6 +136,7 @@ impl Default for WormholeTabState {
 }
 
 impl WormholeTabState {
+    /// Lazily hydrate the default home system's metadata and timestamp on first tab open.
     fn ensure_initialized(&mut self) {
         if self.initialized {
             return;
@@ -148,6 +155,7 @@ impl WormholeTabState {
         }
     }
 
+    /// Poll the background load/save file dialog channel and apply any completed result.
     fn poll_file_op(&mut self) {
         let Some(ref rx) = self.file_op_rx else {
             return;
@@ -185,6 +193,7 @@ impl WormholeTabState {
         }
     }
 
+    /// Refresh wormhole EOL/expired counts at most once per second or when chain state changes.
     fn update_timers_throttled(&mut self) -> (usize, usize) {
         let rev = self.chain.revision();
         let needs_tick = self
@@ -203,6 +212,7 @@ impl WormholeTabState {
         (self.cached_eol_count, self.cached_expired_count)
     }
 
+    /// Recompute cached node depths, world-space rectangles, connection count, and K-space exits.
     fn ensure_layout_cached(&mut self) {
         let rev = self.chain.revision();
         let zoom_bits = self.canvas_zoom.to_bits();
@@ -216,6 +226,12 @@ impl WormholeTabState {
         self.cached_layout_epoch = self.chain_epoch;
         self.cached_layout_zoom_bits = zoom_bits;
 
+        self.compute_node_depths_and_rects();
+        self.refresh_kspace_exits_cache();
+    }
+
+    /// Compute tree depth and zoomed world-space bounding rectangle for every chain node.
+    fn compute_node_depths_and_rects(&mut self) {
         let n_nodes = self.chain.nodes.len();
         self.depth_map.clear();
         self.depth_map.reserve(n_nodes);
@@ -260,7 +276,11 @@ impl WormholeTabState {
                 Rect::from_min_size(Pos2::new(x, y), Vec2::new(node_w, node_h)),
             );
         }
+    }
 
+    /// Recompute cached total link count and formatted K-space exit summary string.
+    fn refresh_kspace_exits_cache(&mut self) {
+        let n_nodes = self.chain.nodes.len();
         self.cached_conns = n_nodes.saturating_sub(1) + self.chain.extra_links.len();
         self.cached_kspace_exits.clear();
         for n in &self.chain.nodes {
@@ -280,6 +300,7 @@ impl WormholeTabState {
         }
     }
 
+    /// Refresh the cached filtered signature index list for `node_id`.
     fn ensure_sig_filter_cached(&mut self, node_id: usize) {
         let rev = self.chain.revision();
         if self.cached_sig_rev == rev
@@ -308,6 +329,7 @@ impl WormholeTabState {
     }
 }
 
+/// Map a wormhole or K-space class label to its HUD badge color.
 fn wh_class_color(cls: &str) -> Color32 {
     match cls {
         "C1" => Color32::from_rgb(0x38, 0xBD, 0xF8),
@@ -325,6 +347,7 @@ fn wh_class_color(cls: &str) -> Color32 {
     }
 }
 
+/// Map a wormhole's mass and lifetime state to its graph edge stroke color.
 fn mass_edge_color(m: MassState, l: LifetimeState) -> Color32 {
     if matches!(l, LifetimeState::EndOfLife | LifetimeState::Critical) {
         return Color32::from_rgb(0xC0, 0x84, 0xFC); // Purple EOL / Critical
@@ -336,6 +359,7 @@ fn mass_edge_color(m: MassState, l: LifetimeState) -> Color32 {
     }
 }
 
+/// Convert a UI lifetime preset string into `(LifetimeState, Option<hours>)`.
 fn preset_to_lifetime(preset: &str) -> (LifetimeState, Option<u32>) {
     match preset {
         "16h" => (LifetimeState::Stable, Some(16)),
@@ -348,6 +372,7 @@ fn preset_to_lifetime(preset: &str) -> (LifetimeState, Option<u32>) {
     }
 }
 
+/// Atomically write serialized chain JSON to `path` via a synced `.tmp` sibling file.
 fn write_chain_atomic(path: &PathBuf, json: &str) -> Result<(), String> {
     let mut tmp_name = path
         .file_name()
@@ -381,6 +406,7 @@ fn write_chain_atomic(path: &PathBuf, json: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Spawn a background file-open dialog to load and sanitize a saved wormhole chain JSON file.
 fn spawn_load_dialog(ctx: egui::Context, state: &mut WormholeTabState) {
     if state.file_op_in_flight {
         return;
@@ -419,6 +445,7 @@ fn spawn_load_dialog(ctx: egui::Context, state: &mut WormholeTabState) {
     });
 }
 
+/// Spawn a background file-save dialog to serialize and atomically write the current chain.
 fn spawn_save_dialog(ctx: egui::Context, state: &mut WormholeTabState) {
     if state.file_op_in_flight {
         return;
@@ -447,193 +474,354 @@ fn spawn_save_dialog(ctx: egui::Context, state: &mut WormholeTabState) {
     });
 }
 
-fn draw_top_bar(ui: &mut egui::Ui, state: &mut WormholeTabState, expired_count: usize) {
-    ui.horizontal_wrapped(|ui| {
-        theme::tab_kicker(ui, "ANOKIS");
-        ui.add_space(6.0);
-        ui.label(RichText::new("Home:").color(theme::BONE_IVORY).small());
-        ui.add(
-            egui::TextEdit::singleline(&mut state.home_sys_input)
-                .desired_width(88.0)
-                .hint_text("e.g. J105382"),
+/// Render the left-hand home system controls and Auto-Track Local toggle in the top bar.
+fn draw_home_controls(ui: &mut egui::Ui, state: &mut WormholeTabState) {
+    theme::tab_kicker(ui, "ANOKIS");
+    ui.add_space(6.0);
+    ui.label(RichText::new("Home:").color(theme::BONE_IVORY).small());
+    ui.add(
+        egui::TextEdit::singleline(&mut state.home_sys_input)
+            .desired_width(88.0)
+            .hint_text("e.g. J105382"),
+    );
+    egui::ComboBox::from_id_salt("wh_home_cls")
+        .selected_text(&state.home_class_override)
+        .width(66.0)
+        .show_ui(ui, |ui| {
+            for &c in WH_CLASS_OPTIONS {
+                ui.selectable_value(&mut state.home_class_override, c.to_string(), c);
+            }
+        });
+    if ui.add(theme::slate_button("Set Home")).clicked() && !state.home_sys_input.trim().is_empty()
+    {
+        let id = state
+            .chain
+            .set_home_system(&state.home_sys_input, Some(&state.home_class_override));
+        state.selected_node_id = id;
+        state.status_msg = format!(
+            "Home set to {} (existing chain preserved).",
+            state.home_sys_input.trim()
         );
-        egui::ComboBox::from_id_salt("wh_home_cls")
-            .selected_text(&state.home_class_override)
-            .width(66.0)
-            .show_ui(ui, |ui| {
-                for &c in WH_CLASS_OPTIONS {
-                    ui.selectable_value(&mut state.home_class_override, c.to_string(), c);
-                }
-            });
-        if ui.add(theme::slate_button("Set Home")).clicked()
-            && !state.home_sys_input.trim().is_empty()
-        {
-            let id = state
-                .chain
-                .set_home_system(&state.home_sys_input, Some(&state.home_class_override));
-            state.selected_node_id = id;
-            state.status_msg = format!(
-                "Home set to {} (existing chain preserved).",
-                state.home_sys_input.trim()
-            );
+        state.status_is_error = false;
+    }
+    ui.checkbox(&mut state.auto_track_local, "Auto-Track Local")
+        .on_hover_text("Automatically append/select systems as you jump in EVE Local chat");
+}
+
+/// Render the right-aligned chain management buttons (Reset, Load, Save, Clear Expired, Remove).
+fn draw_chain_action_buttons(
+    ui: &mut egui::Ui,
+    state: &mut WormholeTabState,
+    expired_count: usize,
+) {
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        if ui.add(theme::slate_button("Reset")).clicked() {
+            state.chain = WormholeChain::default();
+            state.chain_epoch = state.chain_epoch.wrapping_add(1);
+            state.selected_node_id = 1;
+            state.canvas_pan = Vec2::ZERO;
+            state.canvas_zoom = 1.0;
+            state.status_msg.clear();
             state.status_is_error = false;
         }
-        ui.checkbox(&mut state.auto_track_local, "Auto-Track Local")
-            .on_hover_text("Automatically append/select systems as you jump in EVE Local chat");
+        if ui
+            .add_enabled(!state.file_op_in_flight, theme::slate_button("Load"))
+            .clicked()
+        {
+            spawn_load_dialog(ui.ctx().clone(), state);
+        }
+        if ui
+            .add_enabled(!state.file_op_in_flight, theme::slate_button("Save"))
+            .clicked()
+        {
+            spawn_save_dialog(ui.ctx().clone(), state);
+        }
+        if expired_count > 0
+            && ui
+                .add(theme::slate_button(format!(
+                    "Clear Expired ({})",
+                    expired_count
+                )))
+                .clicked()
+        {
+            let removed = state.chain.clear_expired();
+            state.status_msg = format!("Cleared {} expired wormhole branch(es).", removed);
+            state.status_is_error = false;
+            if !state
+                .chain
+                .nodes
+                .iter()
+                .any(|n| n.id == state.selected_node_id)
+            {
+                state.selected_node_id = state.chain.nodes.first().map(|n| n.id).unwrap_or(1);
+            }
+        }
+        if ui.add(theme::slate_button("Remove Link")).clicked() {
+            let id = state.selected_node_id;
+            if state
+                .chain
+                .nodes
+                .iter()
+                .any(|n| n.id == id && n.parent_id.is_some())
+            {
+                state.chain.remove_system(id);
+                state.selected_node_id = state.chain.nodes.first().map(|n| n.id).unwrap_or(1);
+            }
+        }
+    });
+}
 
+/// Render the top Wormhole Chain toolbar with home selector and chain persistence actions.
+fn draw_top_bar(ui: &mut egui::Ui, state: &mut WormholeTabState, expired_count: usize) {
+    ui.horizontal_wrapped(|ui| {
+        draw_home_controls(ui, state);
+        draw_chain_action_buttons(ui, state, expired_count);
+    });
+}
+
+/// Viewport and painting context shared across wormhole graph edge and node renderers.
+struct WhCanvasCtx<'a> {
+    painter: &'a egui::Painter,
+    origin_offset: Vec2,
+    cull_rect: Rect,
+    zoom: f32,
+}
+
+/// Render the chain canvas header toolbar (Reset View and quick "+ Add Link" form).
+fn draw_canvas_toolbar(ui: &mut egui::Ui, state: &mut WormholeTabState) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new("Chain Topology Graph")
+                .color(theme::BONE_WHITE)
+                .strong()
+                .small(),
+        );
+        if ui.small_button("Reset View").clicked() {
+            state.canvas_pan = Vec2::ZERO;
+            state.canvas_zoom = 1.0;
+        }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.add(theme::slate_button("Reset")).clicked() {
-                state.chain = WormholeChain::default();
-                state.chain_epoch = state.chain_epoch.wrapping_add(1);
-                state.selected_node_id = 1;
-                state.canvas_pan = Vec2::ZERO;
-                state.canvas_zoom = 1.0;
-                state.status_msg.clear();
-                state.status_is_error = false;
-            }
-            if ui
-                .add_enabled(!state.file_op_in_flight, theme::slate_button("Load"))
-                .clicked()
+            if ui.add(theme::crimson_button("+ Add Link")).clicked()
+                && !state.new_sys_name.trim().is_empty()
             {
-                spawn_load_dialog(ui.ctx().clone(), state);
+                let parent = Some(state.selected_node_id);
+                let (l_state, l_hrs) = preset_to_lifetime(&state.new_lifetime_preset);
+                let id = state.chain.add_system_with_options(
+                    &state.new_sys_name,
+                    parent,
+                    &state.new_wh_type,
+                    crate::subsystems::wormhole::WormholeSystemOptions {
+                        class_override: Some(&state.new_sys_class),
+                        mass_state: state.new_mass_state,
+                        lifetime_state: l_state,
+                        lifetime_hours_override: l_hrs,
+                    },
+                );
+                state.selected_node_id = id;
+                state.new_sys_name.clear();
             }
-            if ui
-                .add_enabled(!state.file_op_in_flight, theme::slate_button("Save"))
-                .clicked()
-            {
-                spawn_save_dialog(ui.ctx().clone(), state);
-            }
-            if expired_count > 0
-                && ui
-                    .add(theme::slate_button(format!(
-                        "Clear Expired ({})",
-                        expired_count
-                    )))
-                    .clicked()
-            {
-                let removed = state.chain.clear_expired();
-                state.status_msg = format!("Cleared {} expired wormhole branch(es).", removed);
-                state.status_is_error = false;
-                if !state
-                    .chain
-                    .nodes
-                    .iter()
-                    .any(|n| n.id == state.selected_node_id)
-                {
-                    state.selected_node_id = state.chain.nodes.first().map(|n| n.id).unwrap_or(1);
-                }
-            }
-            if ui.add(theme::slate_button("Remove Link")).clicked() {
-                let id = state.selected_node_id;
-                if state
-                    .chain
-                    .nodes
-                    .iter()
-                    .any(|n| n.id == id && n.parent_id.is_some())
-                {
-                    state.chain.remove_system(id);
-                    state.selected_node_id = state.chain.nodes.first().map(|n| n.id).unwrap_or(1);
-                }
-            }
+            egui::ComboBox::from_id_salt("wh_new_life")
+                .selected_text(&state.new_lifetime_preset)
+                .width(66.0)
+                .show_ui(ui, |ui| {
+                    for p in ["Auto", "24h", "16h", "48h", "4h EOL", "2h EOL", "No Timer"] {
+                        ui.selectable_value(&mut state.new_lifetime_preset, p.to_string(), p);
+                    }
+                });
+            egui::ComboBox::from_id_salt("wh_new_cls")
+                .selected_text(&state.new_sys_class)
+                .width(60.0)
+                .show_ui(ui, |ui| {
+                    for &c in WH_CLASS_OPTIONS {
+                        ui.selectable_value(&mut state.new_sys_class, c.to_string(), c);
+                    }
+                });
+            ui.add(
+                egui::TextEdit::singleline(&mut state.new_wh_type)
+                    .desired_width(48.0)
+                    .hint_text("K162"),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut state.new_sys_name)
+                    .desired_width(88.0)
+                    .hint_text("System..."),
+            );
         });
     });
 }
 
+/// Apply drag panning, scroll-wheel zooming, and finite-bounds clamping to the chain canvas.
+fn handle_wh_canvas_pan_zoom(
+    ui: &egui::Ui,
+    state: &mut WormholeTabState,
+    resp: &egui::Response,
+) {
+    if resp.dragged() {
+        state.canvas_pan += resp.drag_delta();
+    }
+    if !state.canvas_pan.x.is_finite() || !state.canvas_pan.y.is_finite() {
+        state.canvas_pan = Vec2::ZERO;
+    } else {
+        state.canvas_pan.x = state.canvas_pan.x.clamp(-20_000.0, 20_000.0);
+        state.canvas_pan.y = state.canvas_pan.y.clamp(-20_000.0, 20_000.0);
+    }
+
+    if !state.canvas_zoom.is_finite() {
+        state.canvas_zoom = 1.0;
+    }
+    if resp.hovered() {
+        let scroll = ui.input(|i| i.raw_scroll_delta.y);
+        if scroll.is_finite() && scroll.abs() > 0.1 {
+            let factor = (scroll * 0.0015).clamp(-0.5, 0.5).exp();
+            state.canvas_zoom = (state.canvas_zoom * factor).clamp(0.45, 2.2);
+        }
+    }
+    state.canvas_zoom = state.canvas_zoom.clamp(0.45, 2.2);
+}
+
+/// Draw viewport-culled parent-child wormhole edges and cross-link loop edges.
+fn draw_chain_edges(ctx: &WhCanvasCtx<'_>, state: &WormholeTabState) {
+    let edge_font = FontId::proportional((10.0 * ctx.zoom).clamp(7.0, 14.0));
+    for n in &state.chain.nodes {
+        if let Some(pid) = n.parent_id
+            && let (Some(&pr_w), Some(&cr_w)) =
+                (state.world_rects.get(&pid), state.world_rects.get(&n.id))
+        {
+            let pr = pr_w.translate(ctx.origin_offset);
+            let cr = cr_w.translate(ctx.origin_offset);
+            let p0 = Pos2::new(pr.max.x, pr.center().y);
+            let p1 = Pos2::new(cr.min.x, cr.center().y);
+            if !Rect::from_two_pos(p0, p1).intersects(ctx.cull_rect) {
+                continue;
+            }
+            let col = mass_edge_color(n.mass_state, n.lifetime_state);
+            ctx.painter.line_segment([p0, p1], Stroke::new(2.0_f32, col));
+            let mid = Pos2::new((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5 - 8.0 * ctx.zoom);
+            ctx.painter.text(
+                mid,
+                egui::Align2::CENTER_CENTER,
+                &n.incoming_wh_type,
+                edge_font.clone(),
+                col,
+            );
+        }
+    }
+    for link in &state.chain.extra_links {
+        if let (Some(&r0_w), Some(&r1_w)) = (
+            state.world_rects.get(&link.from_id),
+            state.world_rects.get(&link.to_id),
+        ) {
+            let p0 = r0_w.translate(ctx.origin_offset).center();
+            let p1 = r1_w.translate(ctx.origin_offset).center();
+            if !Rect::from_two_pos(p0, p1).intersects(ctx.cull_rect) {
+                continue;
+            }
+            let col = mass_edge_color(link.mass_state, link.lifetime_state);
+            ctx.painter.line_segment([p0, p1], Stroke::new(1.5_f32, col));
+        }
+    }
+}
+
+/// Format the secondary status line displayed inside a chain node card.
+fn format_node_subtitle(node: &WormholeNode) -> String {
+    let rem = node.remaining_hours();
+    if node.parent_id.is_none() {
+        format!("{} • HOME", node.wh_class)
+    } else if node.lifetime_state == LifetimeState::NoTimer {
+        format!("{} • No Timer", node.wh_class)
+    } else if rem <= 0.0 {
+        format!("{} • EXPIRED", node.wh_class)
+    } else {
+        format!("{} • {:.1}h", node.wh_class, rem)
+    }
+}
+
+/// Draw viewport-culled wormhole system node cards and update `selected_node_id` on click.
+fn draw_chain_nodes(ctx: &WhCanvasCtx<'_>, state: &mut WormholeTabState, click_pos: Option<Pos2>) {
+    let title_font = FontId::proportional((12.0 * ctx.zoom).clamp(8.0, 16.0));
+    let sub_font = FontId::proportional((10.0 * ctx.zoom).clamp(7.0, 14.0));
+    for n in &state.chain.nodes {
+        let Some(&nr_w) = state.world_rects.get(&n.id) else {
+            continue;
+        };
+        let nr = nr_w.translate(ctx.origin_offset);
+        if let Some(cp) = click_pos
+            && nr.contains(cp)
+        {
+            state.selected_node_id = n.id;
+        }
+        if !nr.intersects(ctx.cull_rect) {
+            continue;
+        }
+        let is_sel = n.id == state.selected_node_id;
+        let cls_col = wh_class_color(&n.wh_class);
+        let fill = if is_sel {
+            theme::BURNT_IRON_LIGHT
+        } else {
+            theme::VOID_PANEL
+        };
+        let stroke = if is_sel {
+            Stroke::new(2.0_f32, theme::HUD_CYAN)
+        } else {
+            Stroke::new(1.2_f32, cls_col)
+        };
+        ctx.painter.rect_filled(nr, CornerRadius::same(6), fill);
+        ctx.painter
+            .rect_stroke(nr, CornerRadius::same(6), stroke, egui::StrokeKind::Inside);
+        ctx.painter.text(
+            Pos2::new(nr.min.x + 8.0 * ctx.zoom, nr.min.y + 12.0 * ctx.zoom),
+            egui::Align2::LEFT_CENTER,
+            &n.system_name,
+            title_font.clone(),
+            theme::BONE_WHITE,
+        );
+        ctx.painter.text(
+            Pos2::new(nr.min.x + 8.0 * ctx.zoom, nr.min.y + 29.0 * ctx.zoom),
+            egui::Align2::LEFT_CENTER,
+            format_node_subtitle(n),
+            sub_font.clone(),
+            cls_col,
+        );
+    }
+}
+
+/// Render the bottom topology summary line and any transient file/parse status message.
+fn draw_canvas_status_footer(ui: &mut egui::Ui, state: &WormholeTabState, eol_count: usize) {
+    ui.label(
+        RichText::new(format!(
+            "Nodes: {} | Links: {} | EOL: {} | K-Space Exits: {}",
+            state.chain.nodes.len(),
+            state.cached_conns,
+            eol_count,
+            state.cached_kspace_exits
+        ))
+        .color(theme::BONE_MUTED)
+        .small(),
+    );
+    if !state.status_msg.is_empty() {
+        let col = if state.status_is_error {
+            theme::CARTEL_ALERT
+        } else {
+            theme::HUD_CYAN
+        };
+        ui.label(RichText::new(&state.status_msg).color(col).small());
+    }
+}
+
+/// Render the left-column interactive pan/zoom 2D wormhole chain topology canvas.
 fn draw_chain_canvas(ui: &mut egui::Ui, state: &mut WormholeTabState, eol_count: usize) {
     theme::card_frame().show(ui, |ui| {
         ui.set_min_height(ui.available_height());
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new("Chain Topology Graph")
-                    .color(theme::BONE_WHITE)
-                    .strong()
-                    .small(),
-            );
-            if ui.small_button("Reset View").clicked() {
-                state.canvas_pan = Vec2::ZERO;
-                state.canvas_zoom = 1.0;
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.add(theme::crimson_button("+ Add Link")).clicked()
-                    && !state.new_sys_name.trim().is_empty()
-                {
-                    let parent = Some(state.selected_node_id);
-                    let (l_state, l_hrs) = preset_to_lifetime(&state.new_lifetime_preset);
-                    let id = state.chain.add_system_with_options(
-                        &state.new_sys_name,
-                        parent,
-                        &state.new_wh_type,
-                        crate::subsystems::wormhole::WormholeSystemOptions {
-                            class_override: Some(&state.new_sys_class),
-                            mass_state: state.new_mass_state,
-                            lifetime_state: l_state,
-                            lifetime_hours_override: l_hrs,
-                        },
-                    );
-                    state.selected_node_id = id;
-                    state.new_sys_name.clear();
-                }
-                egui::ComboBox::from_id_salt("wh_new_life")
-                    .selected_text(&state.new_lifetime_preset)
-                    .width(66.0)
-                    .show_ui(ui, |ui| {
-                        for p in ["Auto", "24h", "16h", "48h", "4h EOL", "2h EOL", "No Timer"] {
-                            ui.selectable_value(&mut state.new_lifetime_preset, p.to_string(), p);
-                        }
-                    });
-                egui::ComboBox::from_id_salt("wh_new_cls")
-                    .selected_text(&state.new_sys_class)
-                    .width(60.0)
-                    .show_ui(ui, |ui| {
-                        for &c in WH_CLASS_OPTIONS {
-                            ui.selectable_value(&mut state.new_sys_class, c.to_string(), c);
-                        }
-                    });
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.new_wh_type)
-                        .desired_width(48.0)
-                        .hint_text("K162"),
-                );
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.new_sys_name)
-                        .desired_width(88.0)
-                        .hint_text("System..."),
-                );
-            });
-        });
+        draw_canvas_toolbar(ui, state);
 
         let canvas_h = (ui.available_height() - 48.0).max(240.0);
         let (rect, resp) = ui.allocate_exact_size(
             Vec2::new(ui.available_width(), canvas_h),
             Sense::click_and_drag(),
         );
-        if resp.dragged() {
-            state.canvas_pan += resp.drag_delta();
-        }
-        if !state.canvas_pan.x.is_finite() || !state.canvas_pan.y.is_finite() {
-            state.canvas_pan = Vec2::ZERO;
-        } else {
-            state.canvas_pan.x = state.canvas_pan.x.clamp(-20_000.0, 20_000.0);
-            state.canvas_pan.y = state.canvas_pan.y.clamp(-20_000.0, 20_000.0);
-        }
-
-        if !state.canvas_zoom.is_finite() {
-            state.canvas_zoom = 1.0;
-        }
-        if resp.hovered() {
-            let scroll = ui.input(|i| i.raw_scroll_delta.y);
-            if scroll.is_finite() && scroll.abs() > 0.1 {
-                let factor = (scroll * 0.0015).clamp(-0.5, 0.5).exp();
-                state.canvas_zoom = (state.canvas_zoom * factor).clamp(0.45, 2.2);
-            }
-        }
-        state.canvas_zoom = state.canvas_zoom.clamp(0.45, 2.2);
+        handle_wh_canvas_pan_zoom(ui, state, &resp);
 
         state.ensure_layout_cached();
-        let origin_offset = rect.min.to_vec2() + state.canvas_pan;
-        let cull_rect = rect.expand(40.0);
-        let z = state.canvas_zoom;
-
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, CornerRadius::same(6), theme::BLACKENED_METAL);
         painter.rect_stroke(
@@ -643,143 +831,403 @@ fn draw_chain_canvas(ui: &mut egui::Ui, state: &mut WormholeTabState, eol_count:
             egui::StrokeKind::Inside,
         );
 
-        // Tree edges (culled to visible viewport)
-        let edge_font = FontId::proportional((10.0 * z).clamp(7.0, 14.0));
-        for n in &state.chain.nodes {
-            if let Some(pid) = n.parent_id
-                && let (Some(&pr_w), Some(&cr_w)) =
-                    (state.world_rects.get(&pid), state.world_rects.get(&n.id))
-            {
-                let pr = pr_w.translate(origin_offset);
-                let cr = cr_w.translate(origin_offset);
-                let p0 = Pos2::new(pr.max.x, pr.center().y);
-                let p1 = Pos2::new(cr.min.x, cr.center().y);
-                if !Rect::from_two_pos(p0, p1).intersects(cull_rect) {
-                    continue;
-                }
-                let col = mass_edge_color(n.mass_state, n.lifetime_state);
-                painter.line_segment([p0, p1], Stroke::new(2.0_f32, col));
-                let mid = Pos2::new((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5 - 8.0 * z);
-                painter.text(
-                    mid,
-                    egui::Align2::CENTER_CENTER,
-                    &n.incoming_wh_type,
-                    edge_font.clone(),
-                    col,
-                );
-            }
-        }
-        // Extra cross-links / loops (culled)
-        for link in &state.chain.extra_links {
-            if let (Some(&r0_w), Some(&r1_w)) = (
-                state.world_rects.get(&link.from_id),
-                state.world_rects.get(&link.to_id),
-            ) {
-                let p0 = r0_w.translate(origin_offset).center();
-                let p1 = r1_w.translate(origin_offset).center();
-                if !Rect::from_two_pos(p0, p1).intersects(cull_rect) {
-                    continue;
-                }
-                let col = mass_edge_color(link.mass_state, link.lifetime_state);
-                painter.line_segment([p0, p1], Stroke::new(1.5_f32, col));
-            }
-        }
-
-        // Nodes (culled)
+        let canvas_ctx = WhCanvasCtx {
+            painter: &painter,
+            origin_offset: rect.min.to_vec2() + state.canvas_pan,
+            cull_rect: rect.expand(40.0),
+            zoom: state.canvas_zoom,
+        };
+        draw_chain_edges(&canvas_ctx, state);
         let click_pos = if resp.clicked() {
             resp.interact_pointer_pos()
         } else {
             None
         };
-        let title_font = FontId::proportional((12.0 * z).clamp(8.0, 16.0));
-        let sub_font = FontId::proportional((10.0 * z).clamp(7.0, 14.0));
-        for n in &state.chain.nodes {
-            let Some(&nr_w) = state.world_rects.get(&n.id) else {
-                continue;
-            };
-            let nr = nr_w.translate(origin_offset);
-            if let Some(cp) = click_pos
-                && nr.contains(cp)
-            {
-                state.selected_node_id = n.id;
-            }
-            if !nr.intersects(cull_rect) {
-                continue;
-            }
-            let is_sel = n.id == state.selected_node_id;
-            let cls_col = wh_class_color(&n.wh_class);
-            let fill = if is_sel {
-                theme::BURNT_IRON_LIGHT
-            } else {
-                theme::VOID_PANEL
-            };
-            let stroke = if is_sel {
-                Stroke::new(2.0_f32, theme::HUD_CYAN)
-            } else {
-                Stroke::new(1.2_f32, cls_col)
-            };
-            painter.rect_filled(nr, CornerRadius::same(6), fill);
-            painter.rect_stroke(nr, CornerRadius::same(6), stroke, egui::StrokeKind::Inside);
-            painter.text(
-                Pos2::new(nr.min.x + 8.0 * z, nr.min.y + 12.0 * z),
-                egui::Align2::LEFT_CENTER,
-                &n.system_name,
-                title_font.clone(),
-                theme::BONE_WHITE,
-            );
-            let rem = n.remaining_hours();
-            let sub = if n.parent_id.is_none() {
-                format!("{} • HOME", n.wh_class)
-            } else if n.lifetime_state == LifetimeState::NoTimer {
-                format!("{} • No Timer", n.wh_class)
-            } else if rem <= 0.0 {
-                format!("{} • EXPIRED", n.wh_class)
-            } else {
-                format!("{} • {:.1}h", n.wh_class, rem)
-            };
-            painter.text(
-                Pos2::new(nr.min.x + 8.0 * z, nr.min.y + 29.0 * z),
-                egui::Align2::LEFT_CENTER,
-                sub,
-                sub_font.clone(),
-                cls_col,
+        draw_chain_nodes(&canvas_ctx, state, click_pos);
+        draw_canvas_status_footer(ui, state, eol_count);
+    });
+}
+
+/// Deferred mutations collected while rendering the selected wormhole node inspector.
+#[derive(Default)]
+struct SelectedNodeActions {
+    log_jump_kg: Option<u64>,
+    reset_mass: bool,
+    remove_sig_id: Option<String>,
+    manual_add: Option<(String, String, String)>,
+    probe_to_ingest: Option<String>,
+}
+
+/// Computed pixel widths for each column in the cosmic signatures table.
+struct SigTableCols {
+    id: f32,
+    group: f32,
+    name: f32,
+    pct: f32,
+    updated: f32,
+}
+
+impl SigTableCols {
+    /// Derive proportional column widths from the available well width.
+    fn from_width(avail_w: f32) -> Self {
+        let id = (avail_w * 0.16).max(58.0);
+        let group = (avail_w * 0.19).max(66.0);
+        let pct = (avail_w * 0.11).max(42.0);
+        let updated = (avail_w * 0.15).max(54.0);
+        let act = 26.0;
+        let name = (avail_w - id - group - pct - updated - act - 24.0).max(70.0);
+        Self {
+            id,
+            group,
+            name,
+            pct,
+            updated,
+        }
+    }
+}
+
+/// Render the selected node title row (system name, class, weather pill, and statics).
+fn draw_node_header(ui: &mut egui::Ui, node: &WormholeNode) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(&node.system_name)
+                .color(theme::BONE_WHITE)
+                .size(15.0)
+                .strong(),
+        );
+        ui.label(
+            RichText::new(&node.wh_class)
+                .color(wh_class_color(&node.wh_class))
+                .strong(),
+        );
+        if let Some(ref eff) = node.effect {
+            theme::status_pill(
+                ui,
+                eff,
+                theme::HUD_AMBER,
+                theme::VOID_PANEL,
+                theme::HUD_AMBER,
             );
         }
-
-        ui.label(
-            RichText::new(format!(
-                "Nodes: {} | Links: {} | EOL: {} | K-Space Exits: {}",
-                state.chain.nodes.len(),
-                state.cached_conns,
-                eol_count,
-                state.cached_kspace_exits
-            ))
-            .color(theme::BONE_MUTED)
-            .small(),
-        );
-        if !state.status_msg.is_empty() {
-            let col = if state.status_is_error {
-                theme::CARTEL_ALERT
-            } else {
-                theme::HUD_CYAN
-            };
-            ui.label(RichText::new(&state.status_msg).color(col).small());
+        if !node.statics.is_empty() {
+            ui.label(
+                RichText::new(format!("Statics: {}", node.statics.join(", ")))
+                    .color(theme::HUD_CYAN)
+                    .small(),
+            );
         }
     });
 }
 
+/// Render incoming wormhole mass stats, quick roll jump buttons, and mass/lifetime selectors.
+fn draw_node_mass_controls(
+    ui: &mut egui::Ui,
+    node: &mut WormholeNode,
+    actions: &mut SelectedNodeActions,
+) {
+    if node.parent_id.is_none() {
+        return;
+    }
+    let max_m = node.max_mass_kg.max(1);
+    let pct_rem = (1.0 - (node.mass_used_kg as f64 / max_m as f64)).clamp(0.0, 1.0);
+    let wh_dest = WormholeChain::lookup_wormhole_type(&node.incoming_wh_type)
+        .map(|w| format!("Dest: {}", w.dest))
+        .unwrap_or_default();
+    ui.label(
+        RichText::new(format!(
+            "Link {} {} | Max Mass: {:.0}M kg | Max Jump: {:.0}M kg | Used: {:.0}M kg ({:.0}% left)",
+            node.incoming_wh_type,
+            wh_dest,
+            node.max_mass_kg as f64 / 1_000_000.0,
+            node.jump_mass_kg as f64 / 1_000_000.0,
+            node.mass_used_kg as f64 / 1_000_000.0,
+            pct_rem * 100.0
+        ))
+        .color(theme::BONE_IVORY)
+        .small(),
+    );
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Roll:").small());
+        for (label, hint, mass_kg) in [
+            ("+20M", "Cruiser / Destroyer", 20_000_000_u64),
+            ("+100M", "Battleship Cold", 100_000_000_u64),
+            ("+200M", "Battleship Hot (MWD/Higgs)", 200_000_000_u64),
+            ("+300M", "Heavy Roller", 300_000_000_u64),
+        ] {
+            if ui.small_button(label).on_hover_text(hint).clicked() {
+                actions.log_jump_kg = Some(mass_kg);
+            }
+        }
+        if ui.small_button("Reset").clicked() {
+            actions.reset_mass = true;
+        }
+        ui.separator();
+        egui::ComboBox::from_id_salt("wh_mass_cb")
+            .selected_text(node.mass_state.as_str())
+            .width(106.0)
+            .show_ui(ui, |ui| {
+                for m in MassState::ALL {
+                    ui.selectable_value(&mut node.mass_state, m, m.as_str());
+                }
+            });
+        egui::ComboBox::from_id_salt("wh_life_cb")
+            .selected_text(node.lifetime_state.as_str())
+            .width(96.0)
+            .show_ui(ui, |ui| {
+                for l in LifetimeState::ALL {
+                    ui.selectable_value(&mut node.lifetime_state, l, l.as_str());
+                }
+            });
+    });
+}
+
+/// Render the wormhole system's anomaly weather modifier summary if an effect is present.
+fn draw_node_weather_summary(ui: &mut egui::Ui, node: &WormholeNode) {
+    if let Some(ref eff) = node.effect
+        && let Some((desc, mods)) = WormholeChain::weather_effects(eff, &node.wh_class)
+    {
+        let mut summary = String::with_capacity(64);
+        for (i, (k, v)) in mods.iter().take(4).enumerate() {
+            if i > 0 {
+                summary.push_str(", ");
+            }
+            let _ = write!(summary, "{}: {:+.0}%", k, v * 100.0);
+        }
+        ui.label(
+            RichText::new(format!("{} ({})", desc, summary))
+                .color(theme::BONE_MUTED)
+                .small(),
+        );
+    }
+}
+
+/// Render a single cosmic signature row and return `true` if its delete button was clicked.
+fn draw_signature_row(
+    ui: &mut egui::Ui,
+    sig: &CosmicSignature,
+    cols: &SigTableCols,
+    row_h: f32,
+) -> bool {
+    let mut removed = false;
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            [cols.id, row_h],
+            egui::Label::new(
+                RichText::new(&sig.sig_id)
+                    .monospace()
+                    .color(theme::HUD_CYAN)
+                    .small(),
+            )
+            .truncate(),
+        );
+        ui.add_sized(
+            [cols.group, row_h],
+            egui::Label::new(RichText::new(&sig.group).small()).truncate(),
+        );
+        ui.add_sized(
+            [cols.name, row_h],
+            egui::Label::new(RichText::new(&sig.name).small()).truncate(),
+        );
+        ui.add_sized(
+            [cols.pct, row_h],
+            egui::Label::new(RichText::new(&sig.signal_pct).small()).truncate(),
+        );
+        ui.add_sized(
+            [cols.updated, row_h],
+            egui::Label::new(
+                RichText::new(&sig.updated_at)
+                    .color(theme::BONE_MUTED)
+                    .small(),
+            )
+            .truncate(),
+        );
+        if ui.small_button("×").clicked() {
+            removed = true;
+        }
+    });
+    removed
+}
+
+/// Render the cosmic signatures header, group filter, and virtualized signature table.
+fn draw_signatures_section(
+    ui: &mut egui::Ui,
+    node: &WormholeNode,
+    sig_filter: &mut String,
+    cached_sig_indices: &[usize],
+    actions: &mut SelectedNodeActions,
+) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(format!("Cosmic Signatures ({})", node.signatures.len()))
+                .color(theme::BONE_WHITE)
+                .strong()
+                .small(),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            egui::ComboBox::from_id_salt("wh_sig_filter")
+                .selected_text(&*sig_filter)
+                .width(88.0)
+                .show_ui(ui, |ui| {
+                    for f in ["All", "Wormhole", "Data", "Relic", "Gas", "Combat"] {
+                        ui.selectable_value(sig_filter, f.to_string(), f);
+                    }
+                });
+        });
+    });
+
+    let sig_h = (ui.available_height() - 125.0).max(110.0);
+    theme::well_frame().show(ui, |ui| {
+        let avail_w = ui.available_width();
+        ui.set_min_size(Vec2::new(avail_w, sig_h));
+        let cols = SigTableCols::from_width(avail_w);
+
+        ui.horizontal(|ui| {
+            ui.add_sized(
+                [cols.id, 18.0],
+                egui::Label::new(RichText::new("Sig ID").strong().small()),
+            );
+            ui.add_sized(
+                [cols.group, 18.0],
+                egui::Label::new(RichText::new("Group").strong().small()),
+            );
+            ui.add_sized(
+                [cols.name, 18.0],
+                egui::Label::new(RichText::new("Name").strong().small()),
+            );
+            ui.add_sized(
+                [cols.pct, 18.0],
+                egui::Label::new(RichText::new("Sig%").strong().small()),
+            );
+            ui.add_sized(
+                [cols.updated, 18.0],
+                egui::Label::new(RichText::new("Updated").strong().small()),
+            );
+        });
+        ui.separator();
+
+        let body_h = (sig_h - 28.0).max(80.0);
+        let row_h = 20.0;
+        ScrollArea::vertical()
+            .id_salt("wh_sigs_scroll")
+            .max_height(body_h)
+            .show_rows(ui, row_h, cached_sig_indices.len(), |ui, range| {
+                for idx in range {
+                    let Some(&sig_idx) = cached_sig_indices.get(idx) else {
+                        continue;
+                    };
+                    let Some(s) = node.signatures.get(sig_idx) else {
+                        continue;
+                    };
+                    if draw_signature_row(ui, s, &cols, row_h) {
+                        actions.remove_sig_id = Some(s.sig_id.clone());
+                    }
+                }
+            });
+    });
+}
+
+/// Render the manual single-signature add row (ID, group selector, site name, `+` button).
+fn draw_manual_sig_input(
+    ui: &mut egui::Ui,
+    manual_sig_id: &mut String,
+    manual_sig_group: &mut String,
+    manual_sig_name: &mut String,
+    actions: &mut SelectedNodeActions,
+) {
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(manual_sig_id)
+                .desired_width(64.0)
+                .hint_text("ABC-123"),
+        );
+        egui::ComboBox::from_id_salt("wh_manual_sig_grp")
+            .selected_text(&*manual_sig_group)
+            .width(96.0)
+            .show_ui(ui, |ui| {
+                for &g in SIGNATURE_GROUPS {
+                    ui.selectable_value(manual_sig_group, g.to_string(), g);
+                }
+            });
+        ui.add(
+            egui::TextEdit::singleline(manual_sig_name)
+                .desired_width((ui.available_width() - 56.0).max(70.0))
+                .hint_text("Site / WH code"),
+        );
+        if ui.add(theme::slate_button("+")).clicked() && !manual_sig_id.trim().is_empty() {
+            actions.manual_add = Some((
+                manual_sig_id.clone(),
+                manual_sig_group.clone(),
+                manual_sig_name.clone(),
+            ));
+            manual_sig_id.clear();
+            manual_sig_name.clear();
+        }
+    });
+}
+
+/// Render the Probe Scanner multiline paste area and "Parse Scan" clipboard/paste button.
+fn draw_probe_scan_input(
+    ui: &mut egui::Ui,
+    probe_paste: &mut String,
+    actions: &mut SelectedNodeActions,
+) {
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::multiline(probe_paste)
+                .desired_width((ui.available_width() - 95.0).max(140.0))
+                .desired_rows(2)
+                .hint_text(
+                    "Paste EVE Probe Scanner rows (or click Parse Scan to read clipboard)...",
+                ),
+        );
+        if ui.add(theme::crimson_button("Parse Scan")).clicked() {
+            let text = if !probe_paste.trim().is_empty() {
+                std::mem::take(probe_paste)
+            } else {
+                read_system_clipboard_text().unwrap_or_default()
+            };
+            if !text.trim().is_empty() {
+                actions.probe_to_ingest = Some(text);
+            }
+        }
+    });
+}
+
+/// Apply deferred mass, signature, and probe-scan mutations to the chain after rendering.
+fn apply_selected_node_actions(
+    state: &mut WormholeTabState,
+    sel_id: usize,
+    actions: SelectedNodeActions,
+) {
+    if let Some(kg) = actions.log_jump_kg {
+        state.chain.log_mass_jump(sel_id, kg);
+    }
+    if actions.reset_mass {
+        state.chain.reset_mass(sel_id);
+    }
+    if let Some(sid) = actions.remove_sig_id {
+        state.chain.remove_signature(sel_id, &sid);
+    }
+    if let Some((sid, grp, nm)) = actions.manual_add {
+        state
+            .chain
+            .add_or_update_signature(sel_id, &sid, &grp, &nm, "100%");
+    }
+    if let Some(text) = actions.probe_to_ingest {
+        let added = state.chain.ingest_probe_scanner(sel_id, &text);
+        state.status_msg = format!("Ingested {} cosmic signature(s).", added);
+        state.status_is_error = false;
+    }
+}
+
+/// Render the right-column inspector for the currently selected wormhole node and its signatures.
 fn draw_selected_node_panel(ui: &mut egui::Ui, state: &mut WormholeTabState) {
     theme::card_frame().show(ui, |ui| {
         ui.set_min_height(ui.available_height());
         let sel_id = state.selected_node_id;
         state.ensure_sig_filter_cached(sel_id);
 
-        let mut log_jump_kg: Option<u64> = None;
-        let mut do_reset_mass = false;
-        let mut remove_sig_id: Option<String> = None;
-        let mut manual_add: Option<(String, String, String)> = None;
-        let mut probe_to_ingest: Option<String> = None;
-
+        let mut actions = SelectedNodeActions::default();
         let WormholeTabState {
             chain,
             sig_filter,
@@ -792,299 +1240,31 @@ fn draw_selected_node_panel(ui: &mut egui::Ui, state: &mut WormholeTabState) {
         } = state;
 
         if let Some(node) = chain.nodes.iter_mut().find(|n| n.id == sel_id) {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(&node.system_name)
-                        .color(theme::BONE_WHITE)
-                        .size(15.0)
-                        .strong(),
-                );
-                ui.label(
-                    RichText::new(&node.wh_class)
-                        .color(wh_class_color(&node.wh_class))
-                        .strong(),
-                );
-                if let Some(ref eff) = node.effect {
-                    theme::status_pill(
-                        ui,
-                        eff,
-                        theme::HUD_AMBER,
-                        theme::VOID_PANEL,
-                        theme::HUD_AMBER,
-                    );
-                }
-                if !node.statics.is_empty() {
-                    ui.label(
-                        RichText::new(format!("Statics: {}", node.statics.join(", ")))
-                            .color(theme::HUD_CYAN)
-                            .small(),
-                    );
-                }
-            });
-
-            if node.parent_id.is_some() {
-                let max_m = node.max_mass_kg.max(1);
-                let pct_rem =
-                    (1.0 - (node.mass_used_kg as f64 / max_m as f64)).clamp(0.0, 1.0);
-                let wh_dest = WormholeChain::lookup_wormhole_type(&node.incoming_wh_type)
-                    .map(|w| format!("Dest: {}", w.dest))
-                    .unwrap_or_default();
-                ui.label(
-                    RichText::new(format!(
-                        "Link {} {} | Max Mass: {:.0}M kg | Max Jump: {:.0}M kg | Used: {:.0}M kg ({:.0}% left)",
-                        node.incoming_wh_type,
-                        wh_dest,
-                        node.max_mass_kg as f64 / 1_000_000.0,
-                        node.jump_mass_kg as f64 / 1_000_000.0,
-                        node.mass_used_kg as f64 / 1_000_000.0,
-                        pct_rem * 100.0
-                    ))
-                    .color(theme::BONE_IVORY)
-                    .small(),
-                );
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Roll:").small());
-                    if ui
-                        .small_button("+20M")
-                        .on_hover_text("Cruiser / Destroyer")
-                        .clicked()
-                    {
-                        log_jump_kg = Some(20_000_000);
-                    }
-                    if ui
-                        .small_button("+100M")
-                        .on_hover_text("Battleship Cold")
-                        .clicked()
-                    {
-                        log_jump_kg = Some(100_000_000);
-                    }
-                    if ui
-                        .small_button("+200M")
-                        .on_hover_text("Battleship Hot (MWD/Higgs)")
-                        .clicked()
-                    {
-                        log_jump_kg = Some(200_000_000);
-                    }
-                    if ui
-                        .small_button("+300M")
-                        .on_hover_text("Heavy Roller")
-                        .clicked()
-                    {
-                        log_jump_kg = Some(300_000_000);
-                    }
-                    if ui.small_button("Reset").clicked() {
-                        do_reset_mass = true;
-                    }
-                    ui.separator();
-                    egui::ComboBox::from_id_salt("wh_mass_cb")
-                        .selected_text(node.mass_state.as_str())
-                        .width(106.0)
-                        .show_ui(ui, |ui| {
-                            for m in MassState::ALL {
-                                ui.selectable_value(&mut node.mass_state, m, m.as_str());
-                            }
-                        });
-                    egui::ComboBox::from_id_salt("wh_life_cb")
-                        .selected_text(node.lifetime_state.as_str())
-                        .width(96.0)
-                        .show_ui(ui, |ui| {
-                            for l in LifetimeState::ALL {
-                                ui.selectable_value(&mut node.lifetime_state, l, l.as_str());
-                            }
-                        });
-                });
-            }
-
-            if let Some(ref eff) = node.effect
-                && let Some((desc, mods)) = WormholeChain::weather_effects(eff, &node.wh_class)
-            {
-                let mut summary = String::with_capacity(64);
-                for (i, (k, v)) in mods.iter().take(4).enumerate() {
-                    if i > 0 {
-                        summary.push_str(", ");
-                    }
-                    let _ = write!(summary, "{}: {:+.0}%", k, v * 100.0);
-                }
-                ui.label(
-                    RichText::new(format!("{} ({})", desc, summary))
-                        .color(theme::BONE_MUTED)
-                        .small(),
-                );
-            }
-
+            draw_node_header(ui, node);
+            draw_node_mass_controls(ui, node, &mut actions);
+            draw_node_weather_summary(ui, node);
             ui.add(
                 egui::TextEdit::singleline(&mut node.notes)
                     .desired_width(f32::INFINITY)
                     .hint_text("System tactical notes..."),
             );
             ui.separator();
-
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!("Cosmic Signatures ({})", node.signatures.len()))
-                        .color(theme::BONE_WHITE)
-                        .strong()
-                        .small(),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    egui::ComboBox::from_id_salt("wh_sig_filter")
-                        .selected_text(&*sig_filter)
-                        .width(88.0)
-                        .show_ui(ui, |ui| {
-                            for f in ["All", "Wormhole", "Data", "Relic", "Gas", "Combat"] {
-                                ui.selectable_value(sig_filter, f.to_string(), f);
-                            }
-                        });
-                });
-            });
-
-            let sig_h = (ui.available_height() - 125.0).max(110.0);
-            theme::well_frame().show(ui, |ui| {
-                let avail_w = ui.available_width();
-                ui.set_min_size(Vec2::new(avail_w, sig_h));
-                let c_id = (avail_w * 0.16).max(58.0);
-                let c_grp = (avail_w * 0.19).max(66.0);
-                let c_pct = (avail_w * 0.11).max(42.0);
-                let c_upd = (avail_w * 0.15).max(54.0);
-                let c_act = 26.0;
-                let c_name = (avail_w - c_id - c_grp - c_pct - c_upd - c_act - 24.0).max(70.0);
-
-                ui.horizontal(|ui| {
-                    ui.add_sized([c_id, 18.0], egui::Label::new(RichText::new("Sig ID").strong().small()));
-                    ui.add_sized([c_grp, 18.0], egui::Label::new(RichText::new("Group").strong().small()));
-                    ui.add_sized([c_name, 18.0], egui::Label::new(RichText::new("Name").strong().small()));
-                    ui.add_sized([c_pct, 18.0], egui::Label::new(RichText::new("Sig%").strong().small()));
-                    ui.add_sized([c_upd, 18.0], egui::Label::new(RichText::new("Updated").strong().small()));
-                });
-                ui.separator();
-
-                let body_h = (sig_h - 28.0).max(80.0);
-                let row_h = 20.0;
-                ScrollArea::vertical()
-                    .id_salt("wh_sigs_scroll")
-                    .max_height(body_h)
-                    .show_rows(ui, row_h, cached_sig_indices.len(), |ui, range| {
-                        for idx in range {
-                            let Some(&sig_idx) = cached_sig_indices.get(idx) else {
-                                continue;
-                            };
-                            let Some(s) = node.signatures.get(sig_idx) else {
-                                continue;
-                            };
-                            ui.horizontal(|ui| {
-                                ui.add_sized(
-                                    [c_id, row_h],
-                                    egui::Label::new(
-                                        RichText::new(&s.sig_id)
-                                            .monospace()
-                                            .color(theme::HUD_CYAN)
-                                            .small(),
-                                    )
-                                    .truncate(),
-                                );
-                                ui.add_sized(
-                                    [c_grp, row_h],
-                                    egui::Label::new(RichText::new(&s.group).small()).truncate(),
-                                );
-                                ui.add_sized(
-                                    [c_name, row_h],
-                                    egui::Label::new(RichText::new(&s.name).small()).truncate(),
-                                );
-                                ui.add_sized(
-                                    [c_pct, row_h],
-                                    egui::Label::new(RichText::new(&s.signal_pct).small()).truncate(),
-                                );
-                                ui.add_sized(
-                                    [c_upd, row_h],
-                                    egui::Label::new(
-                                        RichText::new(&s.updated_at)
-                                            .color(theme::BONE_MUTED)
-                                            .small(),
-                                    )
-                                    .truncate(),
-                                );
-                                if ui.small_button("×").clicked() {
-                                    remove_sig_id = Some(s.sig_id.clone());
-                                }
-                            });
-                        }
-                    });
-            });
-
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(manual_sig_id)
-                        .desired_width(64.0)
-                        .hint_text("ABC-123"),
-                );
-                egui::ComboBox::from_id_salt("wh_manual_sig_grp")
-                    .selected_text(&*manual_sig_group)
-                    .width(96.0)
-                    .show_ui(ui, |ui| {
-                        for &g in SIGNATURE_GROUPS {
-                            ui.selectable_value(manual_sig_group, g.to_string(), g);
-                        }
-                    });
-                ui.add(
-                    egui::TextEdit::singleline(manual_sig_name)
-                        .desired_width((ui.available_width() - 56.0).max(70.0))
-                        .hint_text("Site / WH code"),
-                );
-                if ui.add(theme::slate_button("+")).clicked() && !manual_sig_id.trim().is_empty() {
-                    manual_add = Some((
-                        manual_sig_id.clone(),
-                        manual_sig_group.clone(),
-                        manual_sig_name.clone(),
-                    ));
-                    manual_sig_id.clear();
-                    manual_sig_name.clear();
-                }
-            });
-
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::multiline(probe_paste)
-                        .desired_width((ui.available_width() - 95.0).max(140.0))
-                        .desired_rows(2)
-                        .hint_text(
-                            "Paste EVE Probe Scanner rows (or click Parse Scan to read clipboard)...",
-                        ),
-                );
-                if ui.add(theme::crimson_button("Parse Scan")).clicked() {
-                    let text = if !probe_paste.trim().is_empty() {
-                        std::mem::take(probe_paste)
-                    } else {
-                        read_system_clipboard_text().unwrap_or_default()
-                    };
-                    if !text.trim().is_empty() {
-                        probe_to_ingest = Some(text);
-                    }
-                }
-            });
+            draw_signatures_section(ui, node, sig_filter, cached_sig_indices, &mut actions);
+            draw_manual_sig_input(
+                ui,
+                manual_sig_id,
+                manual_sig_group,
+                manual_sig_name,
+                &mut actions,
+            );
+            draw_probe_scan_input(ui, probe_paste, &mut actions);
         }
 
-        if let Some(kg) = log_jump_kg {
-            state.chain.log_mass_jump(sel_id, kg);
-        }
-        if do_reset_mass {
-            state.chain.reset_mass(sel_id);
-        }
-        if let Some(sid) = remove_sig_id {
-            state.chain.remove_signature(sel_id, &sid);
-        }
-        if let Some((sid, grp, nm)) = manual_add {
-            state
-                .chain
-                .add_or_update_signature(sel_id, &sid, &grp, &nm, "100%");
-        }
-        if let Some(text) = probe_to_ingest {
-            let added = state.chain.ingest_probe_scanner(sel_id, &text);
-            state.status_msg = format!("Ingested {} cosmic signature(s).", added);
-            state.status_is_error = false;
-        }
+        apply_selected_node_actions(state, sel_id, actions);
     });
 }
 
+/// Render the Anokis Wormhole Chain Mapper tab (top bar, chain graph canvas, and node inspector).
 pub fn show(ui: &mut egui::Ui, state: &mut WormholeTabState) {
     state.ensure_initialized();
     state.poll_file_op();

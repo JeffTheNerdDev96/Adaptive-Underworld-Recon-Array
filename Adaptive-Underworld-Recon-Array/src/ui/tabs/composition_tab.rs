@@ -1,3 +1,8 @@
+//! Tab 4: Fleet Composition & Matchup Analyzer.
+//!
+//! Renders side-by-side friendly and hostile fleet composition inputs,
+//! a debounced per-role tactical breakdown table, and engagement verdict notes.
+
 // ==============================================================================
 // Adaptive Underworld Recon Array (A.U.R.A.) — Standard Edition
 // Copyright (C) 2026 JeffTheNerdDev96
@@ -13,18 +18,30 @@ use crate::subsystems::fleet_comp::{
     preformat_matchup_role_rows,
 };
 use crate::ui::theme;
-use egui::{RichText, ScrollArea};
+use egui::{Color32, RichText, ScrollArea};
 use std::hash::Hasher;
 use std::time::{Duration, Instant};
 
 const COMP_DEBOUNCE_MS: u64 = 150;
 const COMP_REPAINT_MS: u64 = 160;
 
+/// Pre-formatted role breakdown row bundled with its signed delta string.
 struct CachedRoleDisplay {
     row: PreformattedRoleRow,
     delta_str: String,
 }
 
+/// Display metadata for a fleet composition paste card.
+struct FleetInputCardSpec<'a> {
+    title: &'a str,
+    hint: &'a str,
+    summary: &'a str,
+    doctrine: &'a str,
+    pill_fg: Color32,
+    pill_bg: Color32,
+}
+
+/// Persistent UI state and evaluation caches for the Fleet Composition tab.
 pub struct CompositionTabState {
     pub friendly_input: String,
     pub hostile_input: String,
@@ -67,6 +84,7 @@ impl Default for CompositionTabState {
     }
 }
 
+/// Computes a fast non-cryptographic hash of a fleet input string for change detection.
 fn hash_str(s: &str) -> u64 {
     let mut h = FxHasher::default();
     h.write_usize(s.len());
@@ -74,6 +92,7 @@ fn hash_str(s: &str) -> u64 {
     h.finish()
 }
 
+/// Computes a compact signature over a `MatchupAssessment` to detect external mutations.
 fn assessment_signature(a: &MatchupAssessment) -> u64 {
     let mut h = FxHasher::default();
     h.write_usize(a.friendly.total_ships);
@@ -104,6 +123,7 @@ fn assessment_signature(a: &MatchupAssessment) -> u64 {
 }
 
 impl CompositionTabState {
+    /// Rebuilds the pre-formatted role table and fleet summary strings from `self.assessment`.
     pub fn refresh_cache(&mut self) {
         self.initialized = true;
         self.cached_friendly_hash = hash_str(&self.friendly_input);
@@ -126,6 +146,7 @@ impl CompositionTabState {
         );
     }
 
+    /// Evaluates the current friendly and hostile fleet inputs and refreshes display caches.
     fn run_evaluation(&mut self) {
         self.pending_eval_at = None;
         self.assessment = evaluate_matchup(&self.friendly_input, &self.hostile_input);
@@ -133,7 +154,8 @@ impl CompositionTabState {
     }
 }
 
-pub fn show(ui: &mut egui::Ui, state: &mut CompositionTabState) {
+/// Synchronizes initial, externally mutated, or debounced fleet composition evaluations.
+fn sync_composition_state(ui: &egui::Ui, state: &mut CompositionTabState) {
     let cur_sig = assessment_signature(&state.assessment);
     let cur_f_hash = hash_str(&state.friendly_input);
     let cur_h_hash = hash_str(&state.hostile_input);
@@ -163,86 +185,74 @@ pub fn show(ui: &mut egui::Ui, state: &mut CompositionTabState) {
         // External input change without assessment update
         state.run_evaluation();
     }
+}
 
-    theme::tab_kicker(ui, "COMPOSITION");
+/// Renders a single fleet paste card with optional detected doctrine badge and hull summary.
+fn show_fleet_input_card(
+    ui: &mut egui::Ui,
+    input: &mut String,
+    spec: FleetInputCardSpec<'_>,
+) -> bool {
+    let mut changed = false;
+    theme::card_frame().show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(spec.title)
+                    .color(theme::BONE_IVORY)
+                    .small()
+                    .strong(),
+            );
+            if !spec.doctrine.is_empty() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    theme::status_pill(ui, spec.doctrine, spec.pill_fg, spec.pill_bg, spec.pill_fg);
+                });
+            }
+        });
+        let resp = ui.add(
+            egui::TextEdit::multiline(input)
+                .desired_width(f32::INFINITY)
+                .desired_rows(5)
+                .code_editor()
+                .hint_text(spec.hint),
+        );
+        if resp.changed() {
+            changed = true;
+        }
+        ui.label(RichText::new(spec.summary).color(theme::BONE_MUTED).small());
+    });
+    changed
+}
 
-    // Top 2-column paste cards
+/// Renders the top two-column friendly and hostile paste cards and schedules debounced evaluation.
+fn show_fleet_input_columns(ui: &mut egui::Ui, state: &mut CompositionTabState) {
     let mut friendly_changed = false;
     let mut hostile_changed = false;
-    ui.columns(2, |cols| {
-        theme::card_frame().show(&mut cols[0], |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Friendly fleet (Fleet window / overview)")
-                        .color(theme::BONE_IVORY)
-                        .small()
-                        .strong(),
-                );
-                if !state.assessment.friendly.detected_doctrine.is_empty() {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        theme::status_pill(
-                            ui,
-                            &state.assessment.friendly.detected_doctrine,
-                            theme::STATUS_ONLINE,
-                            theme::STATUS_ONLINE_BG,
-                            theme::STATUS_ONLINE,
-                        );
-                    });
-                }
-            });
-            let r = ui.add(
-                egui::TextEdit::multiline(&mut state.friendly_input)
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(5)
-                    .code_editor()
-                    .hint_text("Paste friendly hulls — fleet window, overview, intel, or a list."),
-            );
-            if r.changed() {
-                friendly_changed = true;
-            }
-            ui.label(
-                RichText::new(&state.cached_friendly_summary)
-                    .color(theme::BONE_MUTED)
-                    .small(),
-            );
-        });
 
-        theme::card_frame().show(&mut cols[1], |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Hostile D-scan / overview")
-                        .color(theme::BONE_IVORY)
-                        .small()
-                        .strong(),
-                );
-                if !state.assessment.hostile.detected_doctrine.is_empty() {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        theme::status_pill(
-                            ui,
-                            &state.assessment.hostile.detected_doctrine,
-                            theme::CARTEL_ALERT,
-                            theme::CARTEL_CRIMSON_DIM,
-                            theme::CARTEL_ALERT,
-                        );
-                    });
-                }
-            });
-            let r = ui.add(
-                egui::TextEdit::multiline(&mut state.hostile_input)
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(5)
-                    .code_editor()
-                    .hint_text("Paste hostile D-scan, overview, or intel channel lines."),
-            );
-            if r.changed() {
-                hostile_changed = true;
-            }
-            ui.label(
-                RichText::new(&state.cached_hostile_summary)
-                    .color(theme::BONE_MUTED)
-                    .small(),
-            );
-        });
+    ui.columns(2, |cols| {
+        friendly_changed = show_fleet_input_card(
+            &mut cols[0],
+            &mut state.friendly_input,
+            FleetInputCardSpec {
+                title: "Friendly fleet (Fleet window / overview)",
+                hint: "Paste friendly hulls — fleet window, overview, intel, or a list.",
+                summary: &state.cached_friendly_summary,
+                doctrine: &state.assessment.friendly.detected_doctrine,
+                pill_fg: theme::STATUS_ONLINE,
+                pill_bg: theme::STATUS_ONLINE_BG,
+            },
+        );
+        hostile_changed = show_fleet_input_card(
+            &mut cols[1],
+            &mut state.hostile_input,
+            FleetInputCardSpec {
+                title: "Hostile D-scan / overview",
+                hint: "Paste hostile D-scan, overview, or intel channel lines.",
+                summary: &state.cached_hostile_summary,
+                doctrine: &state.assessment.hostile.detected_doctrine,
+                pill_fg: theme::CARTEL_ALERT,
+                pill_bg: theme::CARTEL_CRIMSON_DIM,
+            },
+        );
     });
 
     if friendly_changed || hostile_changed {
@@ -252,19 +262,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut CompositionTabState) {
         ui.ctx()
             .request_repaint_after(Duration::from_millis(COMP_REPAINT_MS));
     }
+}
 
-    // Full-width Auto-Analyze Matchup button
-    if ui
-        .add_sized(
-            egui::vec2(ui.available_width(), 28.0),
-            theme::crimson_button("Auto-Analyze Matchup"),
-        )
-        .clicked()
-    {
-        state.run_evaluation();
-    }
-
-    // Middle: Tactical breakdown table with cached pre-formatted per-role hull breakdowns
+/// Renders the per-role friendly vs. hostile hull count and delta breakdown table.
+fn show_tactical_breakdown_table(ui: &mut egui::Ui, state: &CompositionTabState) {
     ui.label(
         RichText::new("Tactical breakdown")
             .color(theme::BONE_IVORY)
@@ -304,8 +305,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut CompositionTabState) {
                     });
             });
     });
+}
 
-    // Bottom: Engagement assessment & Primary calling order
+/// Renders the engagement verdict, tactical notes, and recommended primary calling order.
+fn show_engagement_verdict_panel(ui: &mut egui::Ui, state: &CompositionTabState) {
     ui.label(
         RichText::new("Engagement assessment & Primary priority")
             .color(theme::BONE_IVORY)
@@ -349,4 +352,25 @@ pub fn show(ui: &mut egui::Ui, state: &mut CompositionTabState) {
                 }
             });
     });
+}
+
+/// Renders Tab 4: the Fleet Composition & Matchup Analyzer interface.
+pub fn show(ui: &mut egui::Ui, state: &mut CompositionTabState) {
+    sync_composition_state(ui, state);
+
+    theme::tab_kicker(ui, "COMPOSITION");
+    show_fleet_input_columns(ui, state);
+
+    if ui
+        .add_sized(
+            egui::vec2(ui.available_width(), 28.0),
+            theme::crimson_button("Auto-Analyze Matchup"),
+        )
+        .clicked()
+    {
+        state.run_evaluation();
+    }
+
+    show_tactical_breakdown_table(ui, state);
+    show_engagement_verdict_panel(ui, state);
 }

@@ -104,9 +104,9 @@ Run these from the repository root. They build from source, so Rust (`cargo`) mu
 
 | Platform | Command | Options | Installs to |
 | :--- | :--- | :--- | :--- |
-| Windows | `.\installers\install-windows.ps1` | `-DesktopShortcut`, `-SkipBuild`, `-Uninstall` | `%LOCALAPPDATA%\Programs\AURA-Standard` |
-| Linux | `bash installers/install-linux.sh` | `--install-deps` (installs system packages with sudo), `--uninstall` | `~/.local/bin`, plus a desktop entry and icon under `~/.local/share` |
-| macOS | `bash installers/install-macos.sh` | `--system`, `--uninstall` | `~/Applications/AURA.app`, or `/Applications/AURA.app` with `--system` |
+| Windows | `.\release\installers\install-windows.ps1` | `-DesktopShortcut`, `-SkipBuild`, `-Uninstall` | `%LOCALAPPDATA%\Programs\AURA-Standard` |
+| Linux | `bash release/installers/install-linux.sh` | `--install-deps` (installs system packages with sudo), `--uninstall` | `~/.local/bin`, plus a desktop entry and icon under `~/.local/share` |
+| macOS | `bash release/installers/install-macos.sh` | `--system`, `--uninstall` | `~/Applications/AURA.app`, or `/Applications/AURA.app` with `--system` |
 
 None of the scripts needs administrator rights, except `--install-deps` on Linux and `--system` on macOS if the folder is not writable. The Windows uninstall keeps your settings.
 

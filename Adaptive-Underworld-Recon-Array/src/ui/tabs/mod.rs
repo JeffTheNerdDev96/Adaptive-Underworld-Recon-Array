@@ -5,6 +5,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // ==============================================================================
 
+//! Individual `egui` tab views for each A.U.R.A. tactical subsystem.
+
 pub mod combat_tab;
 pub mod composition_tab;
 pub mod dscan_tab;

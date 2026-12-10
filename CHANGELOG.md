@@ -55,8 +55,20 @@ This edition is in active development as **`v1.0.0-beta`** for launch alongside 
   - Fixed `i64::MIN.abs()` panics (`unsigned_abs()`) in `map.rs` and `intel.rs`, `0.45` Highsec `f64` security boundary rounding in `map.rs`, `remaining_hours` underflow and `set_home_system` grandparent topology breakage in `wormhole.rs`, `MassState::Verge` transition (`>= 1.10`) and `sanitize_after_load()`, and `saturating_add` totals across `combat.rs`, `dscan.rs`, and `fleet_comp.rs`.
   - Fixed `combat.rs` `amount == 0` volleys, `"jam"` word-boundary false positives, unbounded `active_ewar_map`, out-of-order `ref_ts`, and CSV formula injection; fixed `dscan.rs` Col 1 distance/tactical hijack, `fleet_comp.rs` `0 vs N` ratio and Col 1 Wreck match, `utilities.rs` compressed ore `100×` double-multiplication, `"0m 60s"` survey rounding, exact killmail `Auto` lookup, `walk_pi` depth limit (`<= 16`), `eve_data.rs` deterministic fallback & `" i"` token volume check, and `theme::format_isk` non-finite guards.
 
+#### Refactored & Improved
+
+- **Codebase-Wide Function Decomposition & Complexity Reduction (`src/core/`, `src/subsystems/`, `src/ui/`, `clippy.toml`, `Cargo.toml`):**
+  - Reduced functions > 100 LOC from **71 (9.8%) to 0 (0.0%)** across all 39 production Rust files (max function length **99 LOC**, down from 452 LOC), cut `CC > 15` functions from **92 (12.7%) to 3 (0.2%)**, and lowered peak cyclomatic complexity from **73–78 (`intel.rs:poll_with_gamelog_entries`) to 20 (`apply_poll_batch`)**.
+  - Decomposed peak-complexity subsystem and core parsers/engines into focused, single-responsibility pure helpers across `intel.rs`, `utilities.rs`, `voip_mumble.rs`, `combat.rs`, `fitting.rs`, `dogma_engine.rs`, `xmpp_chat.rs`, `fleet_comp.rs`, `wormhole.rs`, `dscan.rs`, `map.rs`, `eve_data.rs`, `input_safety.rs`, `xml_parser.rs`, `alerts.rs`, and `config.rs`.
+  - Decomposed monolithic `egui` render functions across `src/ui/app.rs`, `src/ui/theme.rs`, and all 10 tab modules (`src/ui/tabs/`) into modular section-level render and polling helpers.
+  - Added `Adaptive-Underworld-Recon-Array/clippy.toml` (`too-many-lines-threshold = 100`, `cognitive-complexity-threshold = 15`, `allow-unwrap-in-tests = true`) and enabled `too_many_lines` and `cognitive_complexity` lints in `Cargo.toml` (`cargo clippy --lib --bins` passes with **0 warnings**).
+- **Comprehensive Rustdoc Coverage (`src/`):**
+  - Brought `//!` module documentation to **100% (39/39 files)**, `pub fn` docstrings to **100% (333/333)**, `pub` type docstrings to **100% (148/148)**, and overall function docstring density from **20.9% to 95.8% (1,241/1,296)** (`cargo doc --no-deps` builds cleanly with 0 warnings).
+
 #### Added
 
+- **In-Crate Unit & Characterization Test Suite (`src/core/`, `src/subsystems/`):**
+  - Added **111 `#[cfg(test)]` unit tests** covering `alerts`, `config`, `eve_data`, `input_safety`, `xml_parser`, `combat`, `dogma_engine`, `dscan`, `fitting`, `fleet_comp`, `intel`, `map`, `utilities`, `voip_mumble`, and `xmpp_chat` (`cargo test`: 111 passed, 0 failed).
 - **Regression Test Suite (`tools/test-debug/tests/regression_tests.rs`):**
   - Added `tools/test-debug/tests/regression_tests.rs` with 42 targeted regression tests (`B01`–`B29`, `T30`–`T42`) covering all fixed P0/P1/P2 defects and boundary/fuzz cases while keeping all 135 existing tests intact (**177 total tests passing**).
 

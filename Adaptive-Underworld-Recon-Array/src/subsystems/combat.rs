@@ -37,6 +37,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
 
+/// Elemental damage channel used by EVE Online weapons and resistances.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DamageType {
     Em,
@@ -46,6 +47,7 @@ pub enum DamageType {
 }
 
 impl DamageType {
+    /// Return the canonical display label for this damage type.
     pub fn as_str(&self) -> &'static str {
         match self {
             DamageType::Em => "EM",
@@ -55,6 +57,7 @@ impl DamageType {
         }
     }
 
+    /// Parse an explicit damage-type token from a gamelog segment (e.g. `"EM"`, `"Thermal"`).
     pub fn from_explicit_token(tok: &str) -> Option<Self> {
         match tok.trim().to_ascii_lowercase().as_str() {
             "em" | "electromagnetic" => Some(Self::Em),
@@ -66,6 +69,7 @@ impl DamageType {
     }
 }
 
+/// Single parsed incoming or outgoing damage volley from an EVE gamelog.
 #[derive(Debug, Clone)]
 pub struct DamageVolley {
     pub recorded_at: Instant,
@@ -82,6 +86,7 @@ pub struct DamageVolley {
     pub quality: String,
 }
 
+/// Single parsed electronic warfare (EWAR) action from an EVE gamelog.
 #[derive(Debug, Clone)]
 pub struct EwarAction {
     pub recorded_at: Instant,
@@ -96,6 +101,7 @@ pub struct EwarAction {
     pub detail: String,
 }
 
+/// Deduplicated active incoming EWAR entry displayed in the threat HUD.
 #[derive(Debug, Clone)]
 pub struct ActiveEwarRow {
     pub attacker: String,
@@ -105,6 +111,7 @@ pub struct ActiveEwarRow {
     pub age_secs: u64,
 }
 
+/// Parsed ship destruction (kill or loss) event.
 #[derive(Debug, Clone)]
 pub struct ShipDestruction {
     pub recorded_at: Instant,
@@ -114,6 +121,7 @@ pub struct ShipDestruction {
     pub is_self: bool,
 }
 
+/// Parsed ore mining cycle event with estimated volume in cubic meters.
 #[derive(Debug, Clone)]
 pub struct MiningCycle {
     pub recorded_at: Instant,
@@ -123,6 +131,7 @@ pub struct MiningCycle {
     pub volume_m3: f64,
 }
 
+/// Parsed shield, armor, or hull repair/boost event.
 #[derive(Debug, Clone)]
 pub struct RepairEvent {
     pub recorded_at: Instant,
@@ -134,6 +143,7 @@ pub struct RepairEvent {
     pub actor: String,
 }
 
+/// Parsed capacitor warfare (neutralizer, nosferatu, or cap transfer) event in GJ.
 #[derive(Debug, Clone)]
 pub struct CapEvent {
     pub recorded_at: Instant,
@@ -146,6 +156,7 @@ pub struct CapEvent {
     pub actor_ship: String,
 }
 
+/// Structured 7-column row rendered in the live combat feed table.
 #[derive(Debug, Clone)]
 pub struct CombatFeedRow {
     pub time_str: String,
@@ -160,6 +171,7 @@ pub struct CombatFeedRow {
     pub is_repair: bool,
 }
 
+/// Typed domain event parsed from a single EVE Online gamelog line.
 #[derive(Debug, Clone)]
 pub enum CombatEvent {
     Damage(DamageVolley),
@@ -170,6 +182,7 @@ pub enum CombatEvent {
     Mining(MiningCycle),
 }
 
+/// Compiled static regular expressions shared across all combat log parsing calls.
 struct CombatRegexes {
     html: Regex,
     dmg_to: Regex,
@@ -193,6 +206,7 @@ struct CombatRegexes {
 
 static COMBAT_RE: OnceLock<CombatRegexes> = OnceLock::new();
 
+/// Lazily initialize and return the compiled combat log regex set.
 fn re() -> &'static CombatRegexes {
     COMBAT_RE.get_or_init(|| CombatRegexes {
         html: Regex::new(r"<[^>]+>").expect("valid static regex"),
@@ -286,6 +300,7 @@ const KINETIC_KW: &[&str] = &[
     "caldari navy",
 ];
 
+/// Case-insensitive ASCII substring search against a pre-lowercased needle.
 #[inline]
 fn contains_ascii_icase(haystack: &[u8], needle_lower: &[u8]) -> bool {
     if needle_lower.is_empty() {
@@ -299,6 +314,7 @@ fn contains_ascii_icase(haystack: &[u8], needle_lower: &[u8]) -> bool {
         .any(|w| w.eq_ignore_ascii_case(needle_lower))
 }
 
+/// Check whether `word_lower` appears in `haystack` delimited by non-alphanumeric ASCII boundaries.
 #[inline]
 fn contains_word_ascii(haystack: &str, word_lower: &str) -> bool {
     let hb = haystack.as_bytes();
@@ -320,6 +336,7 @@ fn contains_word_ascii(haystack: &str, word_lower: &str) -> bool {
     false
 }
 
+/// Return the approximate volume (m³ per unit) for an EVE Online ore name.
 fn ore_unit_volume(name: &str) -> f64 {
     let nb = name.as_bytes();
     const TABLE: &[(&[u8], f64)] = &[
@@ -349,6 +366,7 @@ fn ore_unit_volume(name: &str) -> f64 {
     0.1
 }
 
+/// Parse exactly two ASCII decimal digits into a `u32`.
 #[inline]
 fn parse_2_digits(b: &[u8]) -> Option<u32> {
     if b.len() != 2 || !b[0].is_ascii_digit() || !b[1].is_ascii_digit() {
@@ -357,6 +375,7 @@ fn parse_2_digits(b: &[u8]) -> Option<u32> {
     Some(u32::from(b[0] - b'0') * 10 + u32::from(b[1] - b'0'))
 }
 
+/// Parse exactly four ASCII decimal digits into an `i32`.
 #[inline]
 fn parse_4_digits(b: &[u8]) -> Option<i32> {
     if b.len() != 4 || !b.iter().all(u8::is_ascii_digit) {
@@ -370,6 +389,58 @@ fn parse_4_digits(b: &[u8]) -> Option<i32> {
     )
 }
 
+/// Fast-path parser for standard 19-byte `YYYY.MM.DD HH:MM:SS` EVE timestamps.
+fn parse_eve_timestamp_fast(tb: &[u8]) -> Option<f64> {
+    let y = parse_4_digits(&tb[0..4])?;
+    let mo = parse_2_digits(&tb[5..7])?;
+    let d = parse_2_digits(&tb[8..10])?;
+    let h = parse_2_digits(&tb[11..13])?;
+    let mi = parse_2_digits(&tb[14..16])?;
+    let s = parse_2_digits(&tb[17..19])?;
+    let ts = NaiveDate::from_ymd_opt(y, mo, d)
+        .and_then(|date| date.and_hms_opt(h, mi, s))
+        .map(|dt| dt.and_utc().timestamp() as f64)
+        .unwrap_or_else(|| Utc::now().timestamp() as f64);
+    Some(ts)
+}
+
+/// Fallback parser for EVE timestamps with multiple whitespace characters between date and time.
+fn parse_eve_timestamp_flexible(time_str: &str, tb: &[u8]) -> Option<f64> {
+    if tb.len() < 19 || tb[4] != b'.' || tb[7] != b'.' {
+        return None;
+    }
+    let _ = parse_4_digits(&tb[0..4])?;
+    let _ = parse_2_digits(&tb[5..7])?;
+    let _ = parse_2_digits(&tb[8..10])?;
+    let mut pos = 10usize;
+    let mut ws_count = 0usize;
+    while pos < tb.len() && tb[pos].is_ascii_whitespace() {
+        pos += 1;
+        ws_count += 1;
+    }
+    if ws_count == 0 || tb.len() - pos != 8 || tb[pos + 2] != b':' || tb[pos + 5] != b':' {
+        return None;
+    }
+    let _ = parse_2_digits(&tb[pos..pos + 2])?;
+    let _ = parse_2_digits(&tb[pos + 3..pos + 5])?;
+    let _ = parse_2_digits(&tb[pos + 6..pos + 8])?;
+    let ts = NaiveDateTime::parse_from_str(time_str, "%Y.%m.%d %H:%M:%S")
+        .map(|ndt| ndt.and_utc().timestamp() as f64)
+        .unwrap_or_else(|_| Utc::now().timestamp() as f64);
+    Some(ts)
+}
+
+/// Split an optional `(channel)` prefix from the remainder of a gamelog line.
+fn split_channel_and_body(after: &str) -> (&str, &str) {
+    if let Some(rest) = after.strip_prefix('(')
+        && let Some(close_paren) = rest.find(')')
+        && close_paren > 0
+    {
+        return (&rest[..close_paren], rest[close_paren + 1..].trim_start());
+    }
+    ("", after)
+}
+
 /// Fast ASCII byte parser for `[ YYYY.MM.DD HH:MM:SS ] (channel) body` lines.
 fn parse_ts_channel_body(trimmed: &str) -> Option<(&str, f64, &str, &str)> {
     if !trimmed.starts_with('[') {
@@ -379,70 +450,24 @@ fn parse_ts_channel_body(trimmed: &str) -> Option<(&str, f64, &str, &str)> {
     let time_str = trimmed[1..1 + close_bracket].trim();
     let tb = time_str.as_bytes();
 
-    // Fast path for standard `YYYY.MM.DD HH:MM:SS` (19 bytes)
-    let event_ts_secs = if tb.len() == 19
+    let is_standard_ts = tb.len() == 19
         && tb[4] == b'.'
         && tb[7] == b'.'
         && tb[10] == b' '
         && tb[13] == b':'
-        && tb[16] == b':'
-    {
-        let y = parse_4_digits(&tb[0..4])?;
-        let mo = parse_2_digits(&tb[5..7])?;
-        let d = parse_2_digits(&tb[8..10])?;
-        let h = parse_2_digits(&tb[11..13])?;
-        let mi = parse_2_digits(&tb[14..16])?;
-        let s = parse_2_digits(&tb[17..19])?;
-        if let Some(date) = NaiveDate::from_ymd_opt(y, mo, d)
-            && let Some(dt) = date.and_hms_opt(h, mi, s)
-        {
-            dt.and_utc().timestamp() as f64
-        } else {
-            Utc::now().timestamp() as f64
-        }
+        && tb[16] == b':';
+    let event_ts_secs = if is_standard_ts {
+        parse_eve_timestamp_fast(tb)?
     } else {
-        // Validate `\d{4}\.\d{2}\.\d{2}\s+\d{2}:\d{2}:\d{2}` when multiple spaces separate date & time
-        if tb.len() < 19 || tb[4] != b'.' || tb[7] != b'.' {
-            return None;
-        }
-        let _ = parse_4_digits(&tb[0..4])?;
-        let _ = parse_2_digits(&tb[5..7])?;
-        let _ = parse_2_digits(&tb[8..10])?;
-        let mut pos = 10usize;
-        let mut ws_count = 0usize;
-        while pos < tb.len() && tb[pos].is_ascii_whitespace() {
-            pos += 1;
-            ws_count += 1;
-        }
-        if ws_count == 0 || tb.len() - pos != 8 || tb[pos + 2] != b':' || tb[pos + 5] != b':' {
-            return None;
-        }
-        let _ = parse_2_digits(&tb[pos..pos + 2])?;
-        let _ = parse_2_digits(&tb[pos + 3..pos + 5])?;
-        let _ = parse_2_digits(&tb[pos + 6..pos + 8])?;
-        if let Ok(ndt) = NaiveDateTime::parse_from_str(time_str, "%Y.%m.%d %H:%M:%S") {
-            ndt.and_utc().timestamp() as f64
-        } else {
-            Utc::now().timestamp() as f64
-        }
+        parse_eve_timestamp_flexible(time_str, tb)?
     };
 
     let after = trimmed[1 + close_bracket + 1..].trim_start();
-    let (channel_raw, body_raw) = if let Some(rest) = after.strip_prefix('(') {
-        if let Some(close_paren) = rest.find(')')
-            && close_paren > 0
-        {
-            (&rest[..close_paren], rest[close_paren + 1..].trim_start())
-        } else {
-            ("", after)
-        }
-    } else {
-        ("", after)
-    };
-
+    let (channel_raw, body_raw) = split_channel_and_body(after);
     Some((time_str, event_ts_secs, channel_raw, body_raw))
 }
 
+/// Split `"Pilot [Ship]"` into `(actor, ship)`, stripping trailing punctuation.
 fn split_actor_ship(raw: &str) -> (String, String) {
     let cleaned = raw.trim().trim_end_matches(['.', '!']);
     if let Some(ac) = re().actor_ship.captures(cleaned) {
@@ -457,6 +482,7 @@ fn split_actor_ship(raw: &str) -> (String, String) {
     }
 }
 
+/// Infer the likely `DamageType` from a weapon or ammo name using keyword tables.
 pub fn infer_damage_type(weapon: &str) -> DamageType {
     let wb = weapon.as_bytes();
     if EM_KW.iter().any(|k| contains_ascii_icase(wb, k.as_bytes())) {
@@ -503,9 +529,7 @@ fn extract_weapon_type_quality(segments: &[&str]) -> (String, DamageType, String
     (weapon, damage_type, quality)
 }
 
-/// Parse a single EVE Gamelog line into a typed `CombatEvent`.
-/// Order is strictly: Mining -> Destruction -> Repair -> Cap GJ -> Damage -> EWAR
-/// so EWAR-named NPCs (e.g. `Sansha's Neutralizer Sentry`) are never hijacked from DPS.
+/// Shared parsed-line context passed to category-specific gamelog event parsers.
 struct ParsedLineCtx<'a> {
     rx: &'a CombatRegexes,
     channel: &'a str,
@@ -516,6 +540,7 @@ struct ParsedLineCtx<'a> {
     now: Instant,
 }
 
+/// Attempt to parse an ore mining cycle event from the gamelog line context.
 fn parse_mining_event(ctx: &ParsedLineCtx<'_>) -> Option<CombatEvent> {
     if ctx.channel != "mining" && !ctx.body_low.contains("mined") {
         return None;
@@ -537,6 +562,7 @@ fn parse_mining_event(ctx: &ParsedLineCtx<'_>) -> Option<CombatEvent> {
     }))
 }
 
+/// Attempt to parse a ship destruction (kill or loss) event from the gamelog line context.
 fn parse_destruction_event(ctx: &ParsedLineCtx<'_>) -> Option<CombatEvent> {
     if !ctx.body_low.contains("destroyed") {
         return None;
@@ -569,6 +595,7 @@ fn parse_destruction_event(ctx: &ParsedLineCtx<'_>) -> Option<CombatEvent> {
     }))
 }
 
+/// Attempt to parse a shield, armor, or hull repair/boost event from the gamelog line context.
 fn parse_repair_event(ctx: &ParsedLineCtx<'_>) -> Option<CombatEvent> {
     if !ctx.body_low.contains("repaired") && !ctx.body_low.contains("boosted") {
         return None;
@@ -594,6 +621,32 @@ fn parse_repair_event(ctx: &ParsedLineCtx<'_>) -> Option<CombatEvent> {
     }))
 }
 
+/// Extract `(actor_raw, is_incoming)` for a capacitor warfare event.
+fn extract_cap_actor_and_direction(ctx: &ParsedLineCtx<'_>, rest: &str) -> (String, bool) {
+    if let Some(c) = ctx.rx.ewar_from_by.captures(ctx.body) {
+        return (
+            c[2].trim().to_string(),
+            c[1].trim().eq_ignore_ascii_case("you"),
+        );
+    }
+    if let Some(c) = ctx.rx.ewar_to_from.captures(ctx.body) {
+        return (
+            c[2].trim().to_string(),
+            c[1].trim().eq_ignore_ascii_case("you"),
+        );
+    }
+    let inc = ((ctx.body_low.contains(" from ") || ctx.body_low.contains(" by "))
+        && !ctx.body_low.contains(" to "))
+        || ctx.body_low.contains("from you");
+    let cleaned = rest
+        .strip_prefix("from ")
+        .or_else(|| rest.strip_prefix("to "))
+        .or_else(|| rest.strip_prefix("by "))
+        .unwrap_or(rest);
+    (cleaned.to_string(), inc)
+}
+
+/// Attempt to parse a capacitor neutralizer, nosferatu, or transfer event in GJ.
 fn parse_cap_event(ctx: &ParsedLineCtx<'_>) -> Option<CombatEvent> {
     if !ctx.body_low.contains("gj")
         || !(ctx.body_low.contains("neutralized")
@@ -603,33 +656,9 @@ fn parse_cap_event(ctx: &ParsedLineCtx<'_>) -> Option<CombatEvent> {
         return None;
     }
     let m = ctx.rx.cap_gj.captures(ctx.body)?;
-    let amount_gj = parse_int_eu_safe(&m[1]).unwrap_or(0);
-    if amount_gj == 0 {
-        return None;
-    }
+    let amount_gj = parse_int_eu_safe(&m[1]).filter(|&a| a > 0)?;
     let kind = m[2].trim().to_uppercase();
-    let rest = m[3].trim();
-    let (actor_raw, is_incoming) = if let Some(c) = ctx.rx.ewar_from_by.captures(ctx.body) {
-        (
-            c[2].trim().to_string(),
-            c[1].trim().eq_ignore_ascii_case("you"),
-        )
-    } else if let Some(c) = ctx.rx.ewar_to_from.captures(ctx.body) {
-        (
-            c[2].trim().to_string(),
-            c[1].trim().eq_ignore_ascii_case("you"),
-        )
-    } else {
-        let inc = ((ctx.body_low.contains(" from ") || ctx.body_low.contains(" by "))
-            && !ctx.body_low.contains(" to "))
-            || ctx.body_low.contains("from you");
-        let cleaned = rest
-            .strip_prefix("from ")
-            .or_else(|| rest.strip_prefix("to "))
-            .or_else(|| rest.strip_prefix("by "))
-            .unwrap_or(rest);
-        (cleaned.to_string(), inc)
-    };
+    let (actor_raw, is_incoming) = extract_cap_actor_and_direction(ctx, m[3].trim());
     let (actor, actor_ship) = split_actor_ship(&actor_raw);
     Some(CombatEvent::Cap(CapEvent {
         recorded_at: ctx.now,
@@ -643,79 +672,75 @@ fn parse_cap_event(ctx: &ParsedLineCtx<'_>) -> Option<CombatEvent> {
     }))
 }
 
-fn parse_damage_event(ctx: &ParsedLineCtx<'_>) -> Option<CombatEvent> {
-    if ctx.channel != "combat" && !ctx.body_low.contains(" from ") && !ctx.body_low.contains(" to ")
-    {
+/// Parse a positive finite damage amount from a formatted numeric string.
+fn parse_positive_damage_amount(raw: &str) -> Option<u64> {
+    let amt_f = parse_float_safe(raw)?;
+    if !amt_f.is_finite() || amt_f <= 0.0 {
         return None;
     }
-    if let Some(m) = ctx.rx.dmg_to.captures(ctx.body) {
-        let amt_f = parse_float_safe(&m[1])?;
-        if !amt_f.is_finite() || amt_f <= 0.0 {
-            return None;
-        }
-        let amount = amt_f.round() as u64;
-        if amount == 0 {
-            return None;
-        }
-        let parts: Vec<&str> = ctx.rx.dmg_split.split(&m[2]).collect();
-        let first = parts.first().copied().unwrap_or("Unknown").trim();
-        let first_low = first.to_ascii_lowercase();
+    let amount = amt_f.round() as u64;
+    (amount > 0).then_some(amount)
+}
 
-        if first_low == "you" || first_low.starts_with("you from ") {
-            let (attacker_raw, trail_start) = if let Some(rest) = first_low
-                .strip_prefix("you from ")
-                .map(|_| &first["you from ".len()..])
-            {
-                (rest.trim(), 1usize)
-            } else if parts.len() >= 3 {
-                (parts[1].trim(), 2usize)
-            } else {
-                ("Hostile", 1usize)
-            };
-            let (attacker, attacker_ship) = split_actor_ship(attacker_raw);
-            let (weapon, damage_type, quality) =
-                extract_weapon_type_quality(parts.get(trail_start..).unwrap_or(&[]));
-            return Some(CombatEvent::Damage(DamageVolley {
-                recorded_at: ctx.now,
-                event_ts_secs: ctx.event_ts_secs,
-                time_str: ctx.time_str.to_string(),
-                amount,
-                is_incoming: true,
-                target: "You".to_string(),
-                attacker,
-                attacker_ship,
-                weapon,
-                damage_type,
-                quality,
-            }));
-        }
+/// Parse a `"<amount> to <target/You> - ..."` damage volley capture into a `CombatEvent`.
+fn parse_damage_to_event(
+    ctx: &ParsedLineCtx<'_>,
+    caps: &regex::Captures<'_>,
+) -> Option<CombatEvent> {
+    let amount = parse_positive_damage_amount(&caps[1])?;
+    let parts: Vec<&str> = ctx.rx.dmg_split.split(&caps[2]).collect();
+    let first = parts.first().copied().unwrap_or("Unknown").trim();
+    let first_low = first.to_ascii_lowercase();
 
+    if first_low == "you" || first_low.starts_with("you from ") {
+        let (attacker_raw, trail_start) = if first_low.starts_with("you from ") {
+            (first["you from ".len()..].trim(), 1usize)
+        } else if parts.len() >= 3 {
+            (parts[1].trim(), 2usize)
+        } else {
+            ("Hostile", 1usize)
+        };
+        let (attacker, attacker_ship) = split_actor_ship(attacker_raw);
         let (weapon, damage_type, quality) =
-            extract_weapon_type_quality(parts.get(1..).unwrap_or(&[]));
+            extract_weapon_type_quality(parts.get(trail_start..).unwrap_or(&[]));
         return Some(CombatEvent::Damage(DamageVolley {
             recorded_at: ctx.now,
             event_ts_secs: ctx.event_ts_secs,
             time_str: ctx.time_str.to_string(),
             amount,
-            is_incoming: false,
-            target: first.to_string(),
-            attacker: "You".to_string(),
-            attacker_ship: String::new(),
+            is_incoming: true,
+            target: "You".to_string(),
+            attacker,
+            attacker_ship,
             weapon,
             damage_type,
             quality,
         }));
     }
-    let m = ctx.rx.dmg_from.captures(ctx.body)?;
-    let amt_f = parse_float_safe(&m[1])?;
-    if !amt_f.is_finite() || amt_f <= 0.0 {
-        return None;
-    }
-    let amount = amt_f.round() as u64;
-    if amount == 0 {
-        return None;
-    }
-    let parts: Vec<&str> = ctx.rx.dmg_split.split(&m[2]).collect();
+
+    let (weapon, damage_type, quality) = extract_weapon_type_quality(parts.get(1..).unwrap_or(&[]));
+    Some(CombatEvent::Damage(DamageVolley {
+        recorded_at: ctx.now,
+        event_ts_secs: ctx.event_ts_secs,
+        time_str: ctx.time_str.to_string(),
+        amount,
+        is_incoming: false,
+        target: first.to_string(),
+        attacker: "You".to_string(),
+        attacker_ship: String::new(),
+        weapon,
+        damage_type,
+        quality,
+    }))
+}
+
+/// Parse a `"<amount> [damage] from <attacker> - ..."` incoming damage volley capture.
+fn parse_damage_from_event(
+    ctx: &ParsedLineCtx<'_>,
+    caps: &regex::Captures<'_>,
+) -> Option<CombatEvent> {
+    let amount = parse_positive_damage_amount(&caps[1])?;
+    let parts: Vec<&str> = ctx.rx.dmg_split.split(&caps[2]).collect();
     let actor_raw = parts.first().copied().unwrap_or("Unknown").trim();
     let (attacker, attacker_ship) = split_actor_ship(actor_raw);
     let (weapon, damage_type, quality) = extract_weapon_type_quality(parts.get(1..).unwrap_or(&[]));
@@ -734,53 +759,75 @@ fn parse_damage_event(ctx: &ParsedLineCtx<'_>) -> Option<CombatEvent> {
     }))
 }
 
-fn parse_ewar_event(ctx: &ParsedLineCtx<'_>) -> Option<CombatEvent> {
-    let (kind, default_intensity) = if ctx.body_low.contains("warp scramble") {
-        ("SCRAMBLE", "Scram (-2/+)")
-    } else if ctx.body_low.contains("warp disrupt") {
-        ("DISRUPT", "Point")
-    } else if ctx.body_low.contains("webif") || ctx.body_low.contains("stasis web") {
-        ("WEB", "-60% Speed")
-    } else if ctx.body_low.contains("energy neutraliz") || ctx.body_low.contains("neutralized") {
-        ("NEUT", "Cap Neut")
-    } else if ctx.body_low.contains("nosferatu") || ctx.body_low.contains("drained") {
-        ("NOS", "Cap Drain")
-    } else if ctx.body_low.contains("target paint") {
-        ("PAINT", "+Sig Radius")
-    } else if ctx.body_low.contains("sensor damp") {
-        ("DAMP", "-Lock/Scan")
-    } else if contains_word_ascii(ctx.body_low, "ecm")
-        || contains_word_ascii(ctx.body_low, "jam")
-        || contains_word_ascii(ctx.body_low, "jammed")
-        || contains_word_ascii(ctx.body_low, "jamming")
-        || contains_word_ascii(ctx.body_low, "jams")
+/// Attempt to parse an incoming or outgoing damage volley from the gamelog line context.
+fn parse_damage_event(ctx: &ParsedLineCtx<'_>) -> Option<CombatEvent> {
+    if ctx.channel != "combat" && !ctx.body_low.contains(" from ") && !ctx.body_low.contains(" to ")
     {
-        ("ECM", "Target Lock Lost")
-    } else {
         return None;
-    };
+    }
+    if let Some(m) = ctx.rx.dmg_to.captures(ctx.body) {
+        return parse_damage_to_event(ctx, &m);
+    }
+    let m = ctx.rx.dmg_from.captures(ctx.body)?;
+    parse_damage_from_event(ctx, &m)
+}
 
-    let (raw_attacker, raw_target) = if let Some(c) = ctx.rx.ewar_from_by.captures(ctx.body) {
+/// Classify a lowercased gamelog body into an EWAR type code and default intensity label.
+fn classify_ewar_kind(body_low: &str) -> Option<(&'static str, &'static str)> {
+    const SUBSTRING_RULES: &[(&[&str], &str, &str)] = &[
+        (&["warp scramble"], "SCRAMBLE", "Scram (-2/+)"),
+        (&["warp disrupt"], "DISRUPT", "Point"),
+        (&["webif", "stasis web"], "WEB", "-60% Speed"),
+        (&["energy neutraliz", "neutralized"], "NEUT", "Cap Neut"),
+        (&["nosferatu", "drained"], "NOS", "Cap Drain"),
+        (&["target paint"], "PAINT", "+Sig Radius"),
+        (&["sensor damp"], "DAMP", "-Lock/Scan"),
+    ];
+    for &(needles, kind, intensity) in SUBSTRING_RULES {
+        if needles.iter().any(|n| body_low.contains(n)) {
+            return Some((kind, intensity));
+        }
+    }
+    const ECM_WORDS: &[&str] = &["ecm", "jam", "jammed", "jamming", "jams"];
+    if ECM_WORDS.iter().any(|w| contains_word_ascii(body_low, w)) {
+        return Some(("ECM", "Target Lock Lost"));
+    }
+    None
+}
+
+/// Extract `(raw_attacker, raw_target)` from an EWAR body using 6 ordered regex patterns.
+fn extract_ewar_actors(rx: &CombatRegexes, body: &str) -> (String, String) {
+    if let Some(c) = rx.ewar_from_by.captures(body) {
         (c[2].trim().to_string(), c[1].trim().to_string())
-    } else if let Some(c) = ctx.rx.ewar_by_from.captures(ctx.body) {
+    } else if let Some(c) = rx.ewar_by_from.captures(body) {
         (c[1].trim().to_string(), c[2].trim().to_string())
-    } else if let Some(c) = ctx.rx.ewar_from_to.captures(ctx.body) {
+    } else if let Some(c) = rx.ewar_from_to.captures(body) {
         (c[1].trim().to_string(), c[2].trim().to_string())
-    } else if let Some(c) = ctx.rx.ewar_to_from.captures(ctx.body) {
+    } else if let Some(c) = rx.ewar_to_from.captures(body) {
         (c[2].trim().to_string(), c[1].trim().to_string())
-    } else if let Some(c) = ctx.rx.ewar_attempts.captures(ctx.body) {
+    } else if let Some(c) = rx.ewar_attempts.captures(body) {
         (c[1].trim().to_string(), c[2].trim().to_string())
-    } else if let Some(c) = ctx.rx.ewar_fallback_from.captures(ctx.body) {
+    } else if let Some(c) = rx.ewar_fallback_from.captures(body) {
         (c[1].trim().to_string(), "You".to_string())
     } else {
         ("Hostile".to_string(), "You".to_string())
-    };
+    }
+}
 
-    let is_incoming = raw_target.eq_ignore_ascii_case("you")
+/// Determine whether a parsed EWAR action targets the local pilot.
+fn is_incoming_ewar(raw_target: &str, body_low: &str) -> bool {
+    raw_target.eq_ignore_ascii_case("you")
         || raw_target.to_ascii_lowercase().contains("your ship")
-        || ctx.body_low.contains("to you")
-        || ctx.body_low.contains("on you")
-        || (ctx.body_low.contains("from ") && !ctx.body_low.contains("from you"));
+        || body_low.contains("to you")
+        || body_low.contains("on you")
+        || (body_low.contains("from ") && !body_low.contains("from you"))
+}
+
+/// Attempt to parse an electronic warfare (EWAR) action from the gamelog line context.
+fn parse_ewar_event(ctx: &ParsedLineCtx<'_>) -> Option<CombatEvent> {
+    let (kind, default_intensity) = classify_ewar_kind(ctx.body_low)?;
+    let (raw_attacker, raw_target) = extract_ewar_actors(ctx.rx, ctx.body);
+    let is_incoming = is_incoming_ewar(&raw_target, ctx.body_low);
 
     let (attacker, attacker_ship) = if is_incoming {
         split_actor_ship(&raw_attacker)
@@ -807,6 +854,43 @@ fn parse_ewar_event(ctx: &ParsedLineCtx<'_>) -> Option<CombatEvent> {
     }))
 }
 
+/// Normalize a gamelog channel name to lowercase without heap allocation for common ASCII names.
+fn normalize_channel_name<'a>(channel_raw: &'a str, stack: &'a mut [u8; 32]) -> Cow<'a, str> {
+    const KNOWN_CHANNELS: &[&str] = &["combat", "mining", "bounty", "notify", "none"];
+    for &known in KNOWN_CHANNELS {
+        if channel_raw.eq_ignore_ascii_case(known) {
+            return Cow::Borrowed(known);
+        }
+    }
+    if channel_raw.len() <= stack.len() && channel_raw.is_ascii() {
+        for (dst, &src) in stack[..channel_raw.len()]
+            .iter_mut()
+            .zip(channel_raw.as_bytes())
+        {
+            *dst = src.to_ascii_lowercase();
+        }
+        Cow::Borrowed(std::str::from_utf8(&stack[..channel_raw.len()]).unwrap_or(""))
+    } else {
+        Cow::Owned(channel_raw.to_lowercase())
+    }
+}
+
+/// Lowercase `input` into `stack` when it fits as ASCII, otherwise allocate a `String`.
+fn lowercase_ascii_or_alloc<'a>(input: &'a str, stack: &'a mut [u8; 512]) -> Cow<'a, str> {
+    if input.len() <= stack.len() && input.is_ascii() {
+        for (dst, &src) in stack[..input.len()].iter_mut().zip(input.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        Cow::Borrowed(std::str::from_utf8(&stack[..input.len()]).unwrap_or(""))
+    } else {
+        Cow::Owned(input.to_lowercase())
+    }
+}
+
+/// Parse a single EVE Gamelog line into a typed `CombatEvent`.
+///
+/// Evaluation order is strictly: Mining -> Destruction -> Repair -> Cap GJ -> Damage -> EWAR
+/// so EWAR-named NPCs (e.g. `Sansha's Neutralizer Sentry`) are never hijacked from DPS.
 pub fn parse_combat_line(raw_line: &str) -> Option<CombatEvent> {
     let clean_raw: Cow<'_, str> = if raw_line.contains(['\0', '\u{feff}']) {
         Cow::Owned(raw_line.replace(['\0', '\u{feff}'], ""))
@@ -820,27 +904,7 @@ pub fn parse_combat_line(raw_line: &str) -> Option<CombatEvent> {
 
     let (time_str, event_ts_secs, channel_raw, body_raw) = parse_ts_channel_body(trimmed)?;
     let mut ch_stack = [0u8; 32];
-    let channel_cow: Cow<'_, str> = if channel_raw.eq_ignore_ascii_case("combat") {
-        Cow::Borrowed("combat")
-    } else if channel_raw.eq_ignore_ascii_case("mining") {
-        Cow::Borrowed("mining")
-    } else if channel_raw.eq_ignore_ascii_case("bounty") {
-        Cow::Borrowed("bounty")
-    } else if channel_raw.eq_ignore_ascii_case("notify") {
-        Cow::Borrowed("notify")
-    } else if channel_raw.eq_ignore_ascii_case("none") {
-        Cow::Borrowed("none")
-    } else if channel_raw.len() <= ch_stack.len() && channel_raw.is_ascii() {
-        for (dst, &src) in ch_stack[..channel_raw.len()]
-            .iter_mut()
-            .zip(channel_raw.as_bytes())
-        {
-            *dst = src.to_ascii_lowercase();
-        }
-        Cow::Borrowed(std::str::from_utf8(&ch_stack[..channel_raw.len()]).unwrap_or(""))
-    } else {
-        Cow::Owned(channel_raw.to_lowercase())
-    };
+    let channel_cow = normalize_channel_name(channel_raw, &mut ch_stack);
 
     let rx = re();
     let body: Cow<'_, str> = if body_raw.contains('<') {
@@ -853,14 +917,7 @@ pub fn parse_combat_line(raw_line: &str) -> Option<CombatEvent> {
     }
 
     let mut low_stack = [0u8; 512];
-    let body_low: Cow<'_, str> = if body.len() <= low_stack.len() && body.is_ascii() {
-        for (dst, &src) in low_stack[..body.len()].iter_mut().zip(body.as_bytes()) {
-            *dst = src.to_ascii_lowercase();
-        }
-        Cow::Borrowed(std::str::from_utf8(&low_stack[..body.len()]).unwrap_or(""))
-    } else {
-        Cow::Owned(body.to_lowercase())
-    };
+    let body_low = lowercase_ascii_or_alloc(&body, &mut low_stack);
 
     let ctx = ParsedLineCtx {
         rx,
@@ -880,6 +937,7 @@ pub fn parse_combat_line(raw_line: &str) -> Option<CombatEvent> {
         .or_else(|| parse_ewar_event(&ctx))
 }
 
+/// Aggregated damage threat entry for a single hostile attacker.
 #[derive(Debug, Clone)]
 pub struct AttackerThreat {
     pub attacker: String,
@@ -889,6 +947,7 @@ pub struct AttackerThreat {
     pub dps_60s: f64,
 }
 
+/// Aggregated mining session statistics across all recorded ore cycles.
 #[derive(Debug, Clone, Default)]
 pub struct MiningLedgerSummary {
     pub total_units: u64,
@@ -901,6 +960,7 @@ pub struct MiningLedgerSummary {
     pub by_ore: Vec<(String, u64, f64, f64, usize)>,
 }
 
+/// Snapshot of rolling DPS, repair/cap rates, damage profiles, sparklines, attackers, and active EWAR.
 #[derive(Debug, Clone, Default)]
 pub struct CombatMetrics {
     pub in_dps_10s: f64,
@@ -933,6 +993,7 @@ pub struct CombatMetrics {
     pub top_attackers: Vec<AttackerThreat>,
 }
 
+/// Per-file tailing state for an active EVE gamelog file.
 struct TailedGamelog {
     path: PathBuf,
     listener: Option<String>,
@@ -948,6 +1009,7 @@ pub struct CombatPollBatch {
 }
 
 impl CombatPollBatch {
+    /// Return `true` when the batch contains neither events nor newly discovered characters.
     pub fn is_empty(&self) -> bool {
         self.events.is_empty() && self.discovered_characters.is_empty()
     }
@@ -971,7 +1033,83 @@ impl Default for CombatLogTailer {
     }
 }
 
+/// Open a gamelog file, read newly appended bytes, decode lines, and push parsed events.
+fn read_and_parse_gamelog(
+    tg: &mut TailedGamelog,
+    read_buf: &mut Vec<u8>,
+    events: &mut Vec<CombatEvent>,
+) {
+    let Ok(mut file) = File::open(&tg.path) else {
+        return;
+    };
+    let Ok(meta) = file.metadata() else {
+        return;
+    };
+    let len = meta.len();
+    if len > MAX_SAFE_LOG_BYTES {
+        return;
+    }
+    if len < tg.offset {
+        tg.offset = 0;
+        tg.decoder.reset();
+    }
+    if len <= tg.offset || file.seek(SeekFrom::Start(tg.offset)).is_err() {
+        return;
+    }
+    let to_read = (len - tg.offset).min(131_072) as usize;
+    read_buf.resize(to_read, 0);
+    let Ok(n) = file.read(&mut read_buf[..to_read]) else {
+        return;
+    };
+    if n == 0 {
+        return;
+    }
+    tg.offset += n as u64;
+    tg.last_activity = Instant::now();
+    for line in tg.decoder.feed(&read_buf[..n]) {
+        if let Some(ev) = parse_combat_line(&line) {
+            events.push(ev);
+        }
+    }
+}
+
+/// Stat a single tailed gamelog, handle truncation/filtering, and ingest any newly appended lines.
+fn tail_single_gamelog(
+    tg: &mut TailedGamelog,
+    read_buf: &mut Vec<u8>,
+    filter_char: &str,
+    restrict_char: bool,
+    events: &mut Vec<CombatEvent>,
+) {
+    if restrict_char
+        && let Some(ref pilot) = tg.listener
+        && !pilot.eq_ignore_ascii_case(filter_char)
+    {
+        return;
+    }
+    // Stat before opening: skip File::open completely when unchanged.
+    let Ok(sym_meta) = fs::symlink_metadata(&tg.path) else {
+        return;
+    };
+    if !sym_meta.is_file() || sym_meta.file_type().is_symlink() {
+        return;
+    }
+    let stat_len = sym_meta.len();
+    if stat_len > MAX_SAFE_LOG_BYTES {
+        return;
+    }
+    if stat_len < tg.offset {
+        tg.offset = 0;
+        tg.decoder.reset();
+    }
+    if stat_len == tg.offset {
+        return;
+    }
+    read_and_parse_gamelog(tg, read_buf, events);
+}
+
 impl CombatLogTailer {
+    /// Create a new empty `CombatLogTailer` with a pre-allocated 128 KiB read buffer.
     pub fn new() -> Self {
         Self {
             tailed_gamelogs: HashMap::new(),
@@ -983,6 +1121,113 @@ impl CombatLogTailer {
         }
     }
 
+    /// Synchronize tracked gamelog state when the configured gamelogs directory changes.
+    fn ensure_gamelogs_dir(&mut self, gamelogs_dir: &Path) {
+        if self.last_gamelogs_dir.as_deref() != Some(gamelogs_dir) {
+            self.tailed_gamelogs.clear();
+            self.last_scan = None;
+            self.last_gamelogs_dir = Some(gamelogs_dir.to_path_buf());
+            self.canon_gamelogs_root = fs::canonicalize(gamelogs_dir).ok();
+        } else if self.canon_gamelogs_root.is_none() {
+            self.canon_gamelogs_root = fs::canonicalize(gamelogs_dir).ok();
+        }
+    }
+
+    /// Validate and register a newly discovered gamelog file for incremental tailing.
+    fn register_gamelog(
+        &mut self,
+        gamelogs_dir: &Path,
+        path: &Path,
+        new_discovered: &mut Vec<String>,
+    ) {
+        if self.tailed_gamelogs.contains_key(path) {
+            return;
+        }
+        let safe = match self.canon_gamelogs_root.as_deref() {
+            Some(cr) => is_safe_log_file_under_canonical(path, cr),
+            None => is_safe_log_file_under(path, gamelogs_dir),
+        };
+        if !safe {
+            crate::core::error_handler::log_diagnostic_error(
+                crate::core::error_handler::AuraErrorCode::LogPathBlocked,
+                "CombatLogTailer::poll",
+                &format!("Blocked unsafe gamelog path: {}", path.display()),
+            );
+            return;
+        }
+        // Retry on transient File::open failure instead of registering offset = 0
+        let Ok(mut file) = File::open(path) else {
+            return;
+        };
+        let Ok(meta) = file.metadata() else {
+            return;
+        };
+        let len = meta.len();
+        if len > MAX_SAFE_LOG_BYTES {
+            return;
+        }
+        let listener = read_listener_from_log_header(path);
+        if let Some(ref pilot) = listener
+            && !self
+                .discovered_characters
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(pilot))
+        {
+            self.discovered_characters.push(pilot.clone());
+            new_discovered.push(pilot.clone());
+        }
+        let mut decoder = IncrementalLogDecoder::new();
+        let (enc, aligned) = detect_file_encoding_and_align(&mut file, len);
+        decoder.set_encoding(enc);
+        self.tailed_gamelogs.insert(
+            path.to_path_buf(),
+            TailedGamelog {
+                path: path.to_path_buf(),
+                listener,
+                offset: aligned,
+                last_activity: Instant::now(),
+                decoder,
+            },
+        );
+    }
+
+    /// Periodically scan `gamelogs_dir` for new log files and prune stale handles (> 30 min idle).
+    fn discover_gamelogs(
+        &mut self,
+        gamelogs_dir: &Path,
+        shared_entries: Option<&[(SystemTime, PathBuf)]>,
+        max_clients: usize,
+    ) -> Vec<String> {
+        let mut new_discovered = Vec::new();
+        let needs_scan = self
+            .last_scan
+            .map(|t| t.elapsed() >= Duration::from_secs(4))
+            .unwrap_or(true);
+        if !needs_scan {
+            return new_discovered;
+        }
+        self.last_scan = Some(Instant::now());
+        let owned_files;
+        let files: Option<&[(SystemTime, PathBuf)]> = if let Some(shared) = shared_entries {
+            Some(shared)
+        } else if let Ok(list) = scan_txt_logs_by_mtime(gamelogs_dir) {
+            owned_files = list;
+            Some(&owned_files)
+        } else {
+            None
+        };
+        if let Some(files) = files {
+            for (_, path) in files.iter().take(max_clients) {
+                self.register_gamelog(gamelogs_dir, path, &mut new_discovered);
+            }
+        }
+        let now = Instant::now();
+        self.tailed_gamelogs
+            .retain(|_, tg| now.duration_since(tg.last_activity) < Duration::from_secs(1800));
+        new_discovered
+    }
+
+    /// Scan `gamelogs_dir` and tail active gamelogs, returning newly parsed events and pilots.
     pub fn poll(
         &mut self,
         gamelogs_dir: &Path,
@@ -1011,93 +1256,13 @@ impl CombatLogTailer {
                 discovered_characters: Vec::new(),
             };
         }
-        if self.last_gamelogs_dir.as_deref() != Some(gamelogs_dir) {
-            self.tailed_gamelogs.clear();
-            self.last_scan = None;
-            self.last_gamelogs_dir = Some(gamelogs_dir.to_path_buf());
-            self.canon_gamelogs_root = fs::canonicalize(gamelogs_dir).ok();
-        } else if self.canon_gamelogs_root.is_none() {
-            self.canon_gamelogs_root = fs::canonicalize(gamelogs_dir).ok();
-        }
+        self.ensure_gamelogs_dir(gamelogs_dir);
 
         let max_clients = max_multibox_clients.clamp(1, 32);
         let filter_char = monitored_character.trim();
         let restrict_char = !filter_char.is_empty() && !filter_char.eq_ignore_ascii_case("Auto");
-        let mut new_discovered_characters = Vec::new();
-
-        let needs_scan = self
-            .last_scan
-            .map(|t| t.elapsed() >= Duration::from_secs(4))
-            .unwrap_or(true);
-        if needs_scan {
-            self.last_scan = Some(Instant::now());
-            let owned_files;
-            let files: Option<&[(SystemTime, PathBuf)]> = if let Some(shared) = shared_entries {
-                Some(shared)
-            } else if let Ok(list) = scan_txt_logs_by_mtime(gamelogs_dir) {
-                owned_files = list;
-                Some(&owned_files)
-            } else {
-                None
-            };
-
-            if let Some(files) = files {
-                for (_, path) in files.iter().take(max_clients) {
-                    if !self.tailed_gamelogs.contains_key(path) {
-                        let safe = match self.canon_gamelogs_root.as_deref() {
-                            Some(cr) => is_safe_log_file_under_canonical(path, cr),
-                            None => is_safe_log_file_under(path, gamelogs_dir),
-                        };
-                        if !safe {
-                            crate::core::error_handler::log_diagnostic_error(
-                                crate::core::error_handler::AuraErrorCode::LogPathBlocked,
-                                "CombatLogTailer::poll",
-                                &format!("Blocked unsafe gamelog path: {}", path.display()),
-                            );
-                            continue;
-                        }
-                        // Retry on transient File::open failure instead of registering offset = 0
-                        let Ok(mut file) = File::open(path) else {
-                            continue;
-                        };
-                        let Ok(meta) = file.metadata() else {
-                            continue;
-                        };
-                        let len = meta.len();
-                        if len > MAX_SAFE_LOG_BYTES {
-                            continue;
-                        }
-                        let listener = read_listener_from_log_header(path);
-                        if let Some(ref pilot) = listener
-                            && !self
-                                .discovered_characters
-                                .iter()
-                                .any(|c| c.eq_ignore_ascii_case(pilot))
-                        {
-                            self.discovered_characters.push(pilot.clone());
-                            new_discovered_characters.push(pilot.clone());
-                        }
-                        let mut decoder = IncrementalLogDecoder::new();
-                        let (enc, aligned) = detect_file_encoding_and_align(&mut file, len);
-                        decoder.set_encoding(enc);
-                        self.tailed_gamelogs.insert(
-                            path.clone(),
-                            TailedGamelog {
-                                path: path.clone(),
-                                listener,
-                                offset: aligned,
-                                last_activity: Instant::now(),
-                                decoder,
-                            },
-                        );
-                    }
-                }
-            }
-            // Prune stale gamelogs untouched for > 30 minutes
-            let now = Instant::now();
-            self.tailed_gamelogs
-                .retain(|_, tg| now.duration_since(tg.last_activity) < Duration::from_secs(1800));
-        }
+        let new_discovered_characters =
+            self.discover_gamelogs(gamelogs_dir, shared_entries, max_clients);
 
         let mut events = Vec::new();
         let CombatLogTailer {
@@ -1107,57 +1272,7 @@ impl CombatLogTailer {
         } = self;
 
         for tg in tailed_gamelogs.values_mut() {
-            if restrict_char
-                && let Some(ref pilot) = tg.listener
-                && !pilot.eq_ignore_ascii_case(filter_char)
-            {
-                continue;
-            }
-            // Stat before opening: skip File::open completely when unchanged!
-            let Ok(sym_meta) = fs::symlink_metadata(&tg.path) else {
-                continue;
-            };
-            if !sym_meta.is_file() || sym_meta.file_type().is_symlink() {
-                continue;
-            }
-            let stat_len = sym_meta.len();
-            if stat_len > MAX_SAFE_LOG_BYTES {
-                continue;
-            }
-            if stat_len < tg.offset {
-                tg.offset = 0;
-                tg.decoder.reset();
-            }
-            if stat_len == tg.offset {
-                continue;
-            }
-            if let Ok(mut file) = File::open(&tg.path)
-                && let Ok(meta) = file.metadata()
-            {
-                let len = meta.len();
-                if len > MAX_SAFE_LOG_BYTES {
-                    continue;
-                }
-                if len < tg.offset {
-                    tg.offset = 0;
-                    tg.decoder.reset();
-                }
-                if len > tg.offset && file.seek(SeekFrom::Start(tg.offset)).is_ok() {
-                    let to_read = (len - tg.offset).min(131_072) as usize;
-                    read_buf.resize(to_read, 0);
-                    if let Ok(n) = file.read(&mut read_buf[..to_read])
-                        && n > 0
-                    {
-                        tg.offset += n as u64;
-                        tg.last_activity = Instant::now();
-                        for line in tg.decoder.feed(&read_buf[..n]) {
-                            if let Some(ev) = parse_combat_line(&line) {
-                                events.push(ev);
-                            }
-                        }
-                    }
-                }
-            }
+            tail_single_gamelog(tg, read_buf, filter_char, restrict_char, &mut events);
         }
 
         CombatPollBatch {
@@ -1167,6 +1282,7 @@ impl CombatLogTailer {
     }
 }
 
+/// Compact dual-hash fingerprint used to deduplicate damage volleys without heap allocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct VolleyFingerprint {
     h1: u64,
@@ -1176,6 +1292,7 @@ struct VolleyFingerprint {
     damage_type: DamageType,
 }
 
+/// Compute a 128-bit dual-hash (`FxHash` + FNV-1a) deduplication fingerprint for a `DamageVolley`.
 fn volley_fingerprint(v: &DamageVolley) -> VolleyFingerprint {
     let mut fx = crate::core::fast_hash::FxHasher::default();
     let mut fnv: u64 = 0xcbf2_9ce4_8422_2325;
@@ -1206,6 +1323,7 @@ fn volley_fingerprint(v: &DamageVolley) -> VolleyFingerprint {
     }
 }
 
+/// Min-heap entry for incremental 10-second sliding-window peak DPS tracking.
 #[derive(Debug, Clone, Copy)]
 struct WindowVolley {
     ts_secs: f64,
@@ -1236,6 +1354,7 @@ impl Ord for WindowVolley {
     }
 }
 
+/// Short-lived cache for computed `CombatMetrics` snapshots (250 ms TTL).
 #[derive(Default)]
 struct MetricsCache {
     dirty: bool,
@@ -1243,6 +1362,7 @@ struct MetricsCache {
     value: CombatMetrics,
 }
 
+/// Short-lived cache for computed `MiningLedgerSummary` snapshots (250 ms TTL).
 #[derive(Default)]
 struct MiningCache {
     dirty: bool,
@@ -1250,6 +1370,7 @@ struct MiningCache {
     value: MiningLedgerSummary,
 }
 
+/// Append a CSV cell to `out`, escaping quotes and neutralizing spreadsheet formula prefixes.
 fn push_csv_cell(out: &mut String, raw: &str) {
     let needs_formula_prefix = raw.starts_with(['=', '+', '-', '@', '\t', '\r']);
     let needs_quotes = raw.contains([',', '"', '\n', '\r']);
@@ -1273,6 +1394,25 @@ fn push_csv_cell(out: &mut String, raw: &str) {
     }
 }
 
+/// Extract the trailing `HH:MM:SS` portion of a timestamp string for compact feed rows.
+fn short_time_str(time_str: &str) -> String {
+    time_str
+        .split_whitespace()
+        .last()
+        .unwrap_or(time_str)
+        .to_string()
+}
+
+/// Format an actor name with an optional `[Ship]` suffix for structured feed rows.
+fn format_actor_source(actor: &str, ship: &str) -> String {
+    if ship.is_empty() {
+        actor.to_string()
+    } else {
+        format!("{actor} [{ship}]")
+    }
+}
+
+/// In-memory combat telemetry, EWAR threat tracking, and mining ledger service.
 pub struct CombatService {
     pub volleys: VecDeque<DamageVolley>,
     pub ewar_log: VecDeque<EwarAction>,
@@ -1314,6 +1454,7 @@ impl Default for CombatService {
 }
 
 impl CombatService {
+    /// Create a new `CombatService` with empty ring buffers and inactive monitoring.
     pub fn new() -> Self {
         Self {
             volleys: VecDeque::with_capacity(1000),
@@ -1352,10 +1493,12 @@ impl CombatService {
         }
     }
 
+    /// Return a monotonically increasing revision counter bumped on every state mutation.
     pub fn revision(&self) -> u64 {
         self.revision
     }
 
+    /// Reset all combat logs, rolling windows, lifetime totals, and active EWAR state.
     pub fn clear(&mut self) {
         self.volleys.clear();
         self.ewar_log.clear();
@@ -1381,12 +1524,14 @@ impl CombatService {
         self.revision = self.revision.wrapping_add(1);
     }
 
+    /// Clear all recorded mining cycles and invalidate the cached mining ledger summary.
     pub fn clear_mining_ledger(&mut self) {
         self.mining_cycles.clear();
         self.mining_cache.borrow_mut().dirty = true;
         self.revision = self.revision.wrapping_add(1);
     }
 
+    /// Compute (or return cached) aggregated mining volume, ISK value, and hourly rates.
     pub fn mining_ledger_summary(&self) -> MiningLedgerSummary {
         {
             let cache = self.mining_cache.borrow();
@@ -1444,6 +1589,7 @@ impl CombatService {
         summary
     }
 
+    /// Export all retained damage volleys as an RFC 4180 CSV document.
     pub fn export_session_csv(&self) -> String {
         let mut out = String::from("time,direction,amount,damage_type,actor,ship,weapon,quality\n");
         for v in &self.volleys {
@@ -1473,6 +1619,7 @@ impl CombatService {
         out
     }
 
+    /// Remove active EWAR entries older than 20 seconds and cap the map at 128 entries.
     fn prune_active_ewar_map(&mut self, now: Instant) {
         self.active_ewar_map
             .retain(|_, e| now.duration_since(e.recorded_at) <= Duration::from_secs(20));
@@ -1490,337 +1637,326 @@ impl CombatService {
         }
     }
 
-    pub fn ingest_event(&mut self, ev: CombatEvent) {
-        match ev {
-            CombatEvent::Damage(v) => {
-                // Volley deduplication (2,000-entry sliding window)
-                let key = volley_fingerprint(&v);
-                if !self.volley_dedup_set.insert(key) {
-                    return;
-                }
-                self.volley_dedup_order.push_back(key);
-                while self.volley_dedup_order.len() > 2000 {
-                    if let Some(old) = self.volley_dedup_order.pop_front() {
-                        self.volley_dedup_set.remove(&old);
-                    }
-                }
+    /// Insert `v`'s fingerprint into the 2,000-entry sliding dedup cache; return `false` if seen.
+    fn record_volley_dedup(&mut self, v: &DamageVolley) -> bool {
+        let key = volley_fingerprint(v);
+        if !self.volley_dedup_set.insert(key) {
+            return false;
+        }
+        self.volley_dedup_order.push_back(key);
+        while self.volley_dedup_order.len() > 2000 {
+            if let Some(old) = self.volley_dedup_order.pop_front() {
+                self.volley_dedup_set.remove(&old);
+            }
+        }
+        true
+    }
 
-                if v.is_incoming {
-                    self.lifetime_in_dmg = self.lifetime_in_dmg.saturating_add(v.amount);
+    /// Evict expired volleys older than `cutoff_ts` from the incremental 10s peak-DPS heap.
+    fn evict_expired_window_volleys(&mut self, cutoff_ts: f64) {
+        while let Some(&Reverse(oldest)) = self.window_10s.peek() {
+            if oldest.ts_secs >= cutoff_ts {
+                break;
+            }
+            self.window_10s.pop();
+            if !self.evicted_window_seqs.remove(&oldest.seq) {
+                if oldest.is_incoming {
+                    self.window_10s_in = self.window_10s_in.saturating_sub(oldest.amount);
                 } else {
-                    self.lifetime_out_dmg = self.lifetime_out_dmg.saturating_add(v.amount);
+                    self.window_10s_out = self.window_10s_out.saturating_sub(oldest.amount);
                 }
-
-                let dir = if v.is_incoming { "IN" } else { "OUT" };
-                let actor = if v.is_incoming {
-                    &v.attacker
-                } else {
-                    &v.target
-                };
-                let time_short = v
-                    .time_str
-                    .split_whitespace()
-                    .last()
-                    .unwrap_or(&v.time_str)
-                    .to_string();
-                self.push_feed(
-                    format!(
-                        "[{}] {:3} {:>5} ({}) {} — {} ({})",
-                        v.time_str,
-                        dir,
-                        v.amount,
-                        v.damage_type.as_str(),
-                        actor,
-                        v.weapon,
-                        v.quality
-                    ),
-                    CombatFeedRow {
-                        time_str: time_short,
-                        direction: dir.to_string(),
-                        amount: v.amount.to_string(),
-                        source: if v.attacker_ship.is_empty() {
-                            actor.clone()
-                        } else {
-                            format!("{} [{}]", actor, v.attacker_ship)
-                        },
-                        weapon: v.weapon.clone(),
-                        kind: v.damage_type.as_str().to_string(),
-                        quality: v.quality.clone(),
-                        is_incoming: v.is_incoming,
-                        is_ewar: false,
-                        is_repair: false,
-                    },
-                );
-
-                // Incremental O(log W) 10s sliding window for peak DPS
-                let v_ts = v.event_ts_secs;
-                let v_amt = v.amount;
-                let v_inc = v.is_incoming;
-                let seq = self.next_volley_seq;
-                self.next_volley_seq = self.next_volley_seq.wrapping_add(1);
-
-                self.volleys.push_back(v);
-                while self.volleys.len() > 2000 {
-                    if let Some(evicted) = self.volleys.pop_front()
-                        && let Some(cur_ref) = self.max_volley_ts
-                        && evicted.event_ts_secs >= cur_ref - 10.0
-                    {
-                        if evicted.is_incoming {
-                            self.window_10s_in = self.window_10s_in.saturating_sub(evicted.amount);
-                        } else {
-                            self.window_10s_out =
-                                self.window_10s_out.saturating_sub(evicted.amount);
-                        }
-                        self.evicted_window_seqs.insert(seq.wrapping_sub(2000));
-                    }
-                }
-
-                let ref_ts = match self.max_volley_ts {
-                    Some(prev) if v_ts <= prev => prev,
-                    _ => {
-                        self.max_volley_ts = Some(v_ts);
-                        v_ts
-                    }
-                };
-                if v_ts >= ref_ts - 10.0 {
-                    if v_inc {
-                        self.window_10s_in = self.window_10s_in.saturating_add(v_amt);
-                    } else {
-                        self.window_10s_out = self.window_10s_out.saturating_add(v_amt);
-                    }
-                    self.window_10s.push(Reverse(WindowVolley {
-                        ts_secs: v_ts,
-                        seq,
-                        amount: v_amt,
-                        is_incoming: v_inc,
-                    }));
-                }
-                while let Some(&Reverse(oldest)) = self.window_10s.peek() {
-                    if oldest.ts_secs < ref_ts - 10.0 {
-                        self.window_10s.pop();
-                        if !self.evicted_window_seqs.remove(&oldest.seq) {
-                            if oldest.is_incoming {
-                                self.window_10s_in =
-                                    self.window_10s_in.saturating_sub(oldest.amount);
-                            } else {
-                                self.window_10s_out =
-                                    self.window_10s_out.saturating_sub(oldest.amount);
-                            }
-                        }
-                    } else {
-                        break;
-                    }
-                }
-                let cur_in_dps = self.window_10s_in as f64 / 10.0;
-                let cur_out_dps = self.window_10s_out as f64 / 10.0;
-                if cur_in_dps > self.peak_in_dps {
-                    self.peak_in_dps = cur_in_dps;
-                }
-                if cur_out_dps > self.peak_out_dps {
-                    self.peak_out_dps = cur_out_dps;
-                }
-                self.metrics_cache.borrow_mut().dirty = true;
-                self.revision = self.revision.wrapping_add(1);
-            }
-            CombatEvent::Ewar(e) => {
-                let dir = if e.is_incoming { "EWAR IN" } else { "EWAR OUT" };
-                let time_short = e
-                    .time_str
-                    .split_whitespace()
-                    .last()
-                    .unwrap_or(&e.time_str)
-                    .to_string();
-                self.push_feed(
-                    format!("[{}] {} [{}]: {}", e.time_str, dir, e.ewar_type, e.detail),
-                    CombatFeedRow {
-                        time_str: time_short,
-                        direction: dir.to_string(),
-                        amount: e.intensity.clone(),
-                        source: if e.attacker_ship.is_empty() {
-                            e.attacker.clone()
-                        } else {
-                            format!("{} [{}]", e.attacker, e.attacker_ship)
-                        },
-                        weapon: e.ewar_type.clone(),
-                        kind: "EWAR".to_string(),
-                        quality: e.target.clone(),
-                        is_incoming: e.is_incoming,
-                        is_ewar: true,
-                        is_repair: false,
-                    },
-                );
-                if e.is_incoming {
-                    self.active_ewar_map
-                        .insert((e.attacker.clone(), e.ewar_type.clone()), e.clone());
-                    self.prune_active_ewar_map(Instant::now());
-                }
-                self.ewar_log.push_back(e);
-                while self.ewar_log.len() > 200 {
-                    self.ewar_log.pop_front();
-                }
-                self.metrics_cache.borrow_mut().dirty = true;
-                self.revision = self.revision.wrapping_add(1);
-            }
-            CombatEvent::Repair(r) => {
-                let dir = if r.is_incoming { "REP IN" } else { "REP OUT" };
-                let time_short = r
-                    .time_str
-                    .split_whitespace()
-                    .last()
-                    .unwrap_or(&r.time_str)
-                    .to_string();
-                self.push_feed(
-                    format!(
-                        "[{}] {} +{} {} ({})",
-                        r.time_str, dir, r.amount_hp, r.layer, r.actor
-                    ),
-                    CombatFeedRow {
-                        time_str: time_short,
-                        direction: dir.to_string(),
-                        amount: format!("+{}", r.amount_hp),
-                        source: r.actor.clone(),
-                        weapon: r.layer.clone(),
-                        kind: "REP".to_string(),
-                        quality: "Boost".to_string(),
-                        is_incoming: r.is_incoming,
-                        is_ewar: false,
-                        is_repair: true,
-                    },
-                );
-                self.repair_log.push_back(r);
-                while self.repair_log.len() > 600 {
-                    self.repair_log.pop_front();
-                }
-                self.metrics_cache.borrow_mut().dirty = true;
-                self.revision = self.revision.wrapping_add(1);
-            }
-            CombatEvent::Cap(c) => {
-                let dir = if c.is_incoming { "CAP IN" } else { "CAP OUT" };
-                let time_short = c
-                    .time_str
-                    .split_whitespace()
-                    .last()
-                    .unwrap_or(&c.time_str)
-                    .to_string();
-                self.push_feed(
-                    format!(
-                        "[{}] {} {} GJ {} ({})",
-                        c.time_str, dir, c.amount_gj, c.kind, c.actor
-                    ),
-                    CombatFeedRow {
-                        time_str: time_short,
-                        direction: dir.to_string(),
-                        amount: format!("{} GJ", c.amount_gj),
-                        source: if c.actor_ship.is_empty() {
-                            c.actor.clone()
-                        } else {
-                            format!("{} [{}]", c.actor, c.actor_ship)
-                        },
-                        weapon: c.kind.clone(),
-                        kind: "CAP".to_string(),
-                        quality: if c.is_incoming { "Hostile" } else { "Outgoing" }.to_string(),
-                        is_incoming: c.is_incoming,
-                        is_ewar: c.is_incoming,
-                        is_repair: false,
-                    },
-                );
-                // Dual-route incoming GJ neut/drain into Active EWAR table as well
-                if c.is_incoming && (c.kind == "NEUTRALIZED" || c.kind == "DRAINED") {
-                    let ewar_type = if c.kind == "NEUTRALIZED" {
-                        "NEUT".to_string()
-                    } else {
-                        "NOS".to_string()
-                    };
-                    let ewar_ev = EwarAction {
-                        recorded_at: c.recorded_at,
-                        event_ts_secs: c.event_ts_secs,
-                        time_str: c.time_str.clone(),
-                        ewar_type: ewar_type.clone(),
-                        attacker: c.actor.clone(),
-                        attacker_ship: c.actor_ship.clone(),
-                        target: "You".to_string(),
-                        intensity: format!("{} GJ", c.amount_gj),
-                        is_incoming: true,
-                        detail: format!("{} GJ {} from {}", c.amount_gj, c.kind, c.actor),
-                    };
-                    self.active_ewar_map
-                        .insert((c.actor.clone(), ewar_type), ewar_ev.clone());
-                    self.prune_active_ewar_map(Instant::now());
-                    self.ewar_log.push_back(ewar_ev);
-                    while self.ewar_log.len() > 200 {
-                        self.ewar_log.pop_front();
-                    }
-                }
-                self.cap_log.push_back(c);
-                while self.cap_log.len() > 600 {
-                    self.cap_log.pop_front();
-                }
-                self.metrics_cache.borrow_mut().dirty = true;
-                self.revision = self.revision.wrapping_add(1);
-            }
-            CombatEvent::Destruction(d) => {
-                let time_short = d
-                    .time_str
-                    .split_whitespace()
-                    .last()
-                    .unwrap_or(&d.time_str)
-                    .to_string();
-                self.push_feed(
-                    format!("[{}] DESTROYED: {}'s {}", d.time_str, d.victim, d.ship),
-                    CombatFeedRow {
-                        time_str: time_short,
-                        direction: if d.is_self { "LOSS" } else { "KILL" }.to_string(),
-                        amount: "DESTROYED".to_string(),
-                        source: d.victim.clone(),
-                        weapon: d.ship.clone(),
-                        kind: "KILL".to_string(),
-                        quality: "-".to_string(),
-                        is_incoming: d.is_self,
-                        is_ewar: false,
-                        is_repair: false,
-                    },
-                );
-                self.destructions.push_back(d);
-                while self.destructions.len() > 50 {
-                    self.destructions.pop_front();
-                }
-                self.revision = self.revision.wrapping_add(1);
-            }
-            CombatEvent::Mining(m) => {
-                let time_short = m
-                    .time_str
-                    .split_whitespace()
-                    .last()
-                    .unwrap_or(&m.time_str)
-                    .to_string();
-                self.push_feed(
-                    format!(
-                        "[{}] MINED: {} units {} ({:.1} m³)",
-                        m.time_str, m.units, m.ore_name, m.volume_m3
-                    ),
-                    CombatFeedRow {
-                        time_str: time_short,
-                        direction: "MINE".to_string(),
-                        amount: format!("{}", m.units),
-                        source: m.ore_name.clone(),
-                        weapon: format!("{:.1} m³", m.volume_m3),
-                        kind: "ORE".to_string(),
-                        quality: "-".to_string(),
-                        is_incoming: false,
-                        is_ewar: false,
-                        is_repair: true,
-                    },
-                );
-                self.mining_cycles.push_back(m);
-                while self.mining_cycles.len() > 1000 {
-                    self.mining_cycles.pop_front();
-                }
-                self.mining_cache.borrow_mut().dirty = true;
-                self.revision = self.revision.wrapping_add(1);
             }
         }
     }
 
+    /// Push `v` into the volley ring buffer and update the O(log W) 10s peak-DPS sliding window.
+    fn record_volley_in_window(&mut self, v: DamageVolley) {
+        let v_ts = v.event_ts_secs;
+        let v_amt = v.amount;
+        let v_inc = v.is_incoming;
+        let seq = self.next_volley_seq;
+        self.next_volley_seq = self.next_volley_seq.wrapping_add(1);
+
+        self.volleys.push_back(v);
+        while self.volleys.len() > 2000 {
+            if let Some(evicted) = self.volleys.pop_front()
+                && let Some(cur_ref) = self.max_volley_ts
+                && evicted.event_ts_secs >= cur_ref - 10.0
+            {
+                if evicted.is_incoming {
+                    self.window_10s_in = self.window_10s_in.saturating_sub(evicted.amount);
+                } else {
+                    self.window_10s_out = self.window_10s_out.saturating_sub(evicted.amount);
+                }
+                self.evicted_window_seqs.insert(seq.wrapping_sub(2000));
+            }
+        }
+
+        let ref_ts = match self.max_volley_ts {
+            Some(prev) if v_ts <= prev => prev,
+            _ => {
+                self.max_volley_ts = Some(v_ts);
+                v_ts
+            }
+        };
+        if v_ts >= ref_ts - 10.0 {
+            if v_inc {
+                self.window_10s_in = self.window_10s_in.saturating_add(v_amt);
+            } else {
+                self.window_10s_out = self.window_10s_out.saturating_add(v_amt);
+            }
+            self.window_10s.push(Reverse(WindowVolley {
+                ts_secs: v_ts,
+                seq,
+                amount: v_amt,
+                is_incoming: v_inc,
+            }));
+        }
+        self.evict_expired_window_volleys(ref_ts - 10.0);
+
+        let cur_in_dps = self.window_10s_in as f64 / 10.0;
+        let cur_out_dps = self.window_10s_out as f64 / 10.0;
+        if cur_in_dps > self.peak_in_dps {
+            self.peak_in_dps = cur_in_dps;
+        }
+        if cur_out_dps > self.peak_out_dps {
+            self.peak_out_dps = cur_out_dps;
+        }
+    }
+
+    /// Ingest a single deduplicated damage volley into lifetime totals, feed, and sliding window.
+    fn ingest_damage(&mut self, v: DamageVolley) {
+        if !self.record_volley_dedup(&v) {
+            return;
+        }
+        if v.is_incoming {
+            self.lifetime_in_dmg = self.lifetime_in_dmg.saturating_add(v.amount);
+        } else {
+            self.lifetime_out_dmg = self.lifetime_out_dmg.saturating_add(v.amount);
+        }
+
+        let dir = if v.is_incoming { "IN" } else { "OUT" };
+        let actor = if v.is_incoming {
+            &v.attacker
+        } else {
+            &v.target
+        };
+        self.push_feed(
+            format!(
+                "[{}] {:3} {:>5} ({}) {} — {} ({})",
+                v.time_str,
+                dir,
+                v.amount,
+                v.damage_type.as_str(),
+                actor,
+                v.weapon,
+                v.quality
+            ),
+            CombatFeedRow {
+                time_str: short_time_str(&v.time_str),
+                direction: dir.to_string(),
+                amount: v.amount.to_string(),
+                source: format_actor_source(actor, &v.attacker_ship),
+                weapon: v.weapon.clone(),
+                kind: v.damage_type.as_str().to_string(),
+                quality: v.quality.clone(),
+                is_incoming: v.is_incoming,
+                is_ewar: false,
+                is_repair: false,
+            },
+        );
+
+        self.record_volley_in_window(v);
+        self.metrics_cache.borrow_mut().dirty = true;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Ingest an electronic warfare action into the feed, active EWAR table, and EWAR log.
+    fn ingest_ewar(&mut self, e: EwarAction) {
+        let dir = if e.is_incoming { "EWAR IN" } else { "EWAR OUT" };
+        self.push_feed(
+            format!("[{}] {} [{}]: {}", e.time_str, dir, e.ewar_type, e.detail),
+            CombatFeedRow {
+                time_str: short_time_str(&e.time_str),
+                direction: dir.to_string(),
+                amount: e.intensity.clone(),
+                source: format_actor_source(&e.attacker, &e.attacker_ship),
+                weapon: e.ewar_type.clone(),
+                kind: "EWAR".to_string(),
+                quality: e.target.clone(),
+                is_incoming: e.is_incoming,
+                is_ewar: true,
+                is_repair: false,
+            },
+        );
+        if e.is_incoming {
+            self.active_ewar_map
+                .insert((e.attacker.clone(), e.ewar_type.clone()), e.clone());
+            self.prune_active_ewar_map(Instant::now());
+        }
+        self.ewar_log.push_back(e);
+        while self.ewar_log.len() > 200 {
+            self.ewar_log.pop_front();
+        }
+        self.metrics_cache.borrow_mut().dirty = true;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Ingest a shield, armor, or hull repair event into the feed and repair log.
+    fn ingest_repair(&mut self, r: RepairEvent) {
+        let dir = if r.is_incoming { "REP IN" } else { "REP OUT" };
+        self.push_feed(
+            format!(
+                "[{}] {} +{} {} ({})",
+                r.time_str, dir, r.amount_hp, r.layer, r.actor
+            ),
+            CombatFeedRow {
+                time_str: short_time_str(&r.time_str),
+                direction: dir.to_string(),
+                amount: format!("+{}", r.amount_hp),
+                source: r.actor.clone(),
+                weapon: r.layer.clone(),
+                kind: "REP".to_string(),
+                quality: "Boost".to_string(),
+                is_incoming: r.is_incoming,
+                is_ewar: false,
+                is_repair: true,
+            },
+        );
+        self.repair_log.push_back(r);
+        while self.repair_log.len() > 600 {
+            self.repair_log.pop_front();
+        }
+        self.metrics_cache.borrow_mut().dirty = true;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Dual-route an incoming GJ neutralizer or drain event into the active EWAR table and log.
+    fn dual_route_cap_ewar(&mut self, c: &CapEvent) {
+        if !c.is_incoming || (c.kind != "NEUTRALIZED" && c.kind != "DRAINED") {
+            return;
+        }
+        let ewar_type = if c.kind == "NEUTRALIZED" {
+            "NEUT".to_string()
+        } else {
+            "NOS".to_string()
+        };
+        let ewar_ev = EwarAction {
+            recorded_at: c.recorded_at,
+            event_ts_secs: c.event_ts_secs,
+            time_str: c.time_str.clone(),
+            ewar_type: ewar_type.clone(),
+            attacker: c.actor.clone(),
+            attacker_ship: c.actor_ship.clone(),
+            target: "You".to_string(),
+            intensity: format!("{} GJ", c.amount_gj),
+            is_incoming: true,
+            detail: format!("{} GJ {} from {}", c.amount_gj, c.kind, c.actor),
+        };
+        self.active_ewar_map
+            .insert((c.actor.clone(), ewar_type), ewar_ev.clone());
+        self.prune_active_ewar_map(Instant::now());
+        self.ewar_log.push_back(ewar_ev);
+        while self.ewar_log.len() > 200 {
+            self.ewar_log.pop_front();
+        }
+    }
+
+    /// Ingest a capacitor warfare event into the feed, active EWAR table (if hostile), and cap log.
+    fn ingest_cap(&mut self, c: CapEvent) {
+        let dir = if c.is_incoming { "CAP IN" } else { "CAP OUT" };
+        self.push_feed(
+            format!(
+                "[{}] {} {} GJ {} ({})",
+                c.time_str, dir, c.amount_gj, c.kind, c.actor
+            ),
+            CombatFeedRow {
+                time_str: short_time_str(&c.time_str),
+                direction: dir.to_string(),
+                amount: format!("{} GJ", c.amount_gj),
+                source: format_actor_source(&c.actor, &c.actor_ship),
+                weapon: c.kind.clone(),
+                kind: "CAP".to_string(),
+                quality: if c.is_incoming { "Hostile" } else { "Outgoing" }.to_string(),
+                is_incoming: c.is_incoming,
+                is_ewar: c.is_incoming,
+                is_repair: false,
+            },
+        );
+        self.dual_route_cap_ewar(&c);
+        self.cap_log.push_back(c);
+        while self.cap_log.len() > 600 {
+            self.cap_log.pop_front();
+        }
+        self.metrics_cache.borrow_mut().dirty = true;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Ingest a ship destruction (kill or loss) event into the feed and destruction log.
+    fn ingest_destruction(&mut self, d: ShipDestruction) {
+        self.push_feed(
+            format!("[{}] DESTROYED: {}'s {}", d.time_str, d.victim, d.ship),
+            CombatFeedRow {
+                time_str: short_time_str(&d.time_str),
+                direction: if d.is_self { "LOSS" } else { "KILL" }.to_string(),
+                amount: "DESTROYED".to_string(),
+                source: d.victim.clone(),
+                weapon: d.ship.clone(),
+                kind: "KILL".to_string(),
+                quality: "-".to_string(),
+                is_incoming: d.is_self,
+                is_ewar: false,
+                is_repair: false,
+            },
+        );
+        self.destructions.push_back(d);
+        while self.destructions.len() > 50 {
+            self.destructions.pop_front();
+        }
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Ingest an ore mining cycle event into the feed and mining ledger ring buffer.
+    fn ingest_mining(&mut self, m: MiningCycle) {
+        self.push_feed(
+            format!(
+                "[{}] MINED: {} units {} ({:.1} m³)",
+                m.time_str, m.units, m.ore_name, m.volume_m3
+            ),
+            CombatFeedRow {
+                time_str: short_time_str(&m.time_str),
+                direction: "MINE".to_string(),
+                amount: format!("{}", m.units),
+                source: m.ore_name.clone(),
+                weapon: format!("{:.1} m³", m.volume_m3),
+                kind: "ORE".to_string(),
+                quality: "-".to_string(),
+                is_incoming: false,
+                is_ewar: false,
+                is_repair: true,
+            },
+        );
+        self.mining_cycles.push_back(m);
+        while self.mining_cycles.len() > 1000 {
+            self.mining_cycles.pop_front();
+        }
+        self.mining_cache.borrow_mut().dirty = true;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Ingest a parsed `CombatEvent`, updating ring buffers, feeds, caches, and revision.
+    pub fn ingest_event(&mut self, ev: CombatEvent) {
+        match ev {
+            CombatEvent::Damage(v) => self.ingest_damage(v),
+            CombatEvent::Ewar(e) => self.ingest_ewar(e),
+            CombatEvent::Repair(r) => self.ingest_repair(r),
+            CombatEvent::Cap(c) => self.ingest_cap(c),
+            CombatEvent::Destruction(d) => self.ingest_destruction(d),
+            CombatEvent::Mining(m) => self.ingest_mining(m),
+        }
+    }
+
+    /// Prepend a formatted message and structured row to the bounded 250-entry event feeds.
     fn push_feed(&mut self, msg: String, row: CombatFeedRow) {
         self.event_feed.push_front(msg);
         while self.event_feed.len() > 250 {
@@ -1832,6 +1968,7 @@ impl CombatService {
         }
     }
 
+    /// Parse and ingest every recognized combat line in a multi-line text block; return count.
     pub fn ingest_text_block(&mut self, text: &str) -> usize {
         self.prune_active_ewar_map(Instant::now());
         let mut count = 0;
@@ -1843,35 +1980,144 @@ impl CombatService {
         }
         count
     }
+}
 
-    /// Compute rolling DPS, Peak DPS, lifetime totals, damage profiles, Top Attackers,
-    /// and live 15s Active EWAR rows using EVE UTC timestamps for accurate windowing.
-    pub fn metrics(&self) -> CombatMetrics {
-        {
-            let cache = self.metrics_cache.borrow();
-            if !cache.dirty
-                && cache
-                    .computed_at
-                    .is_some_and(|t| t.elapsed() < Duration::from_millis(250))
-            {
-                return cache.value.clone();
-            }
-        }
+/// Map a volley age in seconds into one of 30 two-second sparkline bins (`0..=29`).
+#[inline]
+fn sparkline_bucket(age: f64) -> Option<usize> {
+    if age < 60.0 {
+        Some(29usize.saturating_sub((age / 2.0) as usize))
+    } else {
+        None
+    }
+}
 
-        let now = Instant::now();
-        let mut m = CombatMetrics {
+/// Convert raw per-damage-type totals into normalized `(EM, Thermal, Kinetic, Explosive)` fractions.
+fn damage_profile_pcts(by_type: &[u64; 4], total: u64) -> (f32, f32, f32, f32) {
+    if total == 0 {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let t = total as f32;
+    (
+        by_type[DamageType::Em as usize] as f32 / t,
+        by_type[DamageType::Thermal as usize] as f32 / t,
+        by_type[DamageType::Kinetic as usize] as f32 / t,
+        by_type[DamageType::Explosive as usize] as f32 / t,
+    )
+}
+
+/// Rank attackers by total incoming damage descending and keep the top 12 threats.
+fn rank_top_attackers(
+    attacker_map: FxHashMap<&str, (&str, &str, u64, u64)>,
+) -> Vec<AttackerThreat> {
+    let mut attackers: Vec<AttackerThreat> = attacker_map
+        .into_iter()
+        .map(
+            |(attacker, (ship, weapon, total_dmg, dmg_60s))| AttackerThreat {
+                attacker: attacker.to_string(),
+                ship: ship.to_string(),
+                weapon: weapon.to_string(),
+                total_dmg,
+                dps_60s: dmg_60s as f64 / 60.0,
+            },
+        )
+        .collect();
+    attackers.sort_by_key(|a| std::cmp::Reverse(a.total_dmg));
+    attackers.truncate(12);
+    attackers
+}
+
+/// Intermediate accumulator for single-pass volley aggregation in `CombatService::metrics`.
+struct VolleyAggregation<'a> {
+    in_10s: u64,
+    in_30s: u64,
+    in_60s: u64,
+    out_10s: u64,
+    out_30s: u64,
+    out_60s: u64,
+    in_by_type: [u64; 4],
+    out_by_type: [u64; 4],
+    total_in_for_profile: u64,
+    total_out_for_profile: u64,
+    dps_series_in: Vec<f32>,
+    dps_series_out: Vec<f32>,
+    attacker_map: FxHashMap<&'a str, (&'a str, &'a str, u64, u64)>,
+}
+
+impl<'a> VolleyAggregation<'a> {
+    /// Allocate a fresh zeroed volley accumulator with 30-bin sparkline vectors.
+    fn new() -> Self {
+        Self {
+            in_10s: 0,
+            in_30s: 0,
+            in_60s: 0,
+            out_10s: 0,
+            out_30s: 0,
+            out_60s: 0,
+            in_by_type: [0; 4],
+            out_by_type: [0; 4],
+            total_in_for_profile: 0,
+            total_out_for_profile: 0,
             dps_series_in: vec![0.0f32; 30],
             dps_series_out: vec![0.0f32; 30],
-            peak_in_dps: self.peak_in_dps,
-            peak_out_dps: self.peak_out_dps,
-            total_in_dmg: self.lifetime_in_dmg,
-            total_out_dmg: self.lifetime_out_dmg,
-            ..Default::default()
-        };
+            attacker_map: FxHashMap::default(),
+        }
+    }
 
-        // Determine reference clock using max(event_ts_secs) across volleys
-        // (falling back to repair_log/cap_log when volleys is empty) so out-of-order
-        // multibox logs never pull ref_ts backwards.
+    /// Accumulate a single incoming volley into rolling windows, sparkline, profile, and attacker stats.
+    fn record_incoming(&mut self, v: &'a DamageVolley, age: f64, bucket: Option<usize>) {
+        let dt_idx = v.damage_type as usize;
+        if age <= 10.0 {
+            self.in_10s = self.in_10s.saturating_add(v.amount);
+        }
+        if age <= 30.0 {
+            self.in_30s = self.in_30s.saturating_add(v.amount);
+        }
+        if age <= 60.0 {
+            self.in_60s = self.in_60s.saturating_add(v.amount);
+            self.in_by_type[dt_idx] = self.in_by_type[dt_idx].saturating_add(v.amount);
+            self.total_in_for_profile = self.total_in_for_profile.saturating_add(v.amount);
+        }
+        if let Some(b) = bucket {
+            self.dps_series_in[b] += (v.amount as f32) / 2.0;
+        }
+        let entry = self
+            .attacker_map
+            .entry(v.attacker.as_str())
+            .or_insert_with(|| (v.attacker_ship.as_str(), v.weapon.as_str(), 0, 0));
+        if entry.0.is_empty() && !v.attacker_ship.is_empty() {
+            entry.0 = v.attacker_ship.as_str();
+        }
+        entry.2 = entry.2.saturating_add(v.amount);
+        if age <= 60.0 {
+            entry.3 = entry.3.saturating_add(v.amount);
+        }
+    }
+
+    /// Accumulate a single outgoing volley into rolling windows, sparkline, and damage profile.
+    fn record_outgoing(&mut self, v: &'a DamageVolley, age: f64, bucket: Option<usize>) {
+        let dt_idx = v.damage_type as usize;
+        if age <= 10.0 {
+            self.out_10s = self.out_10s.saturating_add(v.amount);
+        }
+        if age <= 30.0 {
+            self.out_30s = self.out_30s.saturating_add(v.amount);
+        }
+        if age <= 60.0 {
+            self.out_60s = self.out_60s.saturating_add(v.amount);
+            self.out_by_type[dt_idx] = self.out_by_type[dt_idx].saturating_add(v.amount);
+            self.total_out_for_profile = self.total_out_for_profile.saturating_add(v.amount);
+        }
+        if let Some(b) = bucket {
+            self.dps_series_out[b] += (v.amount as f32) / 2.0;
+        }
+    }
+}
+
+impl CombatService {
+    /// Determine the reference EVE UTC clock using `max(event_ts_secs)` across volleys
+    /// (falling back to repair/cap logs when volleys are empty) advanced by elapsed monotonic time.
+    fn resolve_reference_timestamp(&self, now: Instant) -> f64 {
         let mut best_ts: Option<(f64, Instant)> = None;
         for v in &self.volleys {
             if best_ts.is_none_or(|(t, _)| v.event_ts_secs > t) {
@@ -1890,149 +2136,67 @@ impl CombatService {
                 }
             }
         }
-        let ref_ts: f64 = best_ts
+        best_ts
             .map(|(ts, rec)| ts + now.duration_since(rec).as_secs_f64())
-            .unwrap_or_else(|| Utc::now().timestamp() as f64);
+            .unwrap_or_else(|| Utc::now().timestamp() as f64)
+    }
 
-        let mut in_by_type = [0u64; 4];
-        let mut out_by_type = [0u64; 4];
-        let mut total_in_for_profile: u64 = 0;
-        let mut total_out_for_profile: u64 = 0;
-        let mut attacker_map: FxHashMap<&str, (&str, &str, u64, u64)> = FxHashMap::default();
-        let mut in_10s: u64 = 0;
-        let mut in_30s: u64 = 0;
-        let mut in_60s: u64 = 0;
-        let mut out_10s: u64 = 0;
-        let mut out_30s: u64 = 0;
-        let mut out_60s: u64 = 0;
-
+    /// Aggregate all retained volleys relative to `ref_ts` in a single pass.
+    fn aggregate_volleys(&self, ref_ts: f64) -> VolleyAggregation<'_> {
+        let mut agg = VolleyAggregation::new();
         for v in &self.volleys {
             let age = (ref_ts - v.event_ts_secs).max(0.0);
-            let bucket = if age < 60.0 {
-                Some((29usize).saturating_sub((age / 2.0) as usize))
-            } else {
-                None
-            };
-            let dt_idx = v.damage_type as usize;
+            let bucket = sparkline_bucket(age);
             if v.is_incoming {
-                if age <= 10.0 {
-                    in_10s = in_10s.saturating_add(v.amount);
-                }
-                if age <= 30.0 {
-                    in_30s = in_30s.saturating_add(v.amount);
-                }
-                if age <= 60.0 {
-                    in_60s = in_60s.saturating_add(v.amount);
-                    in_by_type[dt_idx] = in_by_type[dt_idx].saturating_add(v.amount);
-                    total_in_for_profile = total_in_for_profile.saturating_add(v.amount);
-                }
-                if let Some(b) = bucket {
-                    m.dps_series_in[b] += (v.amount as f32) / 2.0;
-                }
-                let entry = attacker_map
-                    .entry(v.attacker.as_str())
-                    .or_insert_with(|| (v.attacker_ship.as_str(), v.weapon.as_str(), 0, 0));
-                if entry.0.is_empty() && !v.attacker_ship.is_empty() {
-                    entry.0 = v.attacker_ship.as_str();
-                }
-                entry.2 = entry.2.saturating_add(v.amount);
-                if age <= 60.0 {
-                    entry.3 = entry.3.saturating_add(v.amount);
-                }
+                agg.record_incoming(v, age, bucket);
             } else {
-                if age <= 10.0 {
-                    out_10s = out_10s.saturating_add(v.amount);
-                }
-                if age <= 30.0 {
-                    out_30s = out_30s.saturating_add(v.amount);
-                }
-                if age <= 60.0 {
-                    out_60s = out_60s.saturating_add(v.amount);
-                    out_by_type[dt_idx] = out_by_type[dt_idx].saturating_add(v.amount);
-                    total_out_for_profile = total_out_for_profile.saturating_add(v.amount);
-                }
-                if let Some(b) = bucket {
-                    m.dps_series_out[b] += (v.amount as f32) / 2.0;
-                }
+                agg.record_outgoing(v, age, bucket);
             }
         }
+        agg
+    }
 
-        let mut in_rep_sum: u64 = 0;
-        let mut out_rep_sum: u64 = 0;
+    /// Sum incoming and outgoing repair HP recorded within the last 10 seconds of `ref_ts`.
+    fn sum_recent_repairs(&self, ref_ts: f64) -> (u64, u64) {
+        let mut in_sum = 0u64;
+        let mut out_sum = 0u64;
         for r in &self.repair_log {
-            let age = (ref_ts - r.event_ts_secs).max(0.0);
-            if age <= 10.0 {
+            if (ref_ts - r.event_ts_secs).max(0.0) <= 10.0 {
                 if r.is_incoming {
-                    in_rep_sum = in_rep_sum.saturating_add(r.amount_hp);
+                    in_sum = in_sum.saturating_add(r.amount_hp);
                 } else {
-                    out_rep_sum = out_rep_sum.saturating_add(r.amount_hp);
+                    out_sum = out_sum.saturating_add(r.amount_hp);
                 }
             }
         }
-        let mut in_neut_sum: u64 = 0;
-        let mut out_neut_sum: u64 = 0;
+        (in_sum, out_sum)
+    }
+
+    /// Sum incoming and outgoing capacitor GJ recorded within the last 10 seconds of `ref_ts`.
+    fn sum_recent_cap(&self, ref_ts: f64) -> (u64, u64) {
+        let mut in_sum = 0u64;
+        let mut out_sum = 0u64;
         for c in &self.cap_log {
-            let age = (ref_ts - c.event_ts_secs).max(0.0);
-            if age <= 10.0 {
+            if (ref_ts - c.event_ts_secs).max(0.0) <= 10.0 {
                 if c.is_incoming {
-                    in_neut_sum = in_neut_sum.saturating_add(c.amount_gj);
+                    in_sum = in_sum.saturating_add(c.amount_gj);
                 } else {
-                    out_neut_sum = out_neut_sum.saturating_add(c.amount_gj);
+                    out_sum = out_sum.saturating_add(c.amount_gj);
                 }
             }
         }
+        (in_sum, out_sum)
+    }
 
-        m.in_dps_10s = in_10s as f64 / 10.0;
-        m.in_dps_30s = in_30s as f64 / 30.0;
-        m.in_dps_60s = in_60s as f64 / 60.0;
-        m.out_dps_10s = out_10s as f64 / 10.0;
-        m.out_dps_30s = out_30s as f64 / 30.0;
-        m.out_dps_60s = out_60s as f64 / 60.0;
-        m.in_rep_10s = in_rep_sum as f64 / 10.0;
-        m.out_rep_10s = out_rep_sum as f64 / 10.0;
-        m.in_neut_10s = in_neut_sum as f64 / 10.0;
-        m.out_neut_10s = out_neut_sum as f64 / 10.0;
-        m.peak_in_dps = m.peak_in_dps.max(m.in_dps_10s);
-        m.peak_out_dps = m.peak_out_dps.max(m.out_dps_10s);
-
-        if total_in_for_profile > 0 {
-            let t = total_in_for_profile as f32;
-            m.em_pct = in_by_type[DamageType::Em as usize] as f32 / t;
-            m.thermal_pct = in_by_type[DamageType::Thermal as usize] as f32 / t;
-            m.kinetic_pct = in_by_type[DamageType::Kinetic as usize] as f32 / t;
-            m.explosive_pct = in_by_type[DamageType::Explosive as usize] as f32 / t;
-        }
-        if total_out_for_profile > 0 {
-            let t = total_out_for_profile as f32;
-            m.out_em_pct = out_by_type[DamageType::Em as usize] as f32 / t;
-            m.out_thermal_pct = out_by_type[DamageType::Thermal as usize] as f32 / t;
-            m.out_kinetic_pct = out_by_type[DamageType::Kinetic as usize] as f32 / t;
-            m.out_explosive_pct = out_by_type[DamageType::Explosive as usize] as f32 / t;
-        }
-
-        let mut attackers: Vec<AttackerThreat> = attacker_map
-            .into_iter()
-            .map(
-                |(attacker, (ship, weapon, total_dmg, dmg_60s))| AttackerThreat {
-                    attacker: attacker.to_string(),
-                    ship: ship.to_string(),
-                    weapon: weapon.to_string(),
-                    total_dmg,
-                    dps_60s: dmg_60s as f64 / 60.0,
-                },
-            )
-            .collect();
-        attackers.sort_by_key(|a| std::cmp::Reverse(a.total_dmg));
-        attackers.truncate(12);
-        m.top_attackers = attackers;
-
-        // Live 15s Active Incoming EWAR rows (deduplicated per attacker + ewar_type)
+    /// Collect live 15-second incoming EWAR tags and deduplicated HUD rows sorted by recency.
+    fn collect_active_ewar(&self, now: Instant) -> (Vec<String>, Vec<ActiveEwarRow>) {
+        let mut active_types = Vec::new();
         let mut active_rows = Vec::new();
         for e in self.active_ewar_map.values() {
             let age = now.duration_since(e.recorded_at);
             if age <= Duration::from_secs(15) && e.is_incoming {
-                if !m.active_incoming_ewar.contains(&e.ewar_type) {
-                    m.active_incoming_ewar.push(e.ewar_type.clone());
+                if !active_types.contains(&e.ewar_type) {
+                    active_types.push(e.ewar_type.clone());
                 }
                 active_rows.push(ActiveEwarRow {
                     attacker: e.attacker.clone(),
@@ -2044,8 +2208,68 @@ impl CombatService {
             }
         }
         active_rows.sort_by_key(|r| r.age_secs);
-        m.active_ewar_rows = active_rows;
-        m.is_engaged = m.in_dps_10s > 0.0 || m.out_dps_10s > 0.0 || !m.active_ewar_rows.is_empty();
+        (active_types, active_rows)
+    }
+
+    /// Compute rolling DPS, Peak DPS, lifetime totals, damage profiles, Top Attackers,
+    /// and live 15s Active EWAR rows using EVE UTC timestamps for accurate windowing.
+    pub fn metrics(&self) -> CombatMetrics {
+        {
+            let cache = self.metrics_cache.borrow();
+            if !cache.dirty
+                && cache
+                    .computed_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(250))
+            {
+                return cache.value.clone();
+            }
+        }
+
+        let now = Instant::now();
+        let ref_ts = self.resolve_reference_timestamp(now);
+        let agg = self.aggregate_volleys(ref_ts);
+        let (in_rep_sum, out_rep_sum) = self.sum_recent_repairs(ref_ts);
+        let (in_neut_sum, out_neut_sum) = self.sum_recent_cap(ref_ts);
+        let (em_pct, thermal_pct, kinetic_pct, explosive_pct) =
+            damage_profile_pcts(&agg.in_by_type, agg.total_in_for_profile);
+        let (out_em_pct, out_thermal_pct, out_kinetic_pct, out_explosive_pct) =
+            damage_profile_pcts(&agg.out_by_type, agg.total_out_for_profile);
+        let (active_incoming_ewar, active_ewar_rows) = self.collect_active_ewar(now);
+
+        let in_dps_10s = agg.in_10s as f64 / 10.0;
+        let out_dps_10s = agg.out_10s as f64 / 10.0;
+        let is_engaged = in_dps_10s > 0.0 || out_dps_10s > 0.0 || !active_ewar_rows.is_empty();
+
+        let m = CombatMetrics {
+            in_dps_10s,
+            in_dps_30s: agg.in_30s as f64 / 30.0,
+            in_dps_60s: agg.in_60s as f64 / 60.0,
+            out_dps_10s,
+            out_dps_30s: agg.out_30s as f64 / 30.0,
+            out_dps_60s: agg.out_60s as f64 / 60.0,
+            peak_in_dps: self.peak_in_dps.max(in_dps_10s),
+            peak_out_dps: self.peak_out_dps.max(out_dps_10s),
+            is_engaged,
+            in_rep_10s: in_rep_sum as f64 / 10.0,
+            out_rep_10s: out_rep_sum as f64 / 10.0,
+            in_neut_10s: in_neut_sum as f64 / 10.0,
+            out_neut_10s: out_neut_sum as f64 / 10.0,
+            total_in_dmg: self.lifetime_in_dmg,
+            total_out_dmg: self.lifetime_out_dmg,
+            em_pct,
+            thermal_pct,
+            kinetic_pct,
+            explosive_pct,
+            out_em_pct,
+            out_thermal_pct,
+            out_kinetic_pct,
+            out_explosive_pct,
+            active_incoming_ewar,
+            active_ewar_rows,
+            dps_series_in: agg.dps_series_in,
+            dps_series_out: agg.dps_series_out,
+            top_attackers: rank_top_attackers(agg.attacker_map),
+        };
 
         let mut cache = self.metrics_cache.borrow_mut();
         cache.value = m.clone();
@@ -2078,6 +2302,7 @@ impl CombatService {
         }
     }
 
+    /// Synchronously poll `gamelogs_dir` via the internal `CombatLogTailer` when monitoring is active.
     pub fn poll_gamelogs(
         &mut self,
         gamelogs_dir: &Path,
@@ -2091,5 +2316,188 @@ impl CombatService {
             .tailer
             .poll(gamelogs_dir, monitored_character, max_multibox_clients);
         self.apply_poll_batch(batch);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_combat_line_incoming_and_outgoing_damage() {
+        let out_line = "[ 2026.05.01 12:00:00 ] (combat) <color=0xff00ffff>450</color> to Guristas Pithum - Heavy Pulse Laser II - Penetrates";
+        let Some(CombatEvent::Damage(out_v)) = parse_combat_line(out_line) else {
+            panic!("expected outgoing damage event");
+        };
+        assert!(!out_v.is_incoming);
+        assert_eq!(out_v.amount, 450);
+        assert_eq!(out_v.target, "Guristas Pithum");
+        assert_eq!(out_v.attacker, "You");
+        assert_eq!(out_v.damage_type, DamageType::Em);
+        assert_eq!(out_v.quality, "Penetrates");
+
+        let in_line = "[ 2026.05.01 12:00:02 ] (combat) 320 from Dread Pilot [Loki] - 425mm AutoCannon II - Smashes";
+        let Some(CombatEvent::Damage(in_v)) = parse_combat_line(in_line) else {
+            panic!("expected incoming damage event");
+        };
+        assert!(in_v.is_incoming);
+        assert_eq!(in_v.amount, 320);
+        assert_eq!(in_v.attacker, "Dread Pilot");
+        assert_eq!(in_v.attacker_ship, "Loki");
+        assert_eq!(in_v.damage_type, DamageType::Explosive);
+        assert_eq!(in_v.quality, "Smashes");
+
+        // Explicit damage type token & EWAR-named NPC must still parse as Damage, not EWAR
+        let sentry_line = "[ 2026.05.01 12:00:04 ] (combat) 180 to You - Sansha's Neutralizer Sentry [Tower] - Tachyon Beam - Thermal - Hits";
+        let Some(CombatEvent::Damage(sentry_v)) = parse_combat_line(sentry_line) else {
+            panic!("expected EWAR-named NPC damage to parse as Damage");
+        };
+        assert!(sentry_v.is_incoming);
+        assert_eq!(sentry_v.amount, 180);
+        assert_eq!(sentry_v.attacker, "Sansha's Neutralizer Sentry");
+        assert_eq!(sentry_v.attacker_ship, "Tower");
+        assert_eq!(sentry_v.damage_type, DamageType::Thermal);
+    }
+
+    #[test]
+    fn parse_combat_line_ewar_repair_cap_destruction_mining() {
+        let ewar_line = "[ 2026.05.01 12:01:00 ] (combat) Warp scramble attempt from Tackler [Stiletto] to You!";
+        let Some(CombatEvent::Ewar(ew)) = parse_combat_line(ewar_line) else {
+            panic!("expected EWAR event");
+        };
+        assert!(ew.is_incoming);
+        assert_eq!(ew.ewar_type, "SCRAMBLE");
+        assert_eq!(ew.attacker, "Tackler");
+        assert_eq!(ew.attacker_ship, "Stiletto");
+
+        let rep_line = "[ 2026.05.01 12:01:01 ] (combat) 640 remote shield boosted to You - Logi Pilot";
+        let Some(CombatEvent::Repair(rep)) = parse_combat_line(rep_line) else {
+            panic!("expected repair event");
+        };
+        assert!(rep.is_incoming);
+        assert_eq!(rep.amount_hp, 640);
+        assert_eq!(rep.layer, "SHIELD");
+
+        let cap_line = "[ 2026.05.01 12:01:02 ] (combat) 250 GJ energy neutralized from You by Bhaalgorn Pilot [Bhaalgorn] - Heavy Energy Neutralizer II";
+        let Some(CombatEvent::Cap(cap)) = parse_combat_line(cap_line) else {
+            panic!("expected cap warfare event");
+        };
+        assert!(cap.is_incoming);
+        assert_eq!(cap.amount_gj, 250);
+        assert_eq!(cap.kind, "NEUTRALIZED");
+        assert_eq!(cap.actor, "Bhaalgorn Pilot");
+        assert_eq!(cap.actor_ship, "Bhaalgorn");
+
+        let kill_line = "[ 2026.05.01 12:01:03 ] (combat) Hostile Pilot's Caracal was destroyed";
+        let Some(CombatEvent::Destruction(dest)) = parse_combat_line(kill_line) else {
+            panic!("expected ship destruction event");
+        };
+        assert!(!dest.is_self);
+        assert_eq!(dest.victim, "Hostile Pilot");
+        assert_eq!(dest.ship, "Caracal");
+
+        let mine_line = "[ 2026.05.01 12:01:04 ] (mining) You mined 1,200 units of Veldspar.";
+        let Some(CombatEvent::Mining(mine)) = parse_combat_line(mine_line) else {
+            panic!("expected mining event");
+        };
+        assert_eq!(mine.units, 1200);
+        assert_eq!(mine.ore_name, "Veldspar");
+        assert!((mine.volume_m3 - 120.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ingest_event_deduplicates_volleys_and_dual_routes_cap_neut() {
+        let mut svc = CombatService::new();
+        let line = "[ 2026.05.01 12:02:00 ] (combat) 500 from Alpha [Sabre] - 200mm AutoCannon II - Hits";
+        let ev1 = parse_combat_line(line).expect("valid damage line");
+        let ev2 = parse_combat_line(line).expect("valid duplicate damage line");
+
+        svc.ingest_event(ev1);
+        let rev_after_first = svc.revision();
+        assert_eq!(svc.volleys.len(), 1);
+        assert_eq!(svc.metrics().total_in_dmg, 500);
+
+        // Exact duplicate volley must be ignored by the sliding dedup set
+        svc.ingest_event(ev2);
+        assert_eq!(svc.volleys.len(), 1);
+        assert_eq!(svc.revision(), rev_after_first);
+
+        // Incoming GJ neutralizer must dual-route into active_ewar_rows and ewar_log
+        let cap_line = "[ 2026.05.01 12:02:01 ] (combat) 300 GJ energy neutralized from You by NeutBoat [Curse]";
+        svc.ingest_event(parse_combat_line(cap_line).expect("valid cap line"));
+        assert_eq!(svc.cap_log.len(), 1);
+        assert_eq!(svc.ewar_log.len(), 1);
+        let m = svc.metrics();
+        assert!(m.active_incoming_ewar.iter().any(|t| t == "NEUT"));
+        assert_eq!(m.active_ewar_rows.len(), 1);
+        assert_eq!(m.active_ewar_rows[0].attacker, "NeutBoat");
+        assert_eq!(m.active_ewar_rows[0].intensity, "300 GJ");
+    }
+
+    #[test]
+    fn metrics_aggregates_rolling_dps_profiles_attackers_sparklines_and_ewar() {
+        let mut svc = CombatService::new();
+        let log_block = "\
+[ 2026.05.01 12:05:00 ] (combat) 400 from AttackerA [Gila] - Hammerhead II - Thermal - Hits
+[ 2026.05.01 12:05:05 ] (combat) 600 from AttackerB [Loki] - Heavy Pulse Laser II - EM - Penetrates
+[ 2026.05.01 12:05:08 ] (combat) 200 from AttackerA [Gila] - Hammerhead II - Thermal - Grazes
+[ 2026.05.01 12:05:09 ] (combat) 1000 to HostileRat - Heavy Neutron Blaster II - Thermal - Smashes
+[ 2026.05.01 12:05:09 ] (combat) 500 remote armor repaired to You - GuardianPilot
+[ 2026.05.01 12:05:09 ] (combat) 150 GJ energy drained from You by NosPilot [Ashimmu]
+[ 2026.05.01 12:05:09 ] (combat) Stasis webification attempt from WebPilot [Huginn] to You";
+
+        let parsed = svc.ingest_text_block(log_block);
+        assert_eq!(parsed, 7);
+
+        let m = svc.metrics();
+        assert!(m.is_engaged);
+        assert_eq!(m.total_in_dmg, 1200);
+        assert_eq!(m.total_out_dmg, 1000);
+        assert!((m.in_dps_10s - 120.0).abs() < 1e-6);
+        assert!((m.out_dps_10s - 100.0).abs() < 1e-6);
+        assert!(m.peak_in_dps >= 120.0);
+        assert!(m.peak_out_dps >= 100.0);
+        assert!((m.in_rep_10s - 50.0).abs() < 1e-6);
+        assert!((m.in_neut_10s - 15.0).abs() < 1e-6);
+
+        // Incoming damage profile: 600 EM + 600 Thermal = 50% / 50%
+        assert!((m.em_pct - 0.5).abs() < 1e-5);
+        assert!((m.thermal_pct - 0.5).abs() < 1e-5);
+        assert!((m.out_thermal_pct - 1.0).abs() < 1e-5);
+
+        // Sparklines have 30 bins with non-zero activity
+        assert_eq!(m.dps_series_in.len(), 30);
+        assert_eq!(m.dps_series_out.len(), 30);
+        assert!(m.dps_series_in.iter().any(|&v| v > 0.0));
+        assert!(m.dps_series_out.iter().any(|&v| v > 0.0));
+
+        // Top attackers contains both AttackerA (600) and AttackerB (600)
+        assert_eq!(m.top_attackers.len(), 2);
+        assert_eq!(m.top_attackers[0].total_dmg, 600);
+        assert_eq!(m.top_attackers[1].total_dmg, 600);
+
+        // Active EWAR includes WEB and dual-routed NOS
+        assert!(m.active_incoming_ewar.iter().any(|t| t == "WEB"));
+        assert!(m.active_incoming_ewar.iter().any(|t| t == "NOS"));
+    }
+
+    #[test]
+    fn export_session_csv_and_clear_reset_state() {
+        let mut svc = CombatService::new();
+        let line = "[ 2026.05.01 12:10:00 ] (combat) 250 from =Evil,Pilot [Rifter] - 150mm AutoCannon - Hits";
+        svc.ingest_event(parse_combat_line(line).expect("valid damage line"));
+
+        let csv = svc.export_session_csv();
+        assert!(csv.starts_with("time,direction,amount,damage_type,actor,ship,weapon,quality\n"));
+        assert!(csv.contains("\"'=Evil,Pilot\""));
+
+        let rev_before = svc.revision();
+        svc.clear();
+        assert!(svc.volleys.is_empty());
+        assert!(svc.revision() > rev_before);
+        let m = svc.metrics();
+        assert_eq!(m.total_in_dmg, 0);
+        assert_eq!(m.total_out_dmg, 0);
+        assert!(!m.is_engaged);
     }
 }
