@@ -51,7 +51,7 @@ Submit sanitized samples of the following. Remove character names and any person
   cargo test --locked --manifest-path Adaptive-Underworld-Recon-Array/Cargo.toml
   ```
 
-- If you have the local integration-test crate, also run it as described in [Developer Guide: Tests](DEVELOPER.md#tests).
+- If you have the local integration-test crate, also run it as described in [Developer Guide: Tests and Debugging](DEVELOPER.md#tests-and-debugging).
 - Update the documentation when behavior changes: README, USER_GUIDE, DEVELOPER, SECURITY, and CHANGELOG as applicable.
 
 ---

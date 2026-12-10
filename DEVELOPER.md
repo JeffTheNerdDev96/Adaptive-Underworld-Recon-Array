@@ -145,9 +145,15 @@ cargo build --release     # Release binary only: target/release/aura(.exe)
 
 ## Tests and Debugging
 
-All tests and local debugging utilities live outside the production crate in `tools/test-debug/` (git-ignored), keeping `Adaptive-Underworld-Recon-Array/` free of test code.
+Unit tests live alongside the core and subsystem modules in `Adaptive-Underworld-Recon-Array/src/` and run in any fresh clone:
 
-Run the full test suite from the repository root:
+```bash
+cargo test --locked --manifest-path Adaptive-Underworld-Recon-Array/Cargo.toml
+```
+
+Extended integration, regression, and fuzz tests plus local debugging utilities live outside the production crate in `tools/test-debug/` (git-ignored).
+
+Run the extended test suite from the repository root:
 
 ```bash
 cargo test --manifest-path tools/test-debug/Cargo.toml
@@ -176,7 +182,7 @@ Test coverage in `tools/test-debug/tests/`:
 
 ## Adding a Feature Checklist
 
-1. Put the logic in `subsystems/` with no UI code. Add tests in `tools/test-debug/tests/`.
+1. Put the logic in `subsystems/` with no UI code. Add unit tests in the module (and integration/regression tests in `tools/test-debug/tests/` when available).
 2. Put the UI in `ui/tabs/`. Keep the tab file focused on layout and input handling.
 3. Pass cross-tab actions through `core/events.rs`.
 4. Store only non-sensitive settings in `AppConfig`. Credentials must stay in memory.

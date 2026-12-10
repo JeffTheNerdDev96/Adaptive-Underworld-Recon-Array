@@ -127,7 +127,7 @@ From the repository root, run the unit tests:
 cargo test --locked --manifest-path Adaptive-Underworld-Recon-Array/Cargo.toml
 ```
 
-The separate integration-test crate is local and is not included in a fresh clone. See [Developer Guide: Tests](DEVELOPER.md#tests).
+The separate integration-test crate is local and is not included in a fresh clone. See [Developer Guide: Tests and Debugging](DEVELOPER.md#tests-and-debugging).
 
 ---
 
