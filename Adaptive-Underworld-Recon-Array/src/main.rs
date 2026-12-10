@@ -33,7 +33,7 @@ fn main() -> eframe::Result<()> {
             version::APP_FULL_NAME
         ))
         .with_inner_size([1360.0, 840.0])
-        .with_min_inner_size([1024.0, 680.0]);
+        .with_min_inner_size([760.0, 500.0]);
 
     if let Some(icon) = load_app_icon() {
         viewport = viewport.with_icon(icon);

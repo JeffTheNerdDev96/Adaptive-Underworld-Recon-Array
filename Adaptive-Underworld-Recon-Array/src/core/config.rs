@@ -107,6 +107,7 @@ pub struct AppConfig {
     pub xmpp_resource: String,
     pub xmpp_nickname: String,
     pub ui_scale: f32,
+    pub auto_ui_scale: bool,
 }
 
 impl Default for AppConfig {
@@ -141,6 +142,7 @@ impl Default for AppConfig {
             xmpp_resource: "AURA-Standard".to_string(),
             xmpp_nickname: String::new(),
             ui_scale: 1.0,
+            auto_ui_scale: true,
         }
     }
 }

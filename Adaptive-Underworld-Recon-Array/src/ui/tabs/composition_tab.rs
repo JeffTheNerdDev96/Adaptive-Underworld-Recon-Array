@@ -191,37 +191,40 @@ pub fn show(ui: &mut egui::Ui, state: &mut CompositionTabState) {
             .strong(),
     );
     theme::well_frame().show(ui, |ui| {
-        ui.set_min_size(egui::vec2(
-            ui.available_width(),
-            ui.available_height().max(80.0),
-        ));
-        ui.label(
-            RichText::new(&state.assessment.verdict)
-                .color(theme::HUD_AMBER)
-                .strong(),
-        );
-        for note in &state.assessment.tactical_notes {
-            ui.label(
-                RichText::new(format!("• {}", note))
-                    .color(theme::BONE_WHITE)
-                    .small(),
-            );
-        }
-        if !state.assessment.primary_order.is_empty() {
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new("Recommended Primary Order:")
-                    .color(theme::HUD_CYAN)
-                    .strong()
-                    .small(),
-            );
-            for step in &state.assessment.primary_order {
+        let verdict_h = ui.available_height().max(80.0);
+        ui.set_min_size(egui::vec2(ui.available_width(), verdict_h));
+        ScrollArea::vertical()
+            .id_salt("comp_verdict_scroll")
+            .max_height(verdict_h)
+            .show(ui, |ui| {
                 ui.label(
-                    RichText::new(format!("   {}", step))
-                        .color(theme::BONE_IVORY)
-                        .small(),
+                    RichText::new(&state.assessment.verdict)
+                        .color(theme::HUD_AMBER)
+                        .strong(),
                 );
-            }
-        }
+                for note in &state.assessment.tactical_notes {
+                    ui.label(
+                        RichText::new(format!("• {}", note))
+                            .color(theme::BONE_WHITE)
+                            .small(),
+                    );
+                }
+                if !state.assessment.primary_order.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Recommended Primary Order:")
+                            .color(theme::HUD_CYAN)
+                            .strong()
+                            .small(),
+                    );
+                    for step in &state.assessment.primary_order {
+                        ui.label(
+                            RichText::new(format!("   {}", step))
+                                .color(theme::BONE_IVORY)
+                                .small(),
+                        );
+                    }
+                }
+            });
     });
 }

@@ -11,6 +11,11 @@ This edition is in active development as **`v1.0.0-beta`** for launch alongside 
 
 #### Changed
 
+- **Window-Size Responsive UI Scaling (`src/ui/app.rs`, `src/core/config.rs`, `src/main.rs`, `src/ui/tabs/`):**
+  - Added automatic window-size UI scaling (`compute_responsive_zoom`) against the `1360×840` reference viewport using `egui`'s `zoom_factor` so the interface scales proportionally when resizing or maximizing while preserving native OS DPI scaling.
+  - Added `auto_ui_scale` (default `true`, backward-compatible via `#[serde(default)]`) and an **Auto-Scale to Window** toggle with live effective zoom percentage next to the **UI Scale** multiplier in Settings; lowered minimum window size from `1024×680` to `760×500`.
+  - Hardened responsive layouts across the header bar (telemetry pill truncation), main tab strip (on-demand horizontal scroll), Fitting Lab (adaptive slot-rack widths and scrollable center column), Stargate Map (scrollable right sidebar and top-bar width reservation), Composition (scrollable assessment well), and XMPP (wrapped connection rows).
+  - Added unit tests in `tools/test-debug/tests/core_tests.rs` for `compute_responsive_zoom` and `auto_ui_scale` config persistence (135 tests total).
 - **Isolated All Tests & Debugging Utilities into `tools/test-debug/`:**
   - Removed `Adaptive-Underworld-Recon-Array/src/tests.rs`, `#[cfg(test)] mod tests;` from `src/lib.rs`, and `Adaptive-Underworld-Recon-Array/test/` so zero test or debug harness code lives in the production crate.
   - Consolidated all unit and integration test suites (`unit_tests`, `core_tests`, `intel_combat_tests`, `tactical_tests`, `utilities_fitting_tests`, `comms_tests` — 134 tests total) into the standalone `aura-test-debug` crate at `tools/test-debug/`.

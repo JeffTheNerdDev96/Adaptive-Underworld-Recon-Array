@@ -165,7 +165,7 @@ pub fn show(
     }
     // Top bar: Wide search input + Go + Fit view + Hops + Alert range
     ui.horizontal(|ui| {
-        let search_w = (ui.available_width() - 250.0).max(200.0);
+        let search_w = (ui.available_width() - 310.0).max(160.0);
         let r = ui.add(
             egui::TextEdit::singleline(&mut state.search_input)
                 .desired_width(search_w)
@@ -222,6 +222,7 @@ pub fn show(
         .default_width(276.0)
         .frame(egui::Frame::NONE.inner_margin(egui::Margin { left: 8, right: 0, top: 0, bottom: 0 }))
         .show_inside(ui, |ui| {
+            ScrollArea::vertical().id_salt("map_sidebar_scroll").show(ui, |ui| {
             // 1. SYSTEM INTEL card (with jump distance from origin)
             theme::card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -414,6 +415,7 @@ pub fn show(
                 });
                 ui.label(RichText::new("◎ Gold: Origin · White: Dest · Purple: Waypoint").color(theme::BONE_IVORY).small());
                 ui.label(RichText::new("— Purple: Route · Cyan: Ansiblex · ★ Intel Threat").color(theme::ROUTE_PURPLE).small());
+            });
             });
         });
 

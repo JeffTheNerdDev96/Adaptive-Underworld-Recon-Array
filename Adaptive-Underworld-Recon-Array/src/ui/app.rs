@@ -44,6 +44,46 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// Reference window dimensions (in OS logical points) that the UI layout is designed around.
+pub const BASE_WINDOW_WIDTH: f32 = 1360.0;
+pub const BASE_WINDOW_HEIGHT: f32 = 840.0;
+const MIN_WINDOW_SCALE: f32 = 0.55;
+const MAX_WINDOW_SCALE: f32 = 1.85;
+const MIN_EFFECTIVE_ZOOM: f32 = 0.55;
+const MAX_EFFECTIVE_ZOOM: f32 = 2.25;
+
+/// Compute the target egui `zoom_factor` from the OS logical window size and user scale preference.
+///
+/// When `auto_scale` is enabled, the UI scales proportionally against `1360×840` using the smaller
+/// axis ratio so all tabs, panels, and controls remain visible without clipping on smaller windows
+/// while scaling cleanly up on larger/maximized displays. `user_scale` acts as a multiplier.
+pub fn compute_responsive_zoom(
+    logical_width: f32,
+    logical_height: f32,
+    user_scale: f32,
+    auto_scale: bool,
+) -> f32 {
+    let manual = if user_scale.is_finite() {
+        user_scale.clamp(0.75, 2.0)
+    } else {
+        1.0
+    };
+    if !auto_scale
+        || !logical_width.is_finite()
+        || !logical_height.is_finite()
+        || logical_width <= 1.0
+        || logical_height <= 1.0
+    {
+        return manual;
+    }
+    let scale_x = logical_width / BASE_WINDOW_WIDTH;
+    let scale_y = logical_height / BASE_WINDOW_HEIGHT;
+    let window_scale = scale_x
+        .min(scale_y)
+        .clamp(MIN_WINDOW_SCALE, MAX_WINDOW_SCALE);
+    (window_scale * manual.clamp(0.75, 1.75)).clamp(MIN_EFFECTIVE_ZOOM, MAX_EFFECTIVE_ZOOM)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LogWorkerConfig {
     intel_active: bool,
@@ -166,6 +206,7 @@ pub struct AuraApp {
     cached_header_sys: String,
     cached_header_hull: String,
     cached_header_text: String,
+    zoom_sync_pending: bool,
 }
 
 impl AuraApp {
@@ -247,6 +288,7 @@ impl AuraApp {
             cached_header_sys: String::new(),
             cached_header_hull: String::new(),
             cached_header_text: String::new(),
+            zoom_sync_pending: false,
         }
     }
 
@@ -493,7 +535,7 @@ impl AuraApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    let pill_width = (ui.available_width() - 190.0).max(260.0);
+                    let pill_width = (ui.available_width() - 196.0).max(120.0);
                     egui::Frame::NONE
                         .fill(theme::BURNT_IRON)
                         .stroke(Stroke::new(1.0_f32, theme::BURNT_IRON_BORDER))
@@ -501,10 +543,14 @@ impl AuraApp {
                         .corner_radius(CornerRadius::same(14))
                         .show(ui, |ui| {
                             ui.set_min_width(pill_width);
-                            ui.label(
-                                RichText::new(self.header_telemetry_text())
-                                    .color(theme::BONE_IVORY)
-                                    .size(12.0),
+                            ui.set_max_width(pill_width);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(self.header_telemetry_text())
+                                        .color(theme::BONE_IVORY)
+                                        .size(12.0),
+                                )
+                                .truncate(),
                             );
                         });
 
@@ -630,52 +676,59 @@ impl AuraApp {
 
                 ui.spacing_mut().item_spacing.x = 4.0;
                 ui.spacing_mut().item_spacing.y = 0.0;
-                ui.horizontal(|ui| {
-                    for (tab, label) in tabs {
-                        let selected = self.active_tab == tab;
-                        let fill = if selected {
-                            theme::BURNT_IRON
-                        } else {
-                            theme::BURNT_IRON_DARK
-                        };
-                        let stroke = if selected {
-                            Stroke::new(1.0_f32, theme::BURNT_IRON_BORDER)
-                        } else {
-                            Stroke::new(1.0_f32, theme::GRAPHITE)
-                        };
-                        let text_col = if selected {
-                            theme::BONE_WHITE
-                        } else {
-                            theme::BONE_IVORY
-                        };
-                        let btn = egui::Button::new(
-                            RichText::new(label).color(text_col).size(12.5).strong(),
-                        )
-                        .fill(fill)
-                        .stroke(stroke)
-                        .corner_radius(CornerRadius {
-                            nw: 6,
-                            ne: 6,
-                            sw: 0,
-                            se: 0,
-                        })
-                        .min_size(egui::vec2(64.0, 32.0));
-                        let resp = ui.add(btn);
-                        if selected {
-                            let r = resp.rect;
-                            ui.painter().line_segment(
-                                [
-                                    egui::pos2(r.left() + 3.0, r.top() + 1.0),
-                                    egui::pos2(r.right() - 3.0, r.top() + 1.0),
-                                ],
-                                Stroke::new(2.5_f32, theme::CARTEL_VERMILION),
-                            );
-                        }
-                        if resp.clicked() {
-                            self.active_tab = tab;
-                        }
-                    }
-                });
+                egui::ScrollArea::horizontal()
+                    .id_salt("aura_main_tabs_scroll")
+                    .scroll_bar_visibility(
+                        egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                    )
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            for (tab, label) in tabs {
+                                let selected = self.active_tab == tab;
+                                let fill = if selected {
+                                    theme::BURNT_IRON
+                                } else {
+                                    theme::BURNT_IRON_DARK
+                                };
+                                let stroke = if selected {
+                                    Stroke::new(1.0_f32, theme::BURNT_IRON_BORDER)
+                                } else {
+                                    Stroke::new(1.0_f32, theme::GRAPHITE)
+                                };
+                                let text_col = if selected {
+                                    theme::BONE_WHITE
+                                } else {
+                                    theme::BONE_IVORY
+                                };
+                                let btn = egui::Button::new(
+                                    RichText::new(label).color(text_col).size(12.5).strong(),
+                                )
+                                .fill(fill)
+                                .stroke(stroke)
+                                .corner_radius(CornerRadius {
+                                    nw: 6,
+                                    ne: 6,
+                                    sw: 0,
+                                    se: 0,
+                                })
+                                .min_size(egui::vec2(64.0, 32.0));
+                                let resp = ui.add(btn);
+                                if selected {
+                                    let r = resp.rect;
+                                    ui.painter().line_segment(
+                                        [
+                                            egui::pos2(r.left() + 3.0, r.top() + 1.0),
+                                            egui::pos2(r.right() - 3.0, r.top() + 1.0),
+                                        ],
+                                        Stroke::new(2.5_f32, theme::CARTEL_VERMILION),
+                                    );
+                                }
+                                if resp.clicked() {
+                                    self.active_tab = tab;
+                                }
+                            }
+                        });
+                    });
 
                 egui::Frame::NONE
                     .fill(theme::BURNT_IRON)
@@ -872,8 +925,23 @@ impl AuraApp {
                         &mut self.config.desktop_alerts_enabled,
                         "Desktop Notifications",
                     );
+                });
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.config.auto_ui_scale, "Auto-Scale to Window")
+                        .on_hover_text(
+                            "Automatically scale the UI proportionally to the window dimensions",
+                        );
                     ui.label("UI Scale:");
-                    ui.add(egui::Slider::new(&mut self.config.ui_scale, 0.75..=1.75).step_by(0.05));
+                    ui.add(
+                        egui::Slider::new(&mut self.config.ui_scale, 0.75..=1.75)
+                            .step_by(0.05)
+                            .suffix("x"),
+                    );
+                    ui.label(
+                        RichText::new(format!("({:.0}%)", ctx.zoom_factor() * 100.0))
+                            .color(theme::BONE_MUTED)
+                            .small(),
+                    );
                 });
                 ui.horizontal(|ui| {
                     ui.label("Alert Volume:");
@@ -974,9 +1042,29 @@ impl eframe::App for AuraApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let target_scale = self.config.ui_scale.clamp(0.75, 2.0);
-        if (ctx.pixels_per_point() - target_scale).abs() > 0.01 {
-            ctx.set_pixels_per_point(target_scale);
+        let (screen_size, minimized) = ctx.input(|i| {
+            (
+                i.screen_rect().size(),
+                i.viewport().minimized.unwrap_or(false),
+            )
+        });
+        if !minimized && screen_size.x > 1.0 && screen_size.y > 1.0 {
+            let current_zoom = ctx.zoom_factor().max(0.1);
+            // Multiply by current zoom to recover the zoom-independent OS logical window size.
+            let logical_size = screen_size * current_zoom;
+            let target_zoom = compute_responsive_zoom(
+                logical_size.x,
+                logical_size.y,
+                self.config.ui_scale,
+                self.config.auto_ui_scale,
+            );
+            if (current_zoom - target_zoom).abs() > 0.005 {
+                ctx.set_zoom_factor(target_zoom);
+                self.zoom_sync_pending = true;
+            } else if self.zoom_sync_pending {
+                self.zoom_sync_pending = false;
+                ctx.request_repaint();
+            }
         }
         self.poll_subsystems();
 

@@ -235,6 +235,7 @@ fn slot_rack_row(
                 ui.label(RichText::new(label).color(accent).strong().small());
             });
 
+        let slot_w = ((ui.available_width() - 56.0) / count as f32 - 4.0).clamp(48.0, 74.0);
         for i in 0..count {
             let mod_opt = slots.get(i);
             let display = mod_opt
@@ -260,7 +261,7 @@ fn slot_rack_row(
             let btn = egui::Button::new(RichText::new(display).color(theme::BONE_WHITE).small())
                 .fill(fill)
                 .stroke(Stroke::new(1.0_f32, stroke_col))
-                .min_size(egui::vec2(64.0, 44.0));
+                .min_size(egui::vec2(slot_w, 44.0));
             let resp = ui.add(btn);
 
             if let Some(m) = mod_opt {
@@ -1023,211 +1024,217 @@ fn show_center_racks_and_defense(ui: &mut egui::Ui, state: &mut FittingTabState)
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE)
         .show_inside(ui, |ui| {
-            let (mh, mm, ml, mr, ms) = (
-                state.stats.high_slots_max,
-                state.stats.med_slots_max,
-                state.stats.low_slots_max,
-                state.stats.rig_slots_max,
-                state.stats.sub_slots_max,
-            );
-
-            theme::well_frame().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                let mut changed = false;
-                let mut fit_selected_now = false;
-                let mod_summaries = state.stats.modules.clone();
-                if mh > 0 || !state.fit.high_slots.is_empty() {
-                    let (c, e) = slot_rack_row(
-                        ui,
-                        SlotRackSpec {
-                            label: "HIGH",
-                            accent: theme::CARTEL_VERMILION,
-                            max_slots: mh,
-                        },
-                        &mut state.fit.high_slots,
-                        &mod_summaries,
-                        &mut state.cached_charges,
+            ScrollArea::vertical()
+                .id_salt("fit_center_scroll")
+                .show(ui, |ui| {
+                    let (mh, mm, ml, mr, ms) = (
+                        state.stats.high_slots_max,
+                        state.stats.med_slots_max,
+                        state.stats.low_slots_max,
+                        state.stats.rig_slots_max,
+                        state.stats.sub_slots_max,
                     );
-                    changed |= c;
-                    fit_selected_now |= e;
-                }
-                if mm > 0 || !state.fit.med_slots.is_empty() {
-                    let (c, e) = slot_rack_row(
-                        ui,
-                        SlotRackSpec {
-                            label: "MED",
-                            accent: theme::HUD_CYAN,
-                            max_slots: mm,
-                        },
-                        &mut state.fit.med_slots,
-                        &mod_summaries,
-                        &mut state.cached_charges,
-                    );
-                    changed |= c;
-                    fit_selected_now |= e;
-                }
-                if ml > 0 || !state.fit.low_slots.is_empty() {
-                    let (c, e) = slot_rack_row(
-                        ui,
-                        SlotRackSpec {
-                            label: "LOW",
-                            accent: theme::HUD_AMBER,
-                            max_slots: ml,
-                        },
-                        &mut state.fit.low_slots,
-                        &mod_summaries,
-                        &mut state.cached_charges,
-                    );
-                    changed |= c;
-                    fit_selected_now |= e;
-                }
-                if mr > 0 || !state.fit.rig_slots.is_empty() {
-                    let (c, e) = slot_rack_row(
-                        ui,
-                        SlotRackSpec {
-                            label: "RIG",
-                            accent: theme::STATUS_ONLINE,
-                            max_slots: mr,
-                        },
-                        &mut state.fit.rig_slots,
-                        &mod_summaries,
-                        &mut state.cached_charges,
-                    );
-                    changed |= c;
-                    fit_selected_now |= e;
-                }
-                if ms > 0 || !state.fit.sub_slots.is_empty() {
-                    let (c, e) = slot_rack_row(
-                        ui,
-                        SlotRackSpec {
-                            label: "SUB",
-                            accent: Color32::from_rgb(176, 140, 212),
-                            max_slots: ms,
-                        },
-                        &mut state.fit.sub_slots,
-                        &mod_summaries,
-                        &mut state.cached_charges,
-                    );
-                    changed |= c;
-                    fit_selected_now |= e;
-                }
-                if changed {
-                    state.sync_from_fit();
-                }
-                if fit_selected_now && let Some(sel_mod) = state.selected_module.clone() {
-                    state.fit_module_by_name(&sel_mod);
-                }
-            });
 
-            let s = &state.stats;
-            theme::card_frame().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(
-                    RichText::new("STRUCTURE")
-                        .color(theme::BONE_MUTED)
-                        .small()
-                        .strong(),
-                );
-                let max_hp = s.shield_hp.max(s.armor_hp).max(s.hull_hp).max(1.0);
-                for (lbl, hp, col) in [
-                    ("Shield", s.shield_hp, theme::SHIELD_BLUE),
-                    ("Armor", s.armor_hp, theme::ARMOR_ORANGE),
-                    ("Hull", s.hull_hp, theme::HULL_GRAY),
-                ] {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("{:<7}", lbl)).small());
-                        ui.add(
-                            ProgressBar::new((hp / max_hp) as f32)
-                                .desired_width((ui.available_width() - 68.0).max(80.0))
-                                .desired_height(8.0)
-                                .fill(col),
-                        );
-                        ui.label(RichText::new(format!("{:.0}", hp)).small());
-                    });
-                }
-
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(format!(
-                        "Omni EHP: {:.0}   (Lowest: {:.0})",
-                        s.total_ehp, s.lowest_ehp
-                    ))
-                    .color(theme::BONE_WHITE)
-                    .strong(),
-                );
-
-                egui::Grid::new("fit_resist_matrix")
-                    .striped(true)
-                    .min_col_width(64.0)
-                    .show(ui, |ui| {
-                        ui.label("");
-                        ui.label(RichText::new("EM").color(theme::HUD_CYAN).strong().small());
-                        ui.label(
-                            RichText::new("THM")
-                                .color(theme::CARTEL_ALERT)
-                                .strong()
-                                .small(),
-                        );
-                        ui.label(
-                            RichText::new("KIN")
-                                .color(theme::HULL_GRAY)
-                                .strong()
-                                .small(),
-                        );
-                        ui.label(
-                            RichText::new("EXP")
-                                .color(theme::HUD_AMBER)
-                                .strong()
-                                .small(),
-                        );
-                        ui.end_row();
-
-                        let resist_col = |v: f64| -> Color32 {
-                            let pct = v * 100.0;
-                            if pct >= 75.0 {
-                                theme::STATUS_ONLINE
-                            } else if pct >= 50.0 {
-                                theme::HUD_AMBER
-                            } else {
-                                theme::CARTEL_ALERT
-                            }
-                        };
-                        for (name, col, r) in [
-                            ("SHIELD", theme::SHIELD_BLUE, &s.shield_resists),
-                            ("ARMOR", theme::ARMOR_ORANGE, &s.armor_resists),
-                            ("HULL", theme::HULL_GRAY, &s.hull_resists),
-                        ] {
-                            ui.label(RichText::new(name).color(col).strong().small());
-                            ui.label(
-                                RichText::new(format!("{:.0}%", r.em * 100.0))
-                                    .color(resist_col(r.em))
-                                    .strong()
-                                    .small(),
+                    theme::well_frame().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let mut changed = false;
+                        let mut fit_selected_now = false;
+                        let mod_summaries = state.stats.modules.clone();
+                        if mh > 0 || !state.fit.high_slots.is_empty() {
+                            let (c, e) = slot_rack_row(
+                                ui,
+                                SlotRackSpec {
+                                    label: "HIGH",
+                                    accent: theme::CARTEL_VERMILION,
+                                    max_slots: mh,
+                                },
+                                &mut state.fit.high_slots,
+                                &mod_summaries,
+                                &mut state.cached_charges,
                             );
-                            ui.label(
-                                RichText::new(format!("{:.0}%", r.thermal * 100.0))
-                                    .color(resist_col(r.thermal))
-                                    .strong()
-                                    .small(),
+                            changed |= c;
+                            fit_selected_now |= e;
+                        }
+                        if mm > 0 || !state.fit.med_slots.is_empty() {
+                            let (c, e) = slot_rack_row(
+                                ui,
+                                SlotRackSpec {
+                                    label: "MED",
+                                    accent: theme::HUD_CYAN,
+                                    max_slots: mm,
+                                },
+                                &mut state.fit.med_slots,
+                                &mod_summaries,
+                                &mut state.cached_charges,
                             );
-                            ui.label(
-                                RichText::new(format!("{:.0}%", r.kinetic * 100.0))
-                                    .color(resist_col(r.kinetic))
-                                    .strong()
-                                    .small(),
+                            changed |= c;
+                            fit_selected_now |= e;
+                        }
+                        if ml > 0 || !state.fit.low_slots.is_empty() {
+                            let (c, e) = slot_rack_row(
+                                ui,
+                                SlotRackSpec {
+                                    label: "LOW",
+                                    accent: theme::HUD_AMBER,
+                                    max_slots: ml,
+                                },
+                                &mut state.fit.low_slots,
+                                &mod_summaries,
+                                &mut state.cached_charges,
                             );
-                            ui.label(
-                                RichText::new(format!("{:.0}%", r.explosive * 100.0))
-                                    .color(resist_col(r.explosive))
-                                    .strong()
-                                    .small(),
+                            changed |= c;
+                            fit_selected_now |= e;
+                        }
+                        if mr > 0 || !state.fit.rig_slots.is_empty() {
+                            let (c, e) = slot_rack_row(
+                                ui,
+                                SlotRackSpec {
+                                    label: "RIG",
+                                    accent: theme::STATUS_ONLINE,
+                                    max_slots: mr,
+                                },
+                                &mut state.fit.rig_slots,
+                                &mod_summaries,
+                                &mut state.cached_charges,
                             );
-                            ui.end_row();
+                            changed |= c;
+                            fit_selected_now |= e;
+                        }
+                        if ms > 0 || !state.fit.sub_slots.is_empty() {
+                            let (c, e) = slot_rack_row(
+                                ui,
+                                SlotRackSpec {
+                                    label: "SUB",
+                                    accent: Color32::from_rgb(176, 140, 212),
+                                    max_slots: ms,
+                                },
+                                &mut state.fit.sub_slots,
+                                &mod_summaries,
+                                &mut state.cached_charges,
+                            );
+                            changed |= c;
+                            fit_selected_now |= e;
+                        }
+                        if changed {
+                            state.sync_from_fit();
+                        }
+                        if fit_selected_now && let Some(sel_mod) = state.selected_module.clone() {
+                            state.fit_module_by_name(&sel_mod);
                         }
                     });
-            });
 
-            show_drone_and_cargo_bay(ui, state);
+                    let s = &state.stats;
+                    theme::card_frame().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new("STRUCTURE")
+                                .color(theme::BONE_MUTED)
+                                .small()
+                                .strong(),
+                        );
+                        let max_hp = s.shield_hp.max(s.armor_hp).max(s.hull_hp).max(1.0);
+                        for (lbl, hp, col) in [
+                            ("Shield", s.shield_hp, theme::SHIELD_BLUE),
+                            ("Armor", s.armor_hp, theme::ARMOR_ORANGE),
+                            ("Hull", s.hull_hp, theme::HULL_GRAY),
+                        ] {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("{:<7}", lbl)).small());
+                                ui.add(
+                                    ProgressBar::new((hp / max_hp) as f32)
+                                        .desired_width((ui.available_width() - 68.0).max(80.0))
+                                        .desired_height(8.0)
+                                        .fill(col),
+                                );
+                                ui.label(RichText::new(format!("{:.0}", hp)).small());
+                            });
+                        }
+
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Omni EHP: {:.0}   (Lowest: {:.0})",
+                                s.total_ehp, s.lowest_ehp
+                            ))
+                            .color(theme::BONE_WHITE)
+                            .strong(),
+                        );
+
+                        egui::Grid::new("fit_resist_matrix")
+                            .striped(true)
+                            .min_col_width(64.0)
+                            .show(ui, |ui| {
+                                ui.label("");
+                                ui.label(
+                                    RichText::new("EM").color(theme::HUD_CYAN).strong().small(),
+                                );
+                                ui.label(
+                                    RichText::new("THM")
+                                        .color(theme::CARTEL_ALERT)
+                                        .strong()
+                                        .small(),
+                                );
+                                ui.label(
+                                    RichText::new("KIN")
+                                        .color(theme::HULL_GRAY)
+                                        .strong()
+                                        .small(),
+                                );
+                                ui.label(
+                                    RichText::new("EXP")
+                                        .color(theme::HUD_AMBER)
+                                        .strong()
+                                        .small(),
+                                );
+                                ui.end_row();
+
+                                let resist_col = |v: f64| -> Color32 {
+                                    let pct = v * 100.0;
+                                    if pct >= 75.0 {
+                                        theme::STATUS_ONLINE
+                                    } else if pct >= 50.0 {
+                                        theme::HUD_AMBER
+                                    } else {
+                                        theme::CARTEL_ALERT
+                                    }
+                                };
+                                for (name, col, r) in [
+                                    ("SHIELD", theme::SHIELD_BLUE, &s.shield_resists),
+                                    ("ARMOR", theme::ARMOR_ORANGE, &s.armor_resists),
+                                    ("HULL", theme::HULL_GRAY, &s.hull_resists),
+                                ] {
+                                    ui.label(RichText::new(name).color(col).strong().small());
+                                    ui.label(
+                                        RichText::new(format!("{:.0}%", r.em * 100.0))
+                                            .color(resist_col(r.em))
+                                            .strong()
+                                            .small(),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("{:.0}%", r.thermal * 100.0))
+                                            .color(resist_col(r.thermal))
+                                            .strong()
+                                            .small(),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("{:.0}%", r.kinetic * 100.0))
+                                            .color(resist_col(r.kinetic))
+                                            .strong()
+                                            .small(),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("{:.0}%", r.explosive * 100.0))
+                                            .color(resist_col(r.explosive))
+                                            .strong()
+                                            .small(),
+                                    );
+                                    ui.end_row();
+                                }
+                            });
+                    });
+
+                    show_drone_and_cargo_bay(ui, state);
+                });
         });
 }
 

@@ -111,14 +111,14 @@ pub fn show(ui: &mut egui::Ui, state: &mut XmppTabState, xmpp: &mut XmppService,
             });
         });
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Pilot JID:").small());
             ui.add(egui::TextEdit::singleline(&mut state.jid).desired_width(240.0).hint_text("pilot@example.com"));
             ui.label(RichText::new("Password:").small());
             ui.add(egui::TextEdit::singleline(&mut state.password).password(true).desired_width(220.0));
         });
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Host:").small());
             ui.add(egui::TextEdit::singleline(&mut state.host_override).desired_width(200.0).hint_text("Optional host"));
             ui.label(RichText::new("Port:").small());
