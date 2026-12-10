@@ -1,5 +1,8 @@
 # Adaptive Underworld Recon Array (A.U.R.A.) — Standard Edition
 
+> [!NOTE]
+> This Rust build is the most advanced, stable, and feature-complete version of A.U.R.A. At this point it will often lead the Python edition and is, in my opinion, the better project overall. The Python edition ([A.U.R.A-eve-tool](https://github.com/JeffTheNerdDev96/A.U.R.A-eve-tool)) is still being developed and expanded, though around full release it may evolve into an optional sidecar add-on that attaches to this Rust application rather than remaining a full standalone app.
+
 A.U.R.A. is an unofficial desktop tool for EVE Online, written in Rust with `eframe`/`egui`. Version 1.0.0-beta.
 
 This is the **Standard Edition**. It has no AI, LLM, or local model features. The Python edition with an AI copilot is a separate project: [A.U.R.A-eve-tool](https://github.com/JeffTheNerdDev96/A.U.R.A-eve-tool).
@@ -125,6 +128,28 @@ cargo test --locked --manifest-path Adaptive-Underworld-Recon-Array/Cargo.toml
 ```
 
 The separate integration-test crate is local and is not included in a fresh clone. See [Developer Guide: Tests](DEVELOPER.md#tests).
+
+---
+
+## Roadmap & Future
+
+### Project History
+
+- **April 2026 — Early Alpha (Python Proof of Concept):** Started in Python as a proof of concept, pulling together ideas from earlier GitHub projects (`pybrowser`, `fitting nerd of eve`) and private chatbot-interface experiments.
+- **Late August 2026 — Public Alpha:** Moved into public alpha development and testing alongside private testers.
+- **Late November 2026 — In-Dev Beta & Rust Rebuild:** Started In-Dev Beta and introduced the first public showcase of this Rust rebuild, applying lessons learned from the Python version.
+
+### Rust Base & Python Sidecar Plan
+
+- This Rust edition excludes AI by design and serves as the clean base version of A.U.R.A., whereas the Python edition grew out of a mix of earlier experiments and AI projects.
+- Full betas of both editions will be released so AI development can progress independently without affecting the Rust application.
+- Because the Python edition relies on Python libraries to talk to AI models, the plan is to migrate it into an optional sidecar add-on that bolts onto this Rust application—unless Rust's AI integration ecosystem matures enough over the next few months to handle it natively.
+
+### Release Timeline & Versioning
+
+- **Full Production Beta:** Expected by the end of December 2026 or early January 2027.
+- **Beta Window:** 3 to 6 months of planned beta development.
+- **Versioning:** Major beta reworks will be released as `v1.0.0-beta2`, `v1.0.0-beta3`, and so on. Version numbering will reset to `v1.0.0` at full production release.
 
 ---
 
