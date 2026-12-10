@@ -135,15 +135,20 @@ The separate integration-test crate is local and is not included in a fresh clon
 
 ### Project History
 
-- **April 2026 — Early Alpha (Python Proof of Concept):** Started in Python as a proof of concept, pulling together ideas from earlier GitHub projects (`pybrowser`, `fitting nerd of eve`) and private chatbot-interface experiments.
-- **Late August 2026 — Public Alpha:** Moved into public alpha development and testing alongside private testers.
-- **Late November 2026 — In-Dev Beta & Rust Rebuild:** Started In-Dev Beta and introduced the first public showcase of this Rust rebuild, applying lessons learned from the Python version.
+- **April 2026 (Early Alpha, Python Proof of Concept):** Started in Python as a proof of concept, pulling together ideas from earlier GitHub projects (`pybrowser`, `fitting nerd of eve`) and private chatbot-interface experiments.
+- **Late August 2026 (Public Alpha):** Moved into public alpha development and testing alongside private testers.
+- **Late November 2026 (In-Dev Beta & Rust Rebuild):** Started In-Dev Beta and introduced the first public showcase of this Rust rebuild, applying lessons learned from the Python version.
 
 ### Rust Base & Python Sidecar Plan
 
 - This Rust edition excludes AI by design and serves as the clean base version of A.U.R.A., whereas the Python edition grew out of a mix of earlier experiments and AI projects.
 - Full betas of both editions will be released so AI development can progress independently without affecting the Rust application.
-- Because the Python edition relies on Python libraries to talk to AI models, the plan is to migrate it into an optional sidecar add-on that bolts onto this Rust application—unless Rust's AI integration ecosystem matures enough over the next few months to handle it natively.
+- Because the Python edition relies on Python libraries to talk to AI models, the plan is to migrate it into an optional sidecar add-on that bolts onto this Rust application. This may change if Rust's AI integration ecosystem matures enough over the next few months to handle it natively.
+
+### Platform Support & Linux Repo Discontinuation
+
+- The separate Linux repository has been discontinued. Both the Rust and Python editions now support **Windows** and **Linux**, and this Rust edition also includes **macOS** support.
+- **macOS note:** macOS is not actively tested yet. Support is currently focused on ensuring the build and packaging paths exist in theory. If you are a macOS user and want to help test, any feedback or error reports are welcome. Once full production release gets closer, macOS builds will be tested more heavily alongside the three primary bare-metal test environments (**Windows 11**, **Fedora**, and **Ubuntu**).
 
 ### Release Timeline & Versioning
 
