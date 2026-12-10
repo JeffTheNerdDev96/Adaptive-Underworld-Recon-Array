@@ -139,11 +139,11 @@ The separate integration-test crate is local and is not included in a fresh clon
 - **Late August 2026 (Public Alpha):** Moved into public alpha development and testing alongside private testers.
 - **Late November 2026 (In-Dev Beta & Rust Rebuild):** Started In-Dev Beta and introduced the first public showcase of this Rust rebuild, applying lessons learned from the Python version.
 
-### Rust Base & Python Sidecar Plan
+### Rust & Python Direction
 
-- This Rust edition excludes AI by design and serves as the clean base version of A.U.R.A., whereas the Python edition grew out of a mix of earlier experiments and AI projects.
-- Full betas of both editions will be released so AI development can progress independently without affecting the Rust application.
-- Because the Python edition relies on Python libraries to talk to AI models, the plan is to migrate it into an optional sidecar add-on that bolts onto this Rust application. This may change if Rust's AI integration ecosystem matures enough over the next few months to handle it natively.
+- This Standard Edition (written in Rust) excludes AI by design and serves as the core heuristic and deterministic base application, whereas the Python edition grew out of earlier experiments and AI integrations.
+- Full betas of both editions will be released so AI development stays independent and does not affect the Rust application.
+- The long-term setup is not set in stone yet. The Rust Standard Edition and the Python AI-assisted edition may simply remain two separate standalone applications. Another option under consideration is turning the Python repository into an optional sidecar add-on extension that bolts onto this Rust framework, giving AI features a more robust and stable base. Which direction this takes will depend on user feedback, support, and how development progresses.
 
 ### Platform Support & Linux Repo Discontinuation
 
