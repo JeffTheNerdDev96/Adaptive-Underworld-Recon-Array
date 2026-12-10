@@ -40,6 +40,8 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 unwrap_used = "warn"
 undocumented_unsafe_blocks = "deny"
 too_many_arguments = "warn"
+too_many_lines = "warn"
+cognitive_complexity = "warn"
 
 [profile.release]
 opt-level = 3
