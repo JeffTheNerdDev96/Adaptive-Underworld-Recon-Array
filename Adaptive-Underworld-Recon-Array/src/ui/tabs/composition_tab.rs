@@ -7,14 +7,36 @@
 //
 // Tab 4: Fleet Composition & Matchup Analyzer
 
-use crate::subsystems::fleet_comp::{MatchupAssessment, evaluate_matchup, format_role_cell};
+use crate::core::fast_hash::FxHasher;
+use crate::subsystems::fleet_comp::{
+    FleetBreakdown, MatchupAssessment, PreformattedRoleRow, evaluate_matchup,
+    preformat_matchup_role_rows,
+};
 use crate::ui::theme;
 use egui::{RichText, ScrollArea};
+use std::hash::Hasher;
+use std::time::{Duration, Instant};
+
+const COMP_DEBOUNCE_MS: u64 = 150;
+const COMP_REPAINT_MS: u64 = 160;
+
+struct CachedRoleDisplay {
+    row: PreformattedRoleRow,
+    delta_str: String,
+}
 
 pub struct CompositionTabState {
     pub friendly_input: String,
     pub hostile_input: String,
     pub assessment: MatchupAssessment,
+    initialized: bool,
+    pending_eval_at: Option<Instant>,
+    cached_friendly_hash: u64,
+    cached_hostile_hash: u64,
+    cached_assessment_sig: u64,
+    cached_role_rows: Vec<CachedRoleDisplay>,
+    cached_friendly_summary: String,
+    cached_hostile_summary: String,
 }
 
 impl Default for CompositionTabState {
@@ -22,15 +44,131 @@ impl Default for CompositionTabState {
         Self {
             friendly_input: String::new(),
             hostile_input: String::new(),
-            assessment: evaluate_matchup("", ""),
+            assessment: MatchupAssessment {
+                friendly: FleetBreakdown::default(),
+                hostile: FleetBreakdown::default(),
+                verdict: "Paste friendly and/or hostile fleet compositions to evaluate."
+                    .to_string(),
+                recon_threat_level: "None".to_string(),
+                logi_to_dps_summary: "Logi-to-DPS (incl. T3C): Friendly 0:0 vs Hostile 0:0"
+                    .to_string(),
+                primary_order: Vec::new(),
+                tactical_notes: Vec::new(),
+            },
+            initialized: false,
+            pending_eval_at: None,
+            cached_friendly_hash: 0,
+            cached_hostile_hash: 0,
+            cached_assessment_sig: 0,
+            cached_role_rows: Vec::new(),
+            cached_friendly_summary: String::new(),
+            cached_hostile_summary: String::new(),
         }
     }
 }
 
+fn hash_str(s: &str) -> u64 {
+    let mut h = FxHasher::default();
+    h.write_usize(s.len());
+    h.write(s.as_bytes());
+    h.finish()
+}
+
+fn assessment_signature(a: &MatchupAssessment) -> u64 {
+    let mut h = FxHasher::default();
+    h.write_usize(a.friendly.total_ships);
+    h.write_usize(a.friendly.unmatched_lines);
+    h.write_usize(a.friendly.mainline_dps);
+    h.write_usize(a.friendly.logistics);
+    h.write_usize(a.friendly.strategic_cruisers);
+    h.write_usize(a.friendly.tackle_dictors);
+    h.write_usize(a.friendly.recons_ewar);
+    h.write_usize(a.friendly.covert_ops);
+    h.write_usize(a.friendly.capitals);
+    h.write_usize(a.friendly.support_other);
+    h.write_usize(a.hostile.total_ships);
+    h.write_usize(a.hostile.unmatched_lines);
+    h.write_usize(a.hostile.mainline_dps);
+    h.write_usize(a.hostile.logistics);
+    h.write_usize(a.hostile.strategic_cruisers);
+    h.write_usize(a.hostile.tackle_dictors);
+    h.write_usize(a.hostile.recons_ewar);
+    h.write_usize(a.hostile.covert_ops);
+    h.write_usize(a.hostile.capitals);
+    h.write_usize(a.hostile.support_other);
+    h.write_usize(a.verdict.len());
+    h.write(a.verdict.as_bytes());
+    h.write_usize(a.primary_order.len());
+    h.write_usize(a.tactical_notes.len());
+    h.finish()
+}
+
+impl CompositionTabState {
+    pub fn refresh_cache(&mut self) {
+        self.initialized = true;
+        self.cached_friendly_hash = hash_str(&self.friendly_input);
+        self.cached_hostile_hash = hash_str(&self.hostile_input);
+        self.cached_assessment_sig = assessment_signature(&self.assessment);
+        self.cached_role_rows = preformat_matchup_role_rows(&self.assessment)
+            .into_iter()
+            .map(|row| {
+                let delta_str = format!("{:+}", row.delta);
+                CachedRoleDisplay { row, delta_str }
+            })
+            .collect();
+        self.cached_friendly_summary = format!(
+            "{} hulls · {} unmatched",
+            self.assessment.friendly.total_ships, self.assessment.friendly.unmatched_lines
+        );
+        self.cached_hostile_summary = format!(
+            "{} hulls · {} unmatched",
+            self.assessment.hostile.total_ships, self.assessment.hostile.unmatched_lines
+        );
+    }
+
+    fn run_evaluation(&mut self) {
+        self.pending_eval_at = None;
+        self.assessment = evaluate_matchup(&self.friendly_input, &self.hostile_input);
+        self.refresh_cache();
+    }
+}
+
 pub fn show(ui: &mut egui::Ui, state: &mut CompositionTabState) {
+    let cur_sig = assessment_signature(&state.assessment);
+    let cur_f_hash = hash_str(&state.friendly_input);
+    let cur_h_hash = hash_str(&state.hostile_input);
+
+    if !state.initialized {
+        if !state.friendly_input.is_empty() || !state.hostile_input.is_empty() {
+            if cur_sig == assessment_signature(&CompositionTabState::default().assessment) {
+                state.run_evaluation();
+            } else {
+                state.refresh_cache();
+            }
+        } else {
+            state.refresh_cache();
+        }
+    } else if cur_sig != state.cached_assessment_sig {
+        // External mutation (e.g. SendDScanToHostileComp in app.rs) updated assessment directly.
+        state.pending_eval_at = None;
+        state.refresh_cache();
+    } else if let Some(deadline) = state.pending_eval_at {
+        if Instant::now() >= deadline {
+            state.run_evaluation();
+        } else {
+            ui.ctx()
+                .request_repaint_after(Duration::from_millis(COMP_REPAINT_MS));
+        }
+    } else if cur_f_hash != state.cached_friendly_hash || cur_h_hash != state.cached_hostile_hash {
+        // External input change without assessment update
+        state.run_evaluation();
+    }
+
     theme::tab_kicker(ui, "COMPOSITION");
 
     // Top 2-column paste cards
+    let mut friendly_changed = false;
+    let mut hostile_changed = false;
     ui.columns(2, |cols| {
         theme::card_frame().show(&mut cols[0], |ui| {
             ui.horizontal(|ui| {
@@ -60,16 +198,12 @@ pub fn show(ui: &mut egui::Ui, state: &mut CompositionTabState) {
                     .hint_text("Paste friendly hulls — fleet window, overview, intel, or a list."),
             );
             if r.changed() {
-                state.assessment = evaluate_matchup(&state.friendly_input, &state.hostile_input);
+                friendly_changed = true;
             }
             ui.label(
-                RichText::new(format!(
-                    "{} hulls · {} unmatched",
-                    state.assessment.friendly.total_ships,
-                    state.assessment.friendly.unmatched_lines
-                ))
-                .color(theme::BONE_MUTED)
-                .small(),
+                RichText::new(&state.cached_friendly_summary)
+                    .color(theme::BONE_MUTED)
+                    .small(),
             );
         });
 
@@ -101,18 +235,23 @@ pub fn show(ui: &mut egui::Ui, state: &mut CompositionTabState) {
                     .hint_text("Paste hostile D-scan, overview, or intel channel lines."),
             );
             if r.changed() {
-                state.assessment = evaluate_matchup(&state.friendly_input, &state.hostile_input);
+                hostile_changed = true;
             }
             ui.label(
-                RichText::new(format!(
-                    "{} hulls · {} unmatched",
-                    state.assessment.hostile.total_ships, state.assessment.hostile.unmatched_lines
-                ))
-                .color(theme::BONE_MUTED)
-                .small(),
+                RichText::new(&state.cached_hostile_summary)
+                    .color(theme::BONE_MUTED)
+                    .small(),
             );
         });
     });
+
+    if friendly_changed || hostile_changed {
+        state.cached_friendly_hash = hash_str(&state.friendly_input);
+        state.cached_hostile_hash = hash_str(&state.hostile_input);
+        state.pending_eval_at = Some(Instant::now() + Duration::from_millis(COMP_DEBOUNCE_MS));
+        ui.ctx()
+            .request_repaint_after(Duration::from_millis(COMP_REPAINT_MS));
+    }
 
     // Full-width Auto-Analyze Matchup button
     if ui
@@ -122,36 +261,20 @@ pub fn show(ui: &mut egui::Ui, state: &mut CompositionTabState) {
         )
         .clicked()
     {
-        state.assessment = evaluate_matchup(&state.friendly_input, &state.hostile_input);
+        state.run_evaluation();
     }
 
-    // Middle: Tactical breakdown table with per-role hull breakdowns
+    // Middle: Tactical breakdown table with cached pre-formatted per-role hull breakdowns
     ui.label(
         RichText::new("Tactical breakdown")
             .color(theme::BONE_IVORY)
             .small()
             .strong(),
     );
-    let f = &state.assessment.friendly;
-    let h = &state.assessment.hostile;
-    let rows = [
-        ("Mainline DPS", f.mainline_dps, h.mainline_dps),
-        ("Logistics", f.logistics, h.logistics),
-        (
-            "Strategic Cruisers (T3C)",
-            f.strategic_cruisers,
-            h.strategic_cruisers,
-        ),
-        ("Interdictors / Tackle", f.tackle_dictors, h.tackle_dictors),
-        ("T2 Recons / EWAR", f.recons_ewar, h.recons_ewar),
-        ("Covert Ops / Bombers", f.covert_ops, h.covert_ops),
-        ("Capitals / Supers", f.capitals, h.capitals),
-        ("Support / Other", f.support_other, h.support_other),
-    ];
 
     theme::well_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ScrollArea::vertical()
+        ScrollArea::both()
             .id_salt("comp_table")
             .max_height(180.0)
             .show(ui, |ui| {
@@ -164,19 +287,18 @@ pub fn show(ui: &mut egui::Ui, state: &mut CompositionTabState) {
                         ui.label(RichText::new("Enemy (Hulls)").strong());
                         ui.label(RichText::new("Delta").strong());
                         ui.end_row();
-                        for (role, fc, hc) in rows {
-                            let delta = fc as isize - hc as isize;
-                            let d_col = if delta > 0 {
+                        for item in &state.cached_role_rows {
+                            let d_col = if item.row.delta > 0 {
                                 theme::STATUS_ONLINE
-                            } else if delta < 0 {
+                            } else if item.row.delta < 0 {
                                 theme::CARTEL_ALERT
                             } else {
                                 theme::BONE_MUTED
                             };
-                            ui.label(role);
-                            ui.label(format_role_cell(fc, f.role_hulls.get(role)));
-                            ui.label(format_role_cell(hc, h.role_hulls.get(role)));
-                            ui.label(RichText::new(format!("{:+}", delta)).color(d_col).strong());
+                            ui.label(item.row.role);
+                            ui.label(&item.row.friendly_cell);
+                            ui.label(&item.row.hostile_cell);
+                            ui.label(RichText::new(&item.delta_str).color(d_col).strong());
                             ui.end_row();
                         }
                     });

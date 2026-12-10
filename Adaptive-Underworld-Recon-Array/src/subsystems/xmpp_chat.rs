@@ -25,19 +25,30 @@ use crate::core::xml_parser::{self, XmlElement, XmlError};
 use crate::subsystems::voip_mumble::connect_tcp_with_timeout;
 use base64::Engine;
 use chrono::Utc;
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
 use native_tls::TlsConnector;
 use regex::Regex;
 use std::collections::{BTreeMap, VecDeque};
-use std::io::{Read, Write};
-use std::sync::OnceLock;
+use std::io::{ErrorKind, Read, Write};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
+use zeroize::{Zeroize, Zeroizing};
 
 const MAX_HANDSHAKE_BUFFER: usize = 256 * 1024;
 const MAX_RECV_BUFFER: usize = 1024 * 1024;
+const ACCUM_SHRINK_THRESHOLD: usize = 16 * 1024;
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+const PING_LIVENESS_TIMEOUT: Duration = Duration::from_secs(45);
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const HANDSHAKE_READ_SLICE: Duration = Duration::from_millis(500);
+const XMPP_CHANNEL_CAP: usize = 512;
+const MAX_XMPP_ROSTER: usize = 2_000;
+const MAX_XMPP_BOOKMARKS: usize = 200;
+const MAX_XMPP_JOINED_ROOMS: usize = 200;
+const MAX_XMPP_DIRECTORY: usize = 500;
+const MAX_XMPP_MESSAGES: usize = 500;
+const MAX_XMPP_LOGS: usize = 150;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PingUrgency {
@@ -194,19 +205,31 @@ pub fn classify_ping_urgency(body: &str) -> PingUrgency {
     }
 }
 
-/// Parse structured New Eden alliance broadcast pings (FC, doctrine, staging, comms, PAP).
-pub fn parse_broadcast_ping(body: &str) -> Option<BroadcastPing> {
+/// Single-pass urgency classification + structured New Eden alliance broadcast ping parsing.
+pub fn classify_and_parse_ping(body: &str) -> (PingUrgency, Option<BroadcastPing>) {
     let re = ping_regexes();
-    let is_broadcast = re.header.is_match(body)
-        || re.stand_down.is_match(body)
-        || re.cta.is_match(body)
-        || re.strat.is_match(body)
-        || re.formup.is_match(body);
+    let urgency = if re.stand_down.is_match(body) {
+        PingUrgency::StandDown
+    } else if re.cta.is_match(body) {
+        PingUrgency::Cta
+    } else if re.strat.is_match(body) {
+        PingUrgency::StratOp
+    } else if re.formup.is_match(body) {
+        PingUrgency::Formup
+    } else if re.intel.is_match(body) {
+        PingUrgency::Intel
+    } else {
+        PingUrgency::Normal
+    };
+
+    let is_broadcast = matches!(
+        urgency,
+        PingUrgency::StandDown | PingUrgency::Cta | PingUrgency::StratOp | PingUrgency::Formup
+    ) || re.header.is_match(body);
     if !is_broadcast {
-        return None;
+        return (urgency, None);
     }
 
-    let urgency = classify_ping_urgency(body);
     let fc_name = re
         .fc
         .captures(body)
@@ -245,11 +268,11 @@ pub fn parse_broadcast_ping(body: &str) -> Option<BroadcastPing> {
     let doctrine = if raw_doctrine.is_empty() {
         raw_doctrine
     } else {
-        let data = crate::core::eve_data::eve_data();
+        let ships = crate::core::eve_data::ships_data();
         let mut normalized_hulls: Vec<String> = Vec::new();
         for part in raw_doctrine.split(['/', ',', '+', '&']) {
             let p = part.trim();
-            if let Some((canon, _)) = data.lookup_ship(p) {
+            if let Some((canon, _)) = ships.lookup_ship(p) {
                 normalized_hulls.push(canon.to_string());
             } else if !p.is_empty() {
                 normalized_hulls.push(p.to_string());
@@ -276,22 +299,49 @@ pub fn parse_broadcast_ping(body: &str) -> Option<BroadcastPing> {
         .map(|m| m.as_str().trim().to_string())
         .unwrap_or_default();
 
-    Some(BroadcastPing {
-        staging_system,
-        doctrine,
-        fc_name,
-        mumble_channel,
-        pap_link,
-        urgency: Some(urgency),
-    })
+    (
+        urgency,
+        Some(BroadcastPing {
+            staging_system,
+            doctrine,
+            fc_name,
+            mumble_channel,
+            pap_link,
+            urgency: Some(urgency),
+        }),
+    )
 }
 
-fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+/// Parse structured New Eden alliance broadcast pings (FC, doctrine, staging, comms, PAP).
+pub fn parse_broadcast_ping(body: &str) -> Option<BroadcastPing> {
+    classify_and_parse_ping(body).1
+}
+
+/// Single-pass XML text/attribute escaping.
+pub fn xml_escape(s: &str) -> String {
+    if !s
+        .bytes()
+        .any(|b| matches!(b, b'&' | b'<' | b'>' | b'"' | b'\''))
+    {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut last = 0usize;
+    for (i, b) in s.bytes().enumerate() {
+        let esc = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&apos;",
+            _ => continue,
+        };
+        out.push_str(&s[last..i]);
+        out.push_str(esc);
+        last = i + 1;
+    }
+    out.push_str(&s[last..]);
+    out
 }
 
 /// Incremental UTF-8 stream decoder that buffers incomplete trailing multi-byte
@@ -311,7 +361,40 @@ impl Utf8StreamDecoder {
         if bytes.is_empty() && self.pending.is_empty() {
             return;
         }
-        self.pending.extend_from_slice(bytes);
+        // Zero-copy fast path when no trailing partial bytes are buffered.
+        if self.pending.is_empty() {
+            match std::str::from_utf8(bytes) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    return;
+                }
+                Err(e) => {
+                    let valid_up_to = e.valid_up_to();
+                    if valid_up_to > 0
+                        && let Ok(prefix) = std::str::from_utf8(&bytes[..valid_up_to])
+                    {
+                        out.push_str(prefix);
+                    }
+                    match e.error_len() {
+                        None => {
+                            self.pending.extend_from_slice(&bytes[valid_up_to..]);
+                            return;
+                        }
+                        Some(invalid_len) => {
+                            out.push('\u{FFFD}');
+                            self.pending
+                                .extend_from_slice(&bytes[valid_up_to + invalid_len..]);
+                            if self.pending.is_empty() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            self.pending.extend_from_slice(bytes);
+        }
+
         loop {
             match std::str::from_utf8(&self.pending) {
                 Ok(valid) => {
@@ -339,6 +422,9 @@ impl Utf8StreamDecoder {
                     }
                 }
             }
+        }
+        if self.pending.is_empty() && self.pending.capacity() > 4096 {
+            self.pending.shrink_to(4096);
         }
     }
 }
@@ -413,48 +499,187 @@ pub fn extract_xml_tag_body(xml: &str, tag: &str) -> Option<String> {
     Some(text)
 }
 
-fn read_until_any<R: Read>(
-    stream: &mut R,
-    patterns: &[&str],
-    timeout: Duration,
-) -> Result<String, String> {
-    let deadline = Instant::now() + timeout;
-    let mut accum = String::new();
-    let mut utf8_dec = Utf8StreamDecoder::new();
-    let mut buf = [0u8; 4096];
+fn tls_write_and_flush<W: Write>(stream: &mut W, data: &[u8]) -> std::io::Result<()> {
+    stream.write_all(data)?;
+    stream.flush()
+}
 
-    while Instant::now() < deadline {
-        match stream.read(&mut buf) {
-            Ok(0) => return Err("Server closed connection during handshake".to_string()),
-            Ok(n) => {
-                let prev_len = accum.len();
-                utf8_dec.decode_chunk(&buf[..n], &mut accum);
-                if contains_forbidden_xml_decl(&accum[prev_len..])
-                    || contains_forbidden_xml_decl(&accum)
-                {
-                    return Err("Rejected XML DOCTYPE/ENTITY declaration from server".to_string());
-                }
-                if accum.len() > MAX_HANDSHAKE_BUFFER {
-                    return Err("XMPP handshake buffer exceeded cap".to_string());
-                }
-                if patterns.iter().any(|p| accum.contains(p)) {
-                    return Ok(accum);
-                }
+fn find_handshake_match_end(accum: &str, patterns: &[&str]) -> Option<usize> {
+    for &pat in patterns {
+        if let Some(pos) = accum.find(pat) {
+            if pat.starts_with("</") || pat.ends_with("/>") || pat.ends_with('>') {
+                return Some(pos + pat.len());
             }
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                thread::sleep(Duration::from_millis(20));
+            if let Some(rel_gt) = accum[pos..].find('>') {
+                let gt = pos + rel_gt;
+                if accum[..=gt].ends_with("/>") {
+                    return Some(gt + 1);
+                }
+                if let Some(tag_name) = pat.strip_prefix('<') {
+                    let close_pat = format!("</{}>", tag_name);
+                    if let Some(rel_close) = accum[gt + 1..].find(&close_pat) {
+                        return Some(gt + 1 + rel_close + close_pat.len());
+                    }
+                    if matches!(tag_name, "starttls" | "mechanisms" | "bind") {
+                        return Some(gt + 1);
+                    }
+                    continue;
+                }
+                return Some(gt + 1);
             }
-            Err(e) => return Err(format!("Handshake read error: {}", e)),
         }
     }
-    Err(format!(
+    None
+}
+
+fn read_until_any<R: Read>(
+    stream: &mut R,
+    accum: &mut String,
+    utf8_dec: &mut Utf8StreamDecoder,
+    cmd_rx: &Receiver<XmppCommand>,
+    pending_cmds: &mut Vec<XmppCommand>,
+    patterns: &[&str],
+    timeout: Duration,
+) -> Result<String, SessionOutcome> {
+    let deadline = Instant::now() + timeout;
+    let mut buf = [0u8; 4096];
+
+    if !accum.is_empty() && contains_forbidden_xml_decl(accum) {
+        return Err(SessionOutcome::TransientError(
+            "Rejected XML DOCTYPE/ENTITY declaration from server".to_string(),
+        ));
+    }
+
+    loop {
+        match cmd_rx.try_recv() {
+            Ok(XmppCommand::Disconnect) | Err(TryRecvError::Disconnected) => {
+                return Err(SessionOutcome::CleanDisconnect);
+            }
+            Ok(other) => pending_cmds.push(other),
+            Err(TryRecvError::Empty) => {}
+        }
+
+        if let Some(end) = find_handshake_match_end(accum, patterns) {
+            let matched = accum[..end].to_string();
+            accum.drain(..end);
+            return Ok(matched);
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+
+        match stream.read(&mut buf) {
+            Ok(0) => {
+                return Err(SessionOutcome::TransientError(
+                    "Server closed connection during handshake".to_string(),
+                ));
+            }
+            Ok(n) => {
+                let prev_len = accum.len();
+                utf8_dec.decode_chunk(&buf[..n], accum);
+                let mut check_start = prev_len.saturating_sub(9);
+                while check_start > 0 && !accum.is_char_boundary(check_start) {
+                    check_start -= 1;
+                }
+                if contains_forbidden_xml_decl(&accum[check_start..]) {
+                    return Err(SessionOutcome::TransientError(
+                        "Rejected XML DOCTYPE/ENTITY declaration from server".to_string(),
+                    ));
+                }
+                if accum.len() > MAX_HANDSHAKE_BUFFER {
+                    return Err(SessionOutcome::TransientError(
+                        "XMPP handshake buffer exceeded cap".to_string(),
+                    ));
+                }
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::Interrupted) => {}
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                return Err(SessionOutcome::TransientError(format!(
+                    "Handshake read error: {}",
+                    e
+                )));
+            }
+        }
+    }
+
+    Err(SessionOutcome::TransientError(format!(
         "XMPP handshake timed out waiting for {:?} (received: {})",
         patterns,
         accum.chars().take(120).collect::<String>()
-    ))
+    )))
+}
+
+fn is_transient_tls_error(err: &native_tls::Error) -> bool {
+    let mut source = std::error::Error::source(err);
+    while let Some(src) = source {
+        if let Some(io_err) = src.downcast_ref::<std::io::Error>() {
+            return matches!(
+                io_err.kind(),
+                ErrorKind::WouldBlock
+                    | ErrorKind::TimedOut
+                    | ErrorKind::Interrupted
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::UnexpectedEof
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::NotConnected
+            );
+        }
+        source = src.source();
+    }
+    let lower = err.to_string().to_ascii_lowercase();
+    lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("would block")
+        || lower.contains("connection reset")
+        || lower.contains("unexpected eof")
+        || lower.contains("broken pipe")
+        || lower.contains("aborted")
+}
+
+fn tls_handshake_with_cancel(
+    connector: &TlsConnector,
+    domain: &str,
+    tcp: std::net::TcpStream,
+    cmd_rx: &Receiver<XmppCommand>,
+    pending_cmds: &mut Vec<XmppCommand>,
+    label: &str,
+) -> Result<native_tls::TlsStream<std::net::TcpStream>, SessionOutcome> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut res = connector.connect(domain, tcp);
+    loop {
+        match res {
+            Ok(tls) => return Ok(tls),
+            Err(native_tls::HandshakeError::WouldBlock(mid)) => {
+                match cmd_rx.try_recv() {
+                    Ok(XmppCommand::Disconnect) | Err(TryRecvError::Disconnected) => {
+                        return Err(SessionOutcome::CleanDisconnect);
+                    }
+                    Ok(other) => pending_cmds.push(other),
+                    Err(TryRecvError::Empty) => {}
+                }
+                if Instant::now() >= deadline {
+                    return Err(SessionOutcome::TransientError(format!(
+                        "{} timed out",
+                        label
+                    )));
+                }
+                thread::sleep(Duration::from_millis(10));
+                res = mid.handshake();
+            }
+            Err(native_tls::HandshakeError::Failure(e)) => {
+                let msg = format!("{}: {}", label, e);
+                log_diagnostic_error(AuraErrorCode::XmppTlsError, "xmpp_connect_and_auth", &msg);
+                if is_transient_tls_error(&e) {
+                    return Err(SessionOutcome::TransientError(msg));
+                }
+                return Err(SessionOutcome::FatalError(msg));
+            }
+        }
+    }
 }
 
 fn elem_has_xmlns(elem: &XmlElement, ns: &str) -> bool {
@@ -471,6 +696,7 @@ fn elem_has_xmlns(elem: &XmlElement, ns: &str) -> bool {
 pub struct XmppService {
     pub state: XmppConnectionState,
     pub messages: VecDeque<XmppMessage>,
+    pub total_messages_received: u64,
     pub joined_rooms: Vec<String>,
     pub bookmarked_rooms: BTreeMap<String, XmppMucRoom>,
     pub directory_rooms: BTreeMap<String, XmppMucRoom>,
@@ -482,11 +708,19 @@ pub struct XmppService {
     own_domain: String,
     resource: String,
     default_nick: String,
+    revision: u64,
+    repaint_cb: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Default for XmppService {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Drop for XmppService {
+    fn drop(&mut self) {
+        self.disconnect();
     }
 }
 
@@ -503,27 +737,75 @@ pub struct XmppConnectParams {
 
 struct XmppSessionConfig<'a> {
     params: &'a XmppConnectParams,
+    password: &'a Zeroizing<String>,
     resource: &'a str,
     default_nick: &'a str,
+}
+
+#[derive(Clone, Copy)]
+struct XmppEventEmitter<'a> {
+    ev_tx: &'a Sender<XmppEvent>,
+    repaint_cb: Option<&'a Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl XmppEventEmitter<'_> {
+    fn emit(&self, ev: XmppEvent, critical: bool) {
+        let sent = if critical {
+            self.ev_tx
+                .send_timeout(ev, Duration::from_millis(25))
+                .is_ok()
+        } else {
+            self.ev_tx.try_send(ev).is_ok()
+        };
+        if sent && let Some(cb) = self.repaint_cb {
+            cb();
+        }
+    }
+}
+
+struct XmppSessionCtx<'a> {
+    user: &'a str,
+    eff_default_nick: &'a str,
+    bound_bare_jid: &'a str,
 }
 
 impl XmppService {
     pub fn new() -> Self {
         Self {
             state: XmppConnectionState::Disconnected,
-            messages: VecDeque::with_capacity(500),
+            messages: VecDeque::with_capacity(MAX_XMPP_MESSAGES),
+            total_messages_received: 0,
             joined_rooms: Vec::new(),
             bookmarked_rooms: BTreeMap::new(),
             directory_rooms: BTreeMap::new(),
             roster: BTreeMap::new(),
-            logs: VecDeque::with_capacity(200),
+            logs: VecDeque::with_capacity(MAX_XMPP_LOGS),
             cmd_tx: None,
             ev_rx: None,
             own_jid: String::new(),
             own_domain: String::new(),
             resource: "AURA-Standard".to_string(),
             default_nick: String::new(),
+            revision: 0,
+            repaint_cb: None,
         }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn set_repaint_callback(&mut self, cb: Arc<dyn Fn() + Send + Sync>) {
+        self.repaint_cb = Some(cb);
+    }
+
+    pub fn push_message(&mut self, msg: XmppMessage) {
+        self.messages.push_front(msg);
+        while self.messages.len() > MAX_XMPP_MESSAGES {
+            self.messages.pop_back();
+        }
+        self.total_messages_received = self.total_messages_received.saturating_add(1);
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn set_client_identity(&mut self, resource: &str, nickname: &str) {
@@ -538,8 +820,8 @@ impl XmppService {
 
     pub fn connect(&mut self, mut params: XmppConnectParams) {
         self.disconnect();
-        let (cmd_tx, cmd_rx) = unbounded();
-        let (ev_tx, ev_rx) = unbounded();
+        let (cmd_tx, cmd_rx) = bounded(XMPP_CHANNEL_CAP);
+        let (ev_tx, ev_rx) = bounded(XMPP_CHANNEL_CAP);
         self.cmd_tx = Some(cmd_tx);
         self.ev_rx = Some(ev_rx);
         self.own_jid = params.jid.clone();
@@ -549,27 +831,38 @@ impl XmppService {
             .map(|(_, d)| d.to_string())
             .unwrap_or_default();
         self.state = XmppConnectionState::Connecting;
+        self.revision = self.revision.wrapping_add(1);
 
+        let password = Zeroizing::new(std::mem::take(&mut params.password));
+        params.password.zeroize();
         let resource = self.resource.clone();
         let default_nick = self.default_nick.clone();
+        let repaint_cb = self.repaint_cb.clone();
+
         thread::spawn(move || {
+            let emitter = XmppEventEmitter {
+                ev_tx: &ev_tx,
+                repaint_cb: repaint_cb.as_ref(),
+            };
             let cfg = XmppSessionConfig {
                 params: &params,
+                password: &password,
                 resource: &resource,
                 default_nick: &default_nick,
             };
-            let res = run_xmpp_session_loop(&cfg, &cmd_rx, &ev_tx);
-            // Zeroize ephemeral password immediately on exit
-            use zeroize::Zeroize;
-            params.password.zeroize();
+            let res = run_xmpp_session_loop(&cfg, &cmd_rx, emitter);
+            drop(password);
 
             match res {
                 Ok(()) => {
-                    let _ = ev_tx.send(XmppEvent::StateChanged(XmppConnectionState::Disconnected));
+                    emitter.emit(
+                        XmppEvent::StateChanged(XmppConnectionState::Disconnected),
+                        true,
+                    );
                 }
                 Err(e) => {
-                    let _ = ev_tx.send(XmppEvent::SystemLog(format!("XMPP error: {}", e)));
-                    let _ = ev_tx.send(XmppEvent::StateChanged(XmppConnectionState::Error(e)));
+                    emitter.emit(XmppEvent::SystemLog(format!("XMPP error: {}", e)), false);
+                    emitter.emit(XmppEvent::StateChanged(XmppConnectionState::Error(e)), true);
                 }
             }
         });
@@ -577,13 +870,15 @@ impl XmppService {
 
     pub fn disconnect(&mut self) {
         if let Some(tx) = self.cmd_tx.take() {
-            let _ = tx.send(XmppCommand::Disconnect);
+            let _ = tx.try_send(XmppCommand::Disconnect);
         }
+        self.ev_rx = None;
         self.state = XmppConnectionState::Disconnected;
         self.joined_rooms.clear();
         self.bookmarked_rooms.clear();
         self.directory_rooms.clear();
         self.roster.clear();
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn join_room(&mut self, room_jid: &str, nick: &str) {
@@ -592,7 +887,7 @@ impl XmppService {
             return;
         }
         if let Some(ref tx) = self.cmd_tx {
-            let _ = tx.send(XmppCommand::JoinRoom {
+            let _ = tx.try_send(XmppCommand::JoinRoom {
                 room_jid: r.to_string(),
                 nick: nick.to_string(),
             });
@@ -600,18 +895,24 @@ impl XmppService {
                 .joined_rooms
                 .iter()
                 .any(|existing| existing.eq_ignore_ascii_case(r))
+                && self.joined_rooms.len() < MAX_XMPP_JOINED_ROOMS
             {
                 self.joined_rooms.push(r.to_string());
+                self.revision = self.revision.wrapping_add(1);
             }
         }
     }
 
     pub fn leave_room(&mut self, room_jid: &str, nick: &str) {
         let r = room_jid.trim();
+        let prev_len = self.joined_rooms.len();
         self.joined_rooms
             .retain(|existing| !existing.eq_ignore_ascii_case(r));
+        if self.joined_rooms.len() != prev_len {
+            self.revision = self.revision.wrapping_add(1);
+        }
         if let Some(ref tx) = self.cmd_tx {
-            let _ = tx.send(XmppCommand::LeaveRoom {
+            let _ = tx.try_send(XmppCommand::LeaveRoom {
                 room_jid: r.to_string(),
                 nick: nick.to_string(),
             });
@@ -622,7 +923,7 @@ impl XmppService {
         if let Some(ref tx) = self.cmd_tx
             && !self.own_domain.is_empty()
         {
-            let _ = tx.send(XmppCommand::RefreshDirectory {
+            let _ = tx.try_send(XmppCommand::RefreshDirectory {
                 conference_host: format!("conference.{}", self.own_domain),
             });
         }
@@ -635,7 +936,7 @@ impl XmppService {
             return;
         }
         if let Some(ref tx) = self.cmd_tx {
-            let _ = tx.send(XmppCommand::SendMessage {
+            let _ = tx.try_send(XmppCommand::SendMessage {
                 to: target.to_string(),
                 body: text.to_string(),
                 is_muc,
@@ -643,15 +944,17 @@ impl XmppService {
             // Register DM peer in roster and echo DM locally (MUC servers echo groupchats)
             if !is_muc {
                 let bare = target.split('/').next().unwrap_or(target).to_string();
-                self.roster
-                    .entry(bare.clone())
-                    .or_insert_with(|| XmppRosterContact {
-                        jid: bare.clone(),
-                        name: bare.split('@').next().unwrap_or(&bare).to_string(),
-                        group: "Direct Messages".to_string(),
-                        presence: "available".to_string(),
-                        is_direct_chat: true,
-                    });
+                if self.roster.len() < MAX_XMPP_ROSTER || self.roster.contains_key(&bare) {
+                    self.roster
+                        .entry(bare.clone())
+                        .or_insert_with(|| XmppRosterContact {
+                            jid: bare.clone(),
+                            name: bare.split('@').next().unwrap_or(&bare).to_string(),
+                            group: "Direct Messages".to_string(),
+                            presence: "available".to_string(),
+                            is_direct_chat: true,
+                        });
+                }
                 let sender = self
                     .own_jid
                     .split('@')
@@ -659,53 +962,70 @@ impl XmppService {
                     .filter(|s| !s.is_empty())
                     .unwrap_or("You")
                     .to_string();
-                let urgency = classify_ping_urgency(text);
-                let broadcast = parse_broadcast_ping(text);
-                self.messages.push_front(XmppMessage {
+                self.push_message(XmppMessage {
                     timestamp: Utc::now().format("%H:%M:%S").to_string(),
                     room_or_peer: bare,
                     sender,
                     body: text.to_string(),
-                    urgency,
+                    urgency: PingUrgency::Normal,
                     is_muc: false,
                     is_self: true,
-                    broadcast,
+                    broadcast: None,
                 });
-                while self.messages.len() > 500 {
-                    self.messages.pop_back();
-                }
             }
         }
     }
 
     pub fn poll(&mut self) -> Vec<XmppMessage> {
         let mut newly_received = Vec::new();
-        let Some(ref rx) = self.ev_rx else {
+        let Some(rx) = self.ev_rx.take() else {
             return newly_received;
         };
-        while let Ok(ev) = rx.try_recv() {
+        let mut disconnected = false;
+        loop {
+            let ev = match rx.try_recv() {
+                Ok(ev) => ev,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            };
+            self.revision = self.revision.wrapping_add(1);
             match ev {
                 XmppEvent::StateChanged(st) => {
                     self.state = st;
                 }
                 XmppEvent::MessageReceived(msg) => {
                     newly_received.push(msg.clone());
-                    self.messages.push_front(msg);
-                    while self.messages.len() > 500 {
-                        self.messages.pop_back();
-                    }
+                    self.push_message(msg);
                 }
                 XmppEvent::RoomJoined(room) => {
                     if !self
                         .joined_rooms
                         .iter()
                         .any(|r| r.eq_ignore_ascii_case(&room))
+                        && self.joined_rooms.len() < MAX_XMPP_JOINED_ROOMS
                     {
                         self.joined_rooms.push(room);
                     }
                 }
                 XmppEvent::RosterUpdated(contact) => {
-                    self.roster.insert(contact.jid.clone(), contact);
+                    if contact.is_direct_chat {
+                        if let Some(existing) = self.roster.get_mut(&contact.jid) {
+                            existing.is_direct_chat = true;
+                            if existing.presence == "offline" || existing.presence.is_empty() {
+                                existing.presence = contact.presence;
+                            }
+                        } else if self.roster.len() < MAX_XMPP_ROSTER {
+                            self.roster.insert(contact.jid.clone(), contact);
+                        }
+                    } else if let Some(existing) = self.roster.get_mut(&contact.jid) {
+                        existing.name = contact.name;
+                        existing.group = contact.group;
+                    } else if self.roster.len() < MAX_XMPP_ROSTER {
+                        self.roster.insert(contact.jid.clone(), contact);
+                    }
                 }
                 XmppEvent::PresenceUpdated { bare_jid, presence } => {
                     if let Some(c) = self.roster.get_mut(&bare_jid) {
@@ -713,11 +1033,15 @@ impl XmppService {
                     }
                 }
                 XmppEvent::BookmarkDiscovered(room) => {
-                    self.bookmarked_rooms.insert(room.jid.clone(), room);
+                    if self.bookmarked_rooms.len() < MAX_XMPP_BOOKMARKS
+                        || self.bookmarked_rooms.contains_key(&room.jid)
+                    {
+                        self.bookmarked_rooms.insert(room.jid.clone(), room);
+                    }
                 }
                 XmppEvent::DirectoryDiscovered(rooms) => {
                     for r in rooms {
-                        if self.directory_rooms.len() >= 500
+                        if self.directory_rooms.len() >= MAX_XMPP_DIRECTORY
                             && !self.directory_rooms.contains_key(&r.jid)
                         {
                             break;
@@ -728,11 +1052,14 @@ impl XmppService {
                 XmppEvent::SystemLog(line) => {
                     self.logs
                         .push_front(format!("[{}] {}", Utc::now().format("%H:%M:%S"), line));
-                    while self.logs.len() > 150 {
+                    while self.logs.len() > MAX_XMPP_LOGS {
                         self.logs.pop_back();
                     }
                 }
             }
+        }
+        if !disconnected {
+            self.ev_rx = Some(rx);
         }
         newly_received
     }
@@ -748,26 +1075,116 @@ enum SessionOutcome {
     TransientError(String),
 }
 
+fn upsert_session_room(session_rooms: &mut Vec<(String, String)>, room_jid: &str, nick: &str) {
+    if let Some((_, existing_nick)) = session_rooms
+        .iter_mut()
+        .find(|(rj, _)| rj.eq_ignore_ascii_case(room_jid))
+    {
+        *existing_nick = nick.to_string();
+    } else if session_rooms.len() < MAX_XMPP_JOINED_ROOMS {
+        session_rooms.push((room_jid.to_string(), nick.to_string()));
+    }
+}
+
+fn apply_room_cmd_to_state(
+    cmd: &XmppCommand,
+    session_rooms: &mut Vec<(String, String)>,
+    eff_default_nick: &str,
+) {
+    match cmd {
+        XmppCommand::JoinRoom { room_jid, nick } => {
+            let eff_nick = if nick.trim().is_empty() {
+                eff_default_nick
+            } else {
+                nick.trim()
+            };
+            upsert_session_room(session_rooms, room_jid, eff_nick);
+        }
+        XmppCommand::LeaveRoom { room_jid, .. } => {
+            session_rooms.retain(|(rj, _)| !rj.eq_ignore_ascii_case(room_jid));
+        }
+        _ => {}
+    }
+}
+
 fn run_xmpp_session_loop(
     cfg: &XmppSessionConfig<'_>,
     cmd_rx: &Receiver<XmppCommand>,
-    ev_tx: &Sender<XmppEvent>,
+    emitter: XmppEventEmitter<'_>,
 ) -> Result<(), String> {
+    let Some((user, domain)) = cfg.params.jid.split_once('@') else {
+        return Err("Invalid JID format (expected user@domain)".to_string());
+    };
+    let eff_default_nick = if cfg.default_nick.trim().is_empty() {
+        user
+    } else {
+        cfg.default_nick.trim()
+    };
+
+    let mut session_rooms: Vec<(String, String)> = Vec::new();
+    for r in &cfg.params.auto_rooms {
+        let trimmed = r.trim();
+        if !trimmed.is_empty() {
+            upsert_session_room(&mut session_rooms, trimmed, eff_default_nick);
+        }
+    }
+    let default_bcast = format!("broadcasts@conference.{}", domain);
+    upsert_session_room(&mut session_rooms, &default_bcast, eff_default_nick);
+
     let mut backoff_secs = 1u64;
+    let mut pending_cmds = Vec::new();
     loop {
-        match run_xmpp_single_session(cfg, cmd_rx, ev_tx) {
+        match cmd_rx.try_recv() {
+            Ok(XmppCommand::Disconnect) | Err(TryRecvError::Disconnected) => return Ok(()),
+            Ok(other) => {
+                apply_room_cmd_to_state(&other, &mut session_rooms, eff_default_nick);
+                pending_cmds.push(other);
+            }
+            Err(TryRecvError::Empty) => {}
+        }
+
+        let mut was_connected = false;
+        match run_xmpp_single_session(
+            cfg,
+            cmd_rx,
+            emitter,
+            &mut session_rooms,
+            &mut pending_cmds,
+            &mut was_connected,
+        ) {
             SessionOutcome::CleanDisconnect => return Ok(()),
             SessionOutcome::FatalError(e) => return Err(e),
             SessionOutcome::TransientError(e) => {
-                let _ = ev_tx.send(XmppEvent::SystemLog(format!(
-                    "Connection dropped ({}). Reconnecting in {}s...",
-                    e, backoff_secs
-                )));
-                let _ = ev_tx.send(XmppEvent::StateChanged(XmppConnectionState::Connecting));
+                if was_connected {
+                    backoff_secs = 1;
+                }
+                emitter.emit(
+                    XmppEvent::SystemLog(format!(
+                        "Connection dropped ({}). Reconnecting in {}s...",
+                        e, backoff_secs
+                    )),
+                    false,
+                );
+                emitter.emit(
+                    XmppEvent::StateChanged(XmppConnectionState::Connecting),
+                    true,
+                );
                 let wait_until = Instant::now() + Duration::from_secs(backoff_secs);
                 while Instant::now() < wait_until {
-                    if let Ok(XmppCommand::Disconnect) = cmd_rx.try_recv() {
-                        return Ok(());
+                    match cmd_rx.try_recv() {
+                        Ok(XmppCommand::Disconnect) | Err(TryRecvError::Disconnected) => {
+                            return Ok(());
+                        }
+                        Ok(other) => {
+                            apply_room_cmd_to_state(&other, &mut session_rooms, eff_default_nick);
+                            if matches!(
+                                other,
+                                XmppCommand::JoinRoom { .. } | XmppCommand::LeaveRoom { .. }
+                            ) {
+                                pending_cmds.push(other);
+                            }
+                        }
+                        Err(TryRecvError::Empty) => {}
                     }
                     thread::sleep(Duration::from_millis(100));
                 }
@@ -777,12 +1194,22 @@ fn run_xmpp_session_loop(
     }
 }
 
+struct ConnectSessionResult {
+    tls: native_tls::TlsStream<std::net::TcpStream>,
+    bound_bare_jid: String,
+    accum: String,
+    utf8_dec: Utf8StreamDecoder,
+}
+
 fn xmpp_connect_and_auth(
     cfg: &XmppSessionConfig<'_>,
     user: &str,
     domain: &str,
-    ev_tx: &Sender<XmppEvent>,
-) -> Result<(native_tls::TlsStream<std::net::TcpStream>, String), SessionOutcome> {
+    cmd_rx: &Receiver<XmppCommand>,
+    session_rooms: &[(String, String)],
+    pending_cmds: &mut Vec<XmppCommand>,
+    emitter: XmppEventEmitter<'_>,
+) -> Result<ConnectSessionResult, SessionOutcome> {
     let bare_jid = format!("{}@{}", user, domain);
     let host_override = cfg.params.host_override.trim();
     let connect_host = if host_override.is_empty() {
@@ -794,20 +1221,23 @@ fn xmpp_connect_and_auth(
     let direct_tls = cfg.params.direct_tls;
 
     // OPSEC: Do not log full pilot JID
-    let _ = ev_tx.send(XmppEvent::SystemLog(format!(
-        "Connecting to {}:{} ({})...",
-        connect_host,
-        port,
-        if direct_tls || port == 5223 {
-            "Direct TLS"
-        } else {
-            "STARTTLS"
-        }
-    )));
+    emitter.emit(
+        XmppEvent::SystemLog(format!(
+            "Connecting to {}:{} ({})...",
+            connect_host,
+            port,
+            if direct_tls || port == 5223 {
+                "Direct TLS"
+            } else {
+                "STARTTLS"
+            }
+        )),
+        false,
+    );
 
     let mut tcp = connect_tcp_with_timeout(connect_host, port, TCP_CONNECT_TIMEOUT)
         .map_err(SessionOutcome::TransientError)?;
-    tcp.set_read_timeout(Some(Duration::from_secs(10))).ok();
+    tcp.set_read_timeout(Some(HANDSHAKE_READ_SLICE)).ok();
     tcp.set_write_timeout(Some(Duration::from_secs(10))).ok();
 
     let stream_open = format!(
@@ -826,70 +1256,133 @@ fn xmpp_connect_and_auth(
 
     // 1 & 2. Establish mandatory TLS (Direct TLS or STARTTLS) before SASL PLAIN
     let mut tls = if direct_tls || port == 5223 {
-        tls_connector.connect(domain, tcp).map_err(|e| {
-            let msg = format!("Direct TLS handshake failed: {}", e);
-            log_diagnostic_error(AuraErrorCode::XmppTlsError, "xmpp_connect_and_auth", &msg);
-            SessionOutcome::FatalError(msg)
-        })?
+        tls_handshake_with_cancel(
+            &tls_connector,
+            domain,
+            tcp,
+            cmd_rx,
+            pending_cmds,
+            "Direct TLS handshake failed",
+        )?
     } else {
-        tcp.write_all(stream_open.as_bytes())
+        let mut tcp_accum = String::new();
+        let mut tcp_dec = Utf8StreamDecoder::new();
+        tls_write_and_flush(&mut tcp, stream_open.as_bytes())
             .map_err(|e| SessionOutcome::TransientError(e.to_string()))?;
         let initial = read_until_any(
             &mut tcp,
-            &["</stream:features>", "</features>", "<starttls"],
+            &mut tcp_accum,
+            &mut tcp_dec,
+            cmd_rx,
+            pending_cmds,
+            &[
+                "</stream:features>",
+                "</features>",
+                "<stream:features/>",
+                "<features/>",
+                "<starttls",
+            ],
             Duration::from_secs(8),
-        )
-        .map_err(SessionOutcome::TransientError)?;
+        )?;
         if !initial.contains("starttls") {
             let msg =
                 "Server did not advertise STARTTLS (plaintext login refused for OPSEC)".to_string();
             log_diagnostic_error(AuraErrorCode::XmppTlsError, "xmpp_connect_and_auth", &msg);
             return Err(SessionOutcome::FatalError(msg));
         }
-        tcp.write_all(b"<starttls xmlns='urn:ietf:params:xml:ns:xmpp-tls'/>")
-            .map_err(|e| SessionOutcome::TransientError(e.to_string()))?;
-        let proceed = read_until_any(&mut tcp, &["<proceed", "<failure"], Duration::from_secs(8))
-            .map_err(SessionOutcome::TransientError)?;
+        tls_write_and_flush(
+            &mut tcp,
+            b"<starttls xmlns='urn:ietf:params:xml:ns:xmpp-tls'/>",
+        )
+        .map_err(|e| SessionOutcome::TransientError(e.to_string()))?;
+        let proceed = read_until_any(
+            &mut tcp,
+            &mut tcp_accum,
+            &mut tcp_dec,
+            cmd_rx,
+            pending_cmds,
+            &["<proceed", "<failure"],
+            Duration::from_secs(8),
+        )?;
         if !proceed.contains("<proceed") {
             let msg = "STARTTLS rejected by server".to_string();
             log_diagnostic_error(AuraErrorCode::XmppTlsError, "xmpp_connect_and_auth", &msg);
             return Err(SessionOutcome::FatalError(msg));
         }
-        tls_connector.connect(domain, tcp).map_err(|e| {
-            let msg = format!("TLS handshake failed: {}", e);
-            log_diagnostic_error(AuraErrorCode::XmppTlsError, "xmpp_connect_and_auth", &msg);
-            SessionOutcome::FatalError(msg)
-        })?
+        tls_handshake_with_cancel(
+            &tls_connector,
+            domain,
+            tcp,
+            cmd_rx,
+            pending_cmds,
+            "TLS handshake failed",
+        )?
     };
 
+    // Single shared stream accumulator & UTF-8 decoder carried directly into run_xmpp_single_session
+    let mut accum = String::new();
+    let mut utf8_dec = Utf8StreamDecoder::new();
+
     // 3. Re-open stream over TLS & SASL PLAIN auth (only ever over active TLS stream)
-    let _ = ev_tx.send(XmppEvent::StateChanged(XmppConnectionState::Authenticating));
-    tls.write_all(stream_open.as_bytes())
+    emitter.emit(
+        XmppEvent::StateChanged(XmppConnectionState::Authenticating),
+        true,
+    );
+    tls_write_and_flush(&mut tls, stream_open.as_bytes())
         .map_err(|e| SessionOutcome::TransientError(e.to_string()))?;
     read_until_any(
         &mut tls,
-        &["</stream:features>", "</features>", "<mechanisms"],
+        &mut accum,
+        &mut utf8_dec,
+        cmd_rx,
+        pending_cmds,
+        &[
+            "</stream:features>",
+            "</features>",
+            "<stream:features/>",
+            "<features/>",
+            "<mechanisms",
+        ],
         Duration::from_secs(8),
-    )
-    .map_err(SessionOutcome::TransientError)?;
+    )?;
 
     {
-        use zeroize::Zeroize;
-        let mut auth_plain = format!("\0{}\0{}", user, cfg.params.password);
-        let mut b64 = base64::engine::general_purpose::STANDARD.encode(auth_plain.as_bytes());
-        let mut auth_stanza = format!(
-            "<auth xmlns='urn:ietf:params:xml:ns:xmpp-sasl' mechanism='PLAIN'>{}</auth>",
-            b64
-        );
-        let write_res = tls.write_all(auth_stanza.as_bytes());
-        auth_plain.zeroize();
-        b64.zeroize();
-        auth_stanza.zeroize();
+        let raw_len = 1 + user.len() + 1 + cfg.password.len();
+        let mut auth_plain = Zeroizing::new(Vec::with_capacity(raw_len));
+        auth_plain.push(0);
+        auth_plain.extend_from_slice(user.as_bytes());
+        auth_plain.push(0);
+        auth_plain.extend_from_slice(cfg.password.as_bytes());
+
+        let b64_len = base64::encoded_len(auth_plain.len(), true).unwrap_or(raw_len * 2 + 4);
+        let prefix = b"<auth xmlns='urn:ietf:params:xml:ns:xmpp-sasl' mechanism='PLAIN'>";
+        let suffix = b"</auth>";
+        let mut auth_stanza =
+            Zeroizing::new(Vec::with_capacity(prefix.len() + b64_len + suffix.len()));
+        auth_stanza.extend_from_slice(prefix);
+        let start = auth_stanza.len();
+        auth_stanza.resize(start + b64_len, 0);
+        let written = base64::engine::general_purpose::STANDARD
+            .encode_slice(&auth_plain[..], &mut auth_stanza[start..])
+            .unwrap_or(0);
+        auth_stanza.truncate(start + written);
+        auth_stanza.extend_from_slice(suffix);
+
+        let write_res = tls_write_and_flush(&mut tls, &auth_stanza);
+        drop(auth_plain);
+        drop(auth_stanza);
         write_res.map_err(|e| SessionOutcome::TransientError(e.to_string()))?;
     }
 
-    let auth_resp = read_until_any(&mut tls, &["<success", "<failure"], Duration::from_secs(10))
-        .map_err(SessionOutcome::TransientError)?;
+    let auth_resp = read_until_any(
+        &mut tls,
+        &mut accum,
+        &mut utf8_dec,
+        cmd_rx,
+        pending_cmds,
+        &["<success", "<failure"],
+        Duration::from_secs(10),
+    )?;
     if !auth_resp.contains("<success") {
         let msg = "SASL authentication failed (credentials redacted)".to_string();
         log_diagnostic_error(AuraErrorCode::XmppAuthFailed, "xmpp_connect_and_auth", &msg);
@@ -897,13 +1390,23 @@ fn xmpp_connect_and_auth(
     }
 
     // 4. Re-open stream, bind resource, establish session, request roster/bookmarks/directory
-    tls.write_all(stream_open.as_bytes())
+    tls_write_and_flush(&mut tls, stream_open.as_bytes())
         .map_err(|e| SessionOutcome::TransientError(e.to_string()))?;
-    let _ = read_until_any(
+    read_until_any(
         &mut tls,
-        &["</stream:features>", "</features>", "<bind"],
+        &mut accum,
+        &mut utf8_dec,
+        cmd_rx,
+        pending_cmds,
+        &[
+            "</stream:features>",
+            "</features>",
+            "<stream:features/>",
+            "<features/>",
+            "<bind",
+        ],
         Duration::from_secs(8),
-    );
+    )?;
 
     let bind_res = if cfg.resource.trim().is_empty() {
         "AURA-Standard"
@@ -914,105 +1417,111 @@ fn xmpp_connect_and_auth(
         "<iq type='set' id='aura_bind'><bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'><resource>{}</resource></bind></iq>",
         xml_escape(bind_res)
     );
-    tls.write_all(bind_iq.as_bytes())
+    tls_write_and_flush(&mut tls, bind_iq.as_bytes())
         .map_err(|e| SessionOutcome::TransientError(e.to_string()))?;
-    let bind_resp =
-        read_until_any(&mut tls, &["</iq>"], Duration::from_secs(8)).unwrap_or_default();
+    let bind_resp = read_until_any(
+        &mut tls,
+        &mut accum,
+        &mut utf8_dec,
+        cmd_rx,
+        pending_cmds,
+        &["</iq>"],
+        Duration::from_secs(8),
+    )?;
     let bound_bare_jid = extract_xml_tag_body(&bind_resp, "jid")
         .map(|j| j.split('/').next().unwrap_or(&j).to_string())
         .unwrap_or(bare_jid);
 
-    let _ = tls.write_all(
-        b"<iq type='set' id='aura_sess'><session xmlns='urn:ietf:params:xml:ns:xmpp-session'/></iq>",
-    );
-    let _ = tls.write_all(
-        b"<presence><show>available</show><status>A.U.R.A. Online</status><priority>1</priority></presence>",
-    );
-    let _ =
-        tls.write_all(b"<iq type='get' id='roster_init'><query xmlns='jabber:iq:roster'/></iq>");
-    let _ = tls.write_all(
-        b"<iq type='get' id='bm_init'><query xmlns='jabber:iq:private'><storage xmlns='storage:bookmarks'/></query></iq>",
-    );
     let muc_host = format!("conference.{}", domain);
-    let disco_muc = format!(
-        "<iq to='{}' type='get' id='disco_muc'><query xmlns='http://jabber.org/protocol/disco#items'/></iq>",
+    let init_stanzas = format!(
+        "<iq type='set' id='aura_sess'><session xmlns='urn:ietf:params:xml:ns:xmpp-session'/></iq>\
+         <presence><show>available</show><status>A.U.R.A. Online</status><priority>1</priority></presence>\
+         <iq type='get' id='roster_init'><query xmlns='jabber:iq:roster'/></iq>\
+         <iq type='get' id='bm_init'><query xmlns='jabber:iq:private'><storage xmlns='storage:bookmarks'/></query></iq>\
+         <iq to='{}' type='get' id='disco_muc'><query xmlns='http://jabber.org/protocol/disco#items'/></iq>",
         xml_escape(&muc_host)
     );
-    let _ = tls.write_all(disco_muc.as_bytes());
+    tls_write_and_flush(&mut tls, init_stanzas.as_bytes())
+        .map_err(|e| SessionOutcome::TransientError(format!("Post-auth write failed: {}", e)))?;
 
-    let _ = ev_tx.send(XmppEvent::StateChanged(XmppConnectionState::Connected));
-    let _ = ev_tx.send(XmppEvent::SystemLog(
-        "Connected with TLS & authenticated (RFC 6120/6121).".to_string(),
-    ));
+    emitter.emit(
+        XmppEvent::StateChanged(XmppConnectionState::Connected),
+        true,
+    );
+    emitter.emit(
+        XmppEvent::SystemLog("Connected with TLS & authenticated (RFC 6120/6121).".to_string()),
+        false,
+    );
 
-    let mut initial_rooms: Vec<String> = cfg
-        .params
-        .auto_rooms
-        .iter()
-        .map(|r| r.trim().to_string())
-        .filter(|r| !r.is_empty())
-        .collect();
-    let default_bcast = format!("broadcasts@{}", muc_host);
-    if !initial_rooms
-        .iter()
-        .any(|r| r.eq_ignore_ascii_case(&default_bcast))
-    {
-        initial_rooms.push(default_bcast);
-    }
-    let eff_default_nick = if cfg.default_nick.trim().is_empty() {
-        user
-    } else {
-        cfg.default_nick.trim()
-    };
-    for r in &initial_rooms {
+    for (r, nick) in session_rooms {
         let join = format!(
             "<presence to='{}/{}'><x xmlns='http://jabber.org/protocol/muc'/></presence>",
             xml_escape(r),
-            xml_escape(eff_default_nick)
+            xml_escape(nick)
         );
-        let _ = tls.write_all(join.as_bytes());
-        let _ = ev_tx.send(XmppEvent::RoomJoined(r.clone()));
+        tls_write_and_flush(&mut tls, join.as_bytes()).map_err(|e| {
+            SessionOutcome::TransientError(format!("Room join write failed: {}", e))
+        })?;
+        emitter.emit(XmppEvent::RoomJoined(r.clone()), false);
     }
 
-    Ok((tls, bound_bare_jid))
+    Ok(ConnectSessionResult {
+        tls,
+        bound_bare_jid,
+        accum,
+        utf8_dec,
+    })
 }
 
 fn xmpp_handle_outbound_cmd(
     tls: &mut native_tls::TlsStream<std::net::TcpStream>,
     cmd: XmppCommand,
-    user: &str,
+    eff_default_nick: &str,
+    session_rooms: &mut Vec<(String, String)>,
 ) -> Option<SessionOutcome> {
     match cmd {
         XmppCommand::Disconnect => {
-            let _ = tls.write_all(b"</stream:stream>");
+            let _ = tls_write_and_flush(tls, b"</stream:stream>");
             Some(SessionOutcome::CleanDisconnect)
         }
         XmppCommand::JoinRoom { room_jid, nick } => {
             let eff_nick = if nick.trim().is_empty() {
-                user
+                eff_default_nick
             } else {
                 nick.trim()
             };
+            upsert_session_room(session_rooms, &room_jid, eff_nick);
             let stanza = format!(
                 "<presence to='{}/{}'><x xmlns='http://jabber.org/protocol/muc'/></presence>",
                 xml_escape(&room_jid),
                 xml_escape(eff_nick)
             );
-            let _ = tls.write_all(stanza.as_bytes());
+            if let Err(e) = tls_write_and_flush(tls, stanza.as_bytes()) {
+                return Some(SessionOutcome::TransientError(format!(
+                    "JoinRoom write failed: {}",
+                    e
+                )));
+            }
             None
         }
         XmppCommand::LeaveRoom { room_jid, nick } => {
             let eff_nick = if nick.trim().is_empty() {
-                user
+                eff_default_nick
             } else {
                 nick.trim()
             };
+            session_rooms.retain(|(rj, _)| !rj.eq_ignore_ascii_case(&room_jid));
             let stanza = format!(
                 "<presence to='{}/{}' type='unavailable'/>",
                 xml_escape(&room_jid),
                 xml_escape(eff_nick)
             );
-            let _ = tls.write_all(stanza.as_bytes());
+            if let Err(e) = tls_write_and_flush(tls, stanza.as_bytes()) {
+                return Some(SessionOutcome::TransientError(format!(
+                    "LeaveRoom write failed: {}",
+                    e
+                )));
+            }
             None
         }
         XmppCommand::RefreshDirectory { conference_host } => {
@@ -1020,7 +1529,12 @@ fn xmpp_handle_outbound_cmd(
                 "<iq to='{}' type='get' id='disco_muc'><query xmlns='http://jabber.org/protocol/disco#items'/></iq>",
                 xml_escape(&conference_host)
             );
-            let _ = tls.write_all(stanza.as_bytes());
+            if let Err(e) = tls_write_and_flush(tls, stanza.as_bytes()) {
+                return Some(SessionOutcome::TransientError(format!(
+                    "RefreshDirectory write failed: {}",
+                    e
+                )));
+            }
             None
         }
         XmppCommand::SendMessage { to, body, is_muc } => {
@@ -1031,7 +1545,7 @@ fn xmpp_handle_outbound_cmd(
                 mtype,
                 xml_escape(&body)
             );
-            if let Err(e) = tls.write_all(stanza.as_bytes()) {
+            if let Err(e) = tls_write_and_flush(tls, stanza.as_bytes()) {
                 return Some(SessionOutcome::TransientError(format!(
                     "Message write failed: {}",
                     e
@@ -1042,7 +1556,7 @@ fn xmpp_handle_outbound_cmd(
     }
 }
 
-fn xmpp_emit_roster_items(elem: &XmlElement, ev_tx: &Sender<XmppEvent>) {
+fn xmpp_emit_roster_items(elem: &XmlElement, emitter: XmppEventEmitter<'_>) {
     for item in elem.find_all_descendants("item") {
         if let Some(item_jid) = item.attr("jid") {
             let name = item
@@ -1055,18 +1569,26 @@ fn xmpp_emit_roster_items(elem: &XmlElement, ev_tx: &Sender<XmppEvent>) {
                 .map(|g| g.all_text())
                 .filter(|g| !g.is_empty())
                 .unwrap_or_else(|| "Pilots".to_string());
-            let _ = ev_tx.send(XmppEvent::RosterUpdated(XmppRosterContact {
-                jid: item_jid.to_string(),
-                name,
-                group,
-                presence: "offline".to_string(),
-                is_direct_chat: false,
-            }));
+            emitter.emit(
+                XmppEvent::RosterUpdated(XmppRosterContact {
+                    jid: item_jid.to_string(),
+                    name,
+                    group,
+                    presence: "offline".to_string(),
+                    is_direct_chat: false,
+                }),
+                false,
+            );
         }
     }
 }
 
-fn xmpp_handle_message(elem: &XmlElement, user: &str, ev_tx: &Sender<XmppEvent>) {
+fn xmpp_handle_message(
+    elem: &XmlElement,
+    ctx: &XmppSessionCtx<'_>,
+    session_rooms: &[(String, String)],
+    emitter: XmppEventEmitter<'_>,
+) {
     let Some(body_el) = elem.child("body") else {
         return;
     };
@@ -1076,46 +1598,60 @@ fn xmpp_handle_message(elem: &XmlElement, user: &str, ev_tx: &Sender<XmppEvent>)
     }
     let from = elem.attr("from").unwrap_or("unknown");
     let is_muc = elem.attr("type") == Some("groupchat");
-    let (room_or_peer, sender) = if is_muc {
-        if let Some((r, n)) = from.split_once('/') {
+    let (room_or_peer, sender, is_self) = if is_muc {
+        let (room, nick) = if let Some((r, n)) = from.split_once('/') {
             (r.to_string(), n.to_string())
         } else {
             (from.to_string(), from.to_string())
-        }
+        };
+        let room_nick_match = session_rooms
+            .iter()
+            .find(|(rj, _)| rj.eq_ignore_ascii_case(&room))
+            .is_some_and(|(_, rn)| nick.eq_ignore_ascii_case(rn));
+        let self_match = nick.eq_ignore_ascii_case(ctx.eff_default_nick)
+            || nick.eq_ignore_ascii_case(ctx.user)
+            || room_nick_match;
+        (room, nick, self_match)
     } else {
         let bare = from.split('/').next().unwrap_or(from).to_string();
         let nick = bare.split('@').next().unwrap_or(&bare).to_string();
-        let _ = ev_tx.send(XmppEvent::RosterUpdated(XmppRosterContact {
-            jid: bare.clone(),
-            name: nick.clone(),
-            group: "Direct Messages".to_string(),
-            presence: "available".to_string(),
-            is_direct_chat: true,
-        }));
-        (bare, nick)
+        emitter.emit(
+            XmppEvent::RosterUpdated(XmppRosterContact {
+                jid: bare.clone(),
+                name: nick.clone(),
+                group: "Direct Messages".to_string(),
+                presence: "available".to_string(),
+                is_direct_chat: true,
+            }),
+            false,
+        );
+        let self_match = bare.eq_ignore_ascii_case(ctx.bound_bare_jid.trim())
+            || nick.eq_ignore_ascii_case(ctx.user);
+        (bare, nick, self_match)
     };
-    let urgency = classify_ping_urgency(&body);
-    let broadcast = parse_broadcast_ping(&body);
-    let is_self = sender.eq_ignore_ascii_case(user);
-    let _ = ev_tx.send(XmppEvent::MessageReceived(XmppMessage {
-        timestamp: Utc::now().format("%H:%M:%S").to_string(),
-        room_or_peer,
-        sender,
-        body,
-        urgency,
-        is_muc,
-        is_self,
-        broadcast,
-    }));
+    let (urgency, broadcast) = classify_and_parse_ping(&body);
+    emitter.emit(
+        XmppEvent::MessageReceived(XmppMessage {
+            timestamp: Utc::now().format("%H:%M:%S").to_string(),
+            room_or_peer,
+            sender,
+            body,
+            urgency,
+            is_muc,
+            is_self,
+            broadcast,
+        }),
+        false,
+    );
 }
 
 fn xmpp_handle_iq(
     tls: &mut native_tls::TlsStream<std::net::TcpStream>,
     elem: &XmlElement,
-    user: &str,
-    bound_bare_jid: &str,
-    ev_tx: &Sender<XmppEvent>,
-) {
+    ctx: &XmppSessionCtx<'_>,
+    session_rooms: &mut Vec<(String, String)>,
+    emitter: XmppEventEmitter<'_>,
+) -> Result<bool, SessionOutcome> {
     let iq_type = elem.attr("type").unwrap_or("");
     let iq_id = elem.attr("id").unwrap_or("");
     let from = elem.attr("from").unwrap_or("");
@@ -1128,108 +1664,142 @@ fn xmpp_handle_iq(
     if iq_type.eq_ignore_ascii_case("get") {
         if elem_has_xmlns(elem, "urn:xmpp:ping") || elem.child("ping").is_some() {
             let pong = format!("<iq{} id='{}' type='result'/>", to_attr, xml_escape(iq_id));
-            let _ = tls.write_all(pong.as_bytes());
+            tls_write_and_flush(tls, pong.as_bytes())
+                .map_err(|e| SessionOutcome::TransientError(format!("Pong write failed: {}", e)))?;
         } else if elem_has_xmlns(elem, "jabber:iq:version") {
             let ver = format!(
-                "<iq{} id='{}' type='result'><query xmlns='jabber:iq:version'><name>A.U.R.A.</name><version>1.0.0-beta</version><os>{}</os></query></iq>",
+                "<iq{} id='{}' type='result'><query xmlns='jabber:iq:version'><name>A.U.R.A.</name><version>{}</version><os>{}</os></query></iq>",
                 to_attr,
                 xml_escape(iq_id),
+                xml_escape(crate::core::version::APP_VERSION),
                 xml_escape(std::env::consts::OS)
             );
-            let _ = tls.write_all(ver.as_bytes());
+            tls_write_and_flush(tls, ver.as_bytes()).map_err(|e| {
+                SessionOutcome::TransientError(format!("Version reply write failed: {}", e))
+            })?;
         } else if elem_has_xmlns(elem, "http://jabber.org/protocol/disco#info") {
             let disco = format!(
                 "<iq{} id='{}' type='result'><query xmlns='http://jabber.org/protocol/disco#info'><identity category='client' type='pc' name='A.U.R.A.'/><feature var='http://jabber.org/protocol/disco#info'/><feature var='http://jabber.org/protocol/muc'/><feature var='urn:xmpp:ping'/><feature var='jabber:iq:version'/></query></iq>",
                 to_attr,
                 xml_escape(iq_id)
             );
-            let _ = tls.write_all(disco.as_bytes());
+            tls_write_and_flush(tls, disco.as_bytes()).map_err(|e| {
+                SessionOutcome::TransientError(format!("Disco reply write failed: {}", e))
+            })?;
         } else if !iq_id.is_empty() {
             let err_reply = format!(
                 "<iq{} id='{}' type='error'><error type='cancel'><feature-not-implemented xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/></error></iq>",
                 to_attr,
                 xml_escape(iq_id)
             );
-            let _ = tls.write_all(err_reply.as_bytes());
+            tls_write_and_flush(tls, err_reply.as_bytes()).map_err(|e| {
+                SessionOutcome::TransientError(format!("IQ error write failed: {}", e))
+            })?;
         }
     } else if iq_type.eq_ignore_ascii_case("set") {
         let from_bare = from.split('/').next().unwrap_or("").trim();
         let authorized =
-            from_bare.is_empty() || from_bare.eq_ignore_ascii_case(bound_bare_jid.trim());
+            from_bare.is_empty() || from_bare.eq_ignore_ascii_case(ctx.bound_bare_jid.trim());
         if elem_has_xmlns(elem, "jabber:iq:roster") && authorized {
-            xmpp_emit_roster_items(elem, ev_tx);
+            xmpp_emit_roster_items(elem, emitter);
             let ack = format!("<iq{} id='{}' type='result'/>", to_attr, xml_escape(iq_id));
-            let _ = tls.write_all(ack.as_bytes());
+            tls_write_and_flush(tls, ack.as_bytes()).map_err(|e| {
+                SessionOutcome::TransientError(format!("Roster ack write failed: {}", e))
+            })?;
         } else if !iq_id.is_empty() {
             let err_reply = format!(
                 "<iq{} id='{}' type='error'><error type='auth'><forbidden xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/></error></iq>",
                 to_attr,
                 xml_escape(iq_id)
             );
-            let _ = tls.write_all(err_reply.as_bytes());
+            tls_write_and_flush(tls, err_reply.as_bytes()).map_err(|e| {
+                SessionOutcome::TransientError(format!("IQ auth error write failed: {}", e))
+            })?;
         }
-    } else if iq_type.eq_ignore_ascii_case("result") {
-        if iq_id == "roster_init" || elem_has_xmlns(elem, "jabber:iq:roster") {
-            xmpp_emit_roster_items(elem, ev_tx);
+    } else if iq_type.eq_ignore_ascii_case("result") || iq_type.eq_ignore_ascii_case("error") {
+        if iq_id.starts_with("aura_ping_") {
+            return Ok(true);
         }
-        if iq_id == "bm_init" || elem_has_xmlns(elem, "storage:bookmarks") {
-            for conf in elem.find_all_descendants("conference") {
-                if let Some(conf_jid) = conf.attr("jid") {
-                    let name = conf
-                        .attr("name")
-                        .filter(|n| !n.is_empty())
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| {
-                            conf_jid.split('@').next().unwrap_or(conf_jid).to_string()
-                        });
-                    let autojoin = matches!(conf.attr("autojoin"), Some("1" | "true" | "TRUE"));
-                    let _ = ev_tx.send(XmppEvent::BookmarkDiscovered(XmppMucRoom {
-                        jid: conf_jid.to_string(),
-                        name,
-                        is_bookmarked: true,
-                        is_directory: false,
-                    }));
-                    if autojoin {
-                        let join = format!(
-                            "<presence to='{}/{}'><x xmlns='http://jabber.org/protocol/muc'/></presence>",
-                            xml_escape(conf_jid),
-                            xml_escape(user)
+        if iq_type.eq_ignore_ascii_case("result") {
+            if iq_id == "roster_init" || elem_has_xmlns(elem, "jabber:iq:roster") {
+                xmpp_emit_roster_items(elem, emitter);
+            }
+            if iq_id == "bm_init" || elem_has_xmlns(elem, "storage:bookmarks") {
+                for conf in elem.find_all_descendants("conference") {
+                    if let Some(conf_jid) = conf.attr("jid") {
+                        let name = conf
+                            .attr("name")
+                            .filter(|n| !n.is_empty())
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| {
+                                conf_jid.split('@').next().unwrap_or(conf_jid).to_string()
+                            });
+                        let autojoin = matches!(conf.attr("autojoin"), Some("1" | "true" | "TRUE"));
+                        emitter.emit(
+                            XmppEvent::BookmarkDiscovered(XmppMucRoom {
+                                jid: conf_jid.to_string(),
+                                name,
+                                is_bookmarked: true,
+                                is_directory: false,
+                            }),
+                            false,
                         );
-                        let _ = tls.write_all(join.as_bytes());
-                        let _ = ev_tx.send(XmppEvent::RoomJoined(conf_jid.to_string()));
+                        if autojoin {
+                            let already_joined = session_rooms
+                                .iter()
+                                .any(|(rj, _)| rj.eq_ignore_ascii_case(conf_jid));
+                            if !already_joined {
+                                upsert_session_room(session_rooms, conf_jid, ctx.eff_default_nick);
+                                let join = format!(
+                                    "<presence to='{}/{}'><x xmlns='http://jabber.org/protocol/muc'/></presence>",
+                                    xml_escape(conf_jid),
+                                    xml_escape(ctx.eff_default_nick)
+                                );
+                                tls_write_and_flush(tls, join.as_bytes()).map_err(|e| {
+                                    SessionOutcome::TransientError(format!(
+                                        "Autojoin write failed: {}",
+                                        e
+                                    ))
+                                })?;
+                                emitter.emit(XmppEvent::RoomJoined(conf_jid.to_string()), false);
+                            }
+                        }
                     }
                 }
             }
-        }
-        if iq_id == "disco_muc" || elem_has_xmlns(elem, "http://jabber.org/protocol/disco#items") {
-            let mut rooms = Vec::new();
-            for item in elem.find_all_descendants("item") {
-                if let Some(room_jid) = item.attr("jid")
-                    && room_jid.contains('@')
-                {
-                    let name = item
-                        .attr("name")
-                        .filter(|n| !n.is_empty())
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| {
-                            room_jid.split('@').next().unwrap_or(room_jid).to_string()
+            if iq_id == "disco_muc"
+                || elem_has_xmlns(elem, "http://jabber.org/protocol/disco#items")
+            {
+                let mut rooms = Vec::new();
+                for item in elem.find_all_descendants("item") {
+                    if let Some(room_jid) = item.attr("jid")
+                        && room_jid.contains('@')
+                    {
+                        let name = item
+                            .attr("name")
+                            .filter(|n| !n.is_empty())
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| {
+                                room_jid.split('@').next().unwrap_or(room_jid).to_string()
+                            });
+                        rooms.push(XmppMucRoom {
+                            jid: room_jid.to_string(),
+                            name,
+                            is_bookmarked: false,
+                            is_directory: true,
                         });
-                    rooms.push(XmppMucRoom {
-                        jid: room_jid.to_string(),
-                        name,
-                        is_bookmarked: false,
-                        is_directory: true,
-                    });
+                    }
                 }
-            }
-            if !rooms.is_empty() {
-                let _ = ev_tx.send(XmppEvent::DirectoryDiscovered(rooms));
+                if !rooms.is_empty() {
+                    emitter.emit(XmppEvent::DirectoryDiscovered(rooms), false);
+                }
             }
         }
     }
+    Ok(false)
 }
 
-fn xmpp_handle_presence(elem: &XmlElement, ev_tx: &Sender<XmppEvent>) {
+fn xmpp_handle_presence(elem: &XmlElement, emitter: XmppEventEmitter<'_>) {
     let from = elem.attr("from").unwrap_or("");
     let ptype = elem.attr("type").unwrap_or("");
     if !from.is_empty() && ptype != "error" {
@@ -1242,37 +1812,161 @@ fn xmpp_handle_presence(elem: &XmlElement, ev_tx: &Sender<XmppEvent>) {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "available".to_string())
         };
-        let _ = ev_tx.send(XmppEvent::PresenceUpdated {
-            bare_jid: bare,
-            presence,
-        });
+        emitter.emit(
+            XmppEvent::PresenceUpdated {
+                bare_jid: bare,
+                presence,
+            },
+            false,
+        );
     }
+}
+
+fn xmpp_drain_stanzas(
+    tls: &mut native_tls::TlsStream<std::net::TcpStream>,
+    accum: &mut String,
+    ctx: &XmppSessionCtx<'_>,
+    session_rooms: &mut Vec<(String, String)>,
+    emitter: XmppEventEmitter<'_>,
+    pending_ping_since: &mut Option<Instant>,
+) -> Option<SessionOutcome> {
+    let stanzas = match xml_parser::extract_all_stanzas(accum) {
+        Ok(list) => list,
+        Err(XmlError::ForbiddenDtd) => {
+            log_diagnostic_error(
+                AuraErrorCode::XmppProtocolError,
+                "run_xmpp_single_session",
+                "Dropped XML stanza containing forbidden DOCTYPE/ENTITY declaration",
+            );
+            emitter.emit(
+                XmppEvent::SystemLog(
+                    "Dropped XML stanza containing forbidden DOCTYPE/ENTITY declaration."
+                        .to_string(),
+                ),
+                false,
+            );
+            return None;
+        }
+        Err(XmlError::StanzaTooLarge) => {
+            log_diagnostic_error(
+                AuraErrorCode::XmppProtocolError,
+                "run_xmpp_single_session",
+                "XMPP stanza exceeded 256 KiB safety cap",
+            );
+            return Some(SessionOutcome::TransientError(
+                "XMPP stanza exceeded 256 KiB safety cap".to_string(),
+            ));
+        }
+        Err(XmlError::DepthExceeded) => {
+            accum.clear();
+            log_diagnostic_error(
+                AuraErrorCode::XmppProtocolError,
+                "run_xmpp_single_session",
+                "Dropped XML stanza exceeding nesting depth limit",
+            );
+            emitter.emit(
+                XmppEvent::SystemLog(
+                    "Dropped XML stanza exceeding nesting depth limit.".to_string(),
+                ),
+                false,
+            );
+            return None;
+        }
+        Err(_) => return None,
+    };
+    for raw_stanza in stanzas {
+        if raw_stanza.starts_with("</stream:stream") {
+            return Some(SessionOutcome::TransientError(
+                "Remote server closed XML stream".to_string(),
+            ));
+        }
+        let Ok(elem) = xml_parser::parse_xml_element(&raw_stanza) else {
+            continue;
+        };
+        // Any valid server stanza confirms liveness; ping replies clear pending pong wait explicitly.
+        *pending_ping_since = None;
+        match elem.local_name() {
+            "message" => xmpp_handle_message(&elem, ctx, session_rooms, emitter),
+            "iq" => match xmpp_handle_iq(tls, &elem, ctx, session_rooms, emitter) {
+                Ok(_is_pong) => {}
+                Err(outcome) => return Some(outcome),
+            },
+            "presence" => xmpp_handle_presence(&elem, emitter),
+            _ => {}
+        }
+    }
+    if accum.len() <= ACCUM_SHRINK_THRESHOLD && accum.capacity() > ACCUM_SHRINK_THRESHOLD {
+        accum.shrink_to(ACCUM_SHRINK_THRESHOLD);
+    }
+    None
 }
 
 fn run_xmpp_single_session(
     cfg: &XmppSessionConfig<'_>,
     cmd_rx: &Receiver<XmppCommand>,
-    ev_tx: &Sender<XmppEvent>,
+    emitter: XmppEventEmitter<'_>,
+    session_rooms: &mut Vec<(String, String)>,
+    pending_cmds: &mut Vec<XmppCommand>,
+    was_connected: &mut bool,
 ) -> SessionOutcome {
     let Some((user, domain)) = cfg.params.jid.split_once('@') else {
         return SessionOutcome::FatalError("Invalid JID format (expected user@domain)".to_string());
     };
+    let eff_default_nick = if cfg.default_nick.trim().is_empty() {
+        user
+    } else {
+        cfg.default_nick.trim()
+    };
 
-    let (mut tls, bound_bare_jid) = match xmpp_connect_and_auth(cfg, user, domain, ev_tx) {
+    let ConnectSessionResult {
+        mut tls,
+        bound_bare_jid,
+        mut accum,
+        mut utf8_dec,
+    } = match xmpp_connect_and_auth(
+        cfg,
+        user,
+        domain,
+        cmd_rx,
+        session_rooms,
+        pending_cmds,
+        emitter,
+    ) {
         Ok(res) => res,
         Err(outcome) => return outcome,
     };
+    *was_connected = true;
 
     tls.get_ref()
         .set_read_timeout(Some(Duration::from_millis(120)))
         .ok();
+    let ctx = XmppSessionCtx {
+        user,
+        eff_default_nick,
+        bound_bare_jid: &bound_bare_jid,
+    };
     let mut buf = [0u8; 4096];
-    let mut accum = String::new();
-    let mut utf8_dec = Utf8StreamDecoder::new();
     let mut last_keepalive = Instant::now();
+    let mut pending_ping_since: Option<Instant> = None;
     let mut ping_seq: u64 = 1;
 
+    for cmd in pending_cmds.drain(..) {
+        if let Some(outcome) =
+            xmpp_handle_outbound_cmd(&mut tls, cmd, eff_default_nick, session_rooms)
+        {
+            return outcome;
+        }
+    }
+
     loop {
+        if let Some(since) = pending_ping_since
+            && since.elapsed() >= PING_LIVENESS_TIMEOUT
+        {
+            return SessionOutcome::TransientError(
+                "XEP-0199 keepalive ping timeout (connection lost)".to_string(),
+            );
+        }
+
         if last_keepalive.elapsed() >= KEEPALIVE_INTERVAL {
             last_keepalive = Instant::now();
             let ping = format!(
@@ -1281,15 +1975,42 @@ fn run_xmpp_single_session(
                 ping_seq
             );
             ping_seq += 1;
-            if let Err(e) = tls.write_all(ping.as_bytes()) {
+            if let Err(e) = tls_write_and_flush(&mut tls, ping.as_bytes()) {
                 return SessionOutcome::TransientError(format!("Keepalive write failed: {}", e));
+            }
+            if pending_ping_since.is_none() {
+                pending_ping_since = Some(Instant::now());
             }
         }
 
-        while let Ok(cmd) = cmd_rx.try_recv() {
-            if let Some(outcome) = xmpp_handle_outbound_cmd(&mut tls, cmd, user) {
-                return outcome;
+        loop {
+            match cmd_rx.try_recv() {
+                Ok(cmd) => {
+                    if let Some(outcome) =
+                        xmpp_handle_outbound_cmd(&mut tls, cmd, eff_default_nick, session_rooms)
+                    {
+                        return outcome;
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    let _ = tls_write_and_flush(&mut tls, b"</stream:stream>");
+                    return SessionOutcome::CleanDisconnect;
+                }
             }
+        }
+
+        if !accum.is_empty()
+            && let Some(outcome) = xmpp_drain_stanzas(
+                &mut tls,
+                &mut accum,
+                &ctx,
+                session_rooms,
+                emitter,
+                &mut pending_ping_since,
+            )
+        {
+            return outcome;
         }
 
         match tls.read(&mut buf) {
@@ -1297,82 +2018,18 @@ fn run_xmpp_single_session(
                 return SessionOutcome::TransientError("Remote server closed stream".to_string());
             }
             Ok(n) => {
-                let prev_len = accum.len();
                 utf8_dec.decode_chunk(&buf[..n], &mut accum);
-                if contains_forbidden_xml_decl(&accum[prev_len..])
-                    || contains_forbidden_xml_decl(&accum)
-                {
-                    accum.clear();
-                    let _ = ev_tx.send(XmppEvent::SystemLog(
-                        "Dropped XML chunk containing forbidden DOCTYPE/ENTITY declaration."
-                            .to_string(),
-                    ));
-                    continue;
-                }
                 if accum.len() > MAX_RECV_BUFFER {
                     return SessionOutcome::TransientError(
                         "XMPP recv buffer exceeded 1 MiB".to_string(),
                     );
                 }
-
-                loop {
-                    let raw_stanza = match xml_parser::extract_next_stanza(&mut accum) {
-                        Ok(Some(s)) => s,
-                        Ok(None) => break,
-                        Err(XmlError::ForbiddenDtd) => {
-                            log_diagnostic_error(
-                                AuraErrorCode::XmppProtocolError,
-                                "run_xmpp_single_session",
-                                "Dropped XML stanza containing forbidden DOCTYPE/ENTITY declaration",
-                            );
-                            let _ = ev_tx.send(XmppEvent::SystemLog(
-                                "Dropped XML stanza containing forbidden DOCTYPE/ENTITY declaration.".to_string(),
-                            ));
-                            break;
-                        }
-                        Err(XmlError::StanzaTooLarge) => {
-                            log_diagnostic_error(
-                                AuraErrorCode::XmppProtocolError,
-                                "run_xmpp_single_session",
-                                "XMPP stanza exceeded 256 KiB safety cap",
-                            );
-                            return SessionOutcome::TransientError(
-                                "XMPP stanza exceeded 256 KiB safety cap".to_string(),
-                            );
-                        }
-                        Err(XmlError::DepthExceeded) => {
-                            accum.clear();
-                            log_diagnostic_error(
-                                AuraErrorCode::XmppProtocolError,
-                                "run_xmpp_single_session",
-                                "Dropped XML stanza exceeding nesting depth limit",
-                            );
-                            let _ = ev_tx.send(XmppEvent::SystemLog(
-                                "Dropped XML stanza exceeding nesting depth limit.".to_string(),
-                            ));
-                            break;
-                        }
-                        Err(_) => break,
-                    };
-                    if raw_stanza.starts_with("</stream:stream") {
-                        return SessionOutcome::TransientError(
-                            "Remote server closed XML stream".to_string(),
-                        );
-                    }
-                    let Ok(elem) = xml_parser::parse_xml_element(&raw_stanza) else {
-                        continue;
-                    };
-                    match elem.local_name() {
-                        "message" => xmpp_handle_message(&elem, user, ev_tx),
-                        "iq" => xmpp_handle_iq(&mut tls, &elem, user, &bound_bare_jid, ev_tx),
-                        "presence" => xmpp_handle_presence(&elem, ev_tx),
-                        _ => {}
-                    }
-                }
             }
             Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut => {}
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) => {}
             Err(e) => return SessionOutcome::TransientError(format!("Stream read error: {}", e)),
         }
     }

@@ -9,20 +9,70 @@
 
 use crate::core::alerts::read_system_clipboard_text;
 use crate::core::events::{AppEvent, EventBus};
+use crate::core::fast_hash::FxHasher;
 use crate::subsystems::dscan::{
     DScanAnalysis, DScanSnapshotDiff, DScanThreatVerdict, diff_snapshots, format_distance_au,
     parse_dscan,
 };
 use crate::ui::theme;
 use egui::{Color32, RichText, ScrollArea};
+use std::fmt::Write as _;
+use std::hash::Hasher;
+use std::time::{Duration, Instant};
+
+const DSCAN_DEBOUNCE_MS: u64 = 150;
+const DSCAN_REPAINT_MS: u64 = 160;
+
+struct CachedDScanRow {
+    ship_class: String,
+    threat_classification: String,
+    count_str: String,
+    closest_str: String,
+    ships_str: String,
+}
 
 #[derive(Default)]
+struct CachedDScanStrings {
+    total_hostiles_label: String,
+    brackets_label: String,
+    closest_label: String,
+    tactical_pills: Vec<String>,
+    class_rows: Vec<CachedDScanRow>,
+    copy_breakdown: String,
+    diff_header: String,
+    diff_added: String,
+    diff_removed: String,
+}
+
 pub struct DScanTabState {
     pub raw_input: String,
-    pub last_analyzed_text: String,
+    pub last_analyzed_hash: u64,
     pub current: DScanAnalysis,
     pub previous: Option<DScanAnalysis>,
     pub last_diff: Option<DScanSnapshotDiff>,
+    pending_eval_at: Option<Instant>,
+    cached: CachedDScanStrings,
+}
+
+impl Default for DScanTabState {
+    fn default() -> Self {
+        Self {
+            raw_input: String::new(),
+            last_analyzed_hash: hash_text(""),
+            current: DScanAnalysis::default(),
+            previous: None,
+            last_diff: None,
+            pending_eval_at: None,
+            cached: CachedDScanStrings::default(),
+        }
+    }
+}
+
+fn hash_text(s: &str) -> u64 {
+    let mut h = FxHasher::default();
+    h.write_usize(s.len());
+    h.write(s.as_bytes());
+    h.finish()
 }
 
 fn verdict_colors(v: DScanThreatVerdict) -> (Color32, Color32) {
@@ -41,18 +91,122 @@ fn verdict_colors(v: DScanThreatVerdict) -> (Color32, Color32) {
     }
 }
 
+fn rebuild_diff_cache(state: &mut DScanTabState) {
+    state.cached.diff_header.clear();
+    state.cached.diff_added.clear();
+    state.cached.diff_removed.clear();
+
+    let Some(ref diff) = state.last_diff else {
+        return;
+    };
+    let _ = write!(
+        state.cached.diff_header,
+        "Snapshot Diff vs Baseline (Δt {:.1}s):",
+        diff.time_delta_sec
+    );
+    if !diff.added.is_empty() {
+        state.cached.diff_added.push_str("ARRIVED: ");
+        for (idx, (n, q)) in diff.added.iter().enumerate() {
+            if idx > 0 {
+                state.cached.diff_added.push_str(", ");
+            }
+            let _ = write!(state.cached.diff_added, "+{} {}", q, n);
+        }
+    }
+    if !diff.removed.is_empty() {
+        state.cached.diff_removed.push_str("DEPARTED: ");
+        for (idx, (n, q)) in diff.removed.iter().enumerate() {
+            if idx > 0 {
+                state.cached.diff_removed.push_str(", ");
+            }
+            let _ = write!(state.cached.diff_removed, "-{} {}", q, n);
+        }
+    }
+}
+
+fn rebuild_analysis_cache(state: &mut DScanTabState) {
+    let cur = &state.current;
+    state.cached.total_hostiles_label = format!("Total Hostiles: {}", cur.total_ships);
+    let rb = &cur.range_brackets;
+    state.cached.brackets_label = format!(
+        "Point <=20km: {} | Grid: {} | Off-Grid: {}",
+        rb.point_le_20km, rb.grid_20_150km, rb.off_grid_gt_150km
+    );
+    state.cached.closest_label = if cur.closest_ship_au.is_some() {
+        format!("Closest: {}", format_distance_au(cur.closest_ship_au))
+    } else {
+        String::new()
+    };
+
+    state.cached.tactical_pills.clear();
+    for (obj, cnt) in &cur.tactical_objects {
+        state
+            .cached
+            .tactical_pills
+            .push(format!("⚠ {} x{}", obj, cnt));
+    }
+
+    state.cached.class_rows.clear();
+    state.cached.copy_breakdown.clear();
+    for (row_idx, cs) in cur.class_summaries.iter().enumerate() {
+        let mut ships_str = String::new();
+        for (idx, (n, q, _)) in cs.ships.iter().enumerate() {
+            if idx > 0 {
+                ships_str.push_str(", ");
+            }
+            if *q > 1 {
+                let _ = write!(ships_str, "{} x{}", n, q);
+            } else {
+                ships_str.push_str(n);
+            }
+        }
+        if row_idx > 0 {
+            state.cached.copy_breakdown.push('\n');
+        }
+        let _ = write!(
+            state.cached.copy_breakdown,
+            "{} : {} : {}",
+            cs.ship_class, cs.total_count, ships_str
+        );
+        state.cached.class_rows.push(CachedDScanRow {
+            ship_class: cs.ship_class.clone(),
+            threat_classification: cs.threat_classification.clone(),
+            count_str: cs.total_count.to_string(),
+            closest_str: format_distance_au(cs.closest_au),
+            ships_str,
+        });
+    }
+
+    rebuild_diff_cache(state);
+}
+
 fn run_dscan_analysis(state: &mut DScanTabState) {
+    let new_hash = hash_text(&state.raw_input);
     let new_scan = parse_dscan(&state.raw_input);
     if let Some(ref prev) = state.previous {
         state.last_diff = Some(diff_snapshots(prev, &new_scan));
-    } else if state.current.total_ships > 0 && state.raw_input != state.last_analyzed_text {
+    } else if state.current.total_ships > 0 && new_hash != state.last_analyzed_hash {
         state.last_diff = Some(diff_snapshots(&state.current, &new_scan));
     }
-    state.last_analyzed_text = state.raw_input.clone();
+    state.last_analyzed_hash = new_hash;
     state.current = new_scan;
+    state.pending_eval_at = None;
+    rebuild_analysis_cache(state);
 }
 
 pub fn show(ui: &mut egui::Ui, state: &mut DScanTabState, bus: &EventBus) {
+    if let Some(deadline) = state.pending_eval_at {
+        let now = Instant::now();
+        if now >= deadline {
+            run_dscan_analysis(state);
+        } else {
+            ui.ctx()
+                .request_repaint_after(Duration::from_millis(DSCAN_REPAINT_MS));
+        }
+    } else if state.cached.total_hostiles_label.is_empty() {
+        rebuild_analysis_cache(state);
+    }
+
     theme::tab_kicker(ui, "D-SCAN");
 
     // Top Card: Directional Scan Input
@@ -71,25 +225,35 @@ pub fn show(ui: &mut egui::Ui, state: &mut DScanTabState, bus: &EventBus) {
                 .hint_text("Paste raw Directional Scan clipboard rows, '5x Sabre, 3x Muninn', or '8 Muninn'..."),
         );
         if resp.changed() {
-            run_dscan_analysis(state);
+            state.pending_eval_at =
+                Some(Instant::now() + Duration::from_millis(DSCAN_DEBOUNCE_MS));
+            ui.ctx()
+                .request_repaint_after(Duration::from_millis(DSCAN_REPAINT_MS));
         }
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             if ui.add(theme::slate_button("📋 Paste Clipboard")).clicked()
-                && let Some(clip) = read_system_clipboard_text() {
-                    state.raw_input = clip;
-                    run_dscan_analysis(state);
-                }
+                && let Some(clip) = read_system_clipboard_text()
+            {
+                state.raw_input = clip;
+                run_dscan_analysis(state);
+            }
             if ui.add(theme::slate_button("Clear")).clicked() {
                 state.raw_input.clear();
-                state.last_analyzed_text.clear();
+                state.last_analyzed_hash = hash_text("");
                 state.current = DScanAnalysis::default();
                 state.previous = None;
                 state.last_diff = None;
+                state.pending_eval_at = None;
+                rebuild_analysis_cache(state);
             }
             if ui.add(theme::slate_button("Save Snapshot Baseline")).clicked() {
+                if state.pending_eval_at.is_some() {
+                    run_dscan_analysis(state);
+                }
                 state.previous = Some(state.current.clone());
                 state.last_diff = None;
+                rebuild_diff_cache(state);
             }
             if state.current.total_ships > 0
                 && ui.add(theme::slate_button("Send to Hostile Comp ->")).clicked()
@@ -100,9 +264,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut DScanTabState, bus: &EventBus) {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.add(theme::crimson_button("⚡ Analyze D-Scan")).clicked()
-                    && state.raw_input != state.last_analyzed_text {
-                        run_dscan_analysis(state);
-                    }
+                    && (state.pending_eval_at.is_some()
+                        || hash_text(&state.raw_input) != state.last_analyzed_hash)
+                {
+                    run_dscan_analysis(state);
+                }
             });
         });
     });
@@ -114,40 +280,33 @@ pub fn show(ui: &mut egui::Ui, state: &mut DScanTabState, bus: &EventBus) {
             theme::status_pill(ui, state.current.threat_verdict.label(), v_fg, v_bg, v_fg);
             theme::status_pill(
                 ui,
-                &format!("Total Hostiles: {}", state.current.total_ships),
+                &state.cached.total_hostiles_label,
                 theme::BONE_WHITE,
                 theme::VOID_PANEL,
                 theme::GRAPHITE_LIGHT,
             );
             if state.current.total_ships > 0 {
-                let rb = &state.current.range_brackets;
                 theme::status_pill(
                     ui,
-                    &format!(
-                        "Point <=20km: {} | Grid: {} | Off-Grid: {}",
-                        rb.point_le_20km, rb.grid_20_150km, rb.off_grid_gt_150km
-                    ),
+                    &state.cached.brackets_label,
                     theme::HUD_CYAN,
                     theme::VOID_PANEL,
                     theme::GRAPHITE_LIGHT,
                 );
-                if state.current.closest_ship_au.is_some() {
+                if !state.cached.closest_label.is_empty() {
                     theme::status_pill(
                         ui,
-                        &format!(
-                            "Closest: {}",
-                            format_distance_au(state.current.closest_ship_au)
-                        ),
+                        &state.cached.closest_label,
                         theme::HUD_AMBER,
                         theme::VOID_PANEL,
                         theme::GRAPHITE_LIGHT,
                     );
                 }
             }
-            for (obj, cnt) in &state.current.tactical_objects {
+            for pill in &state.cached.tactical_pills {
                 theme::status_pill(
                     ui,
-                    &format!("⚠ {} x{}", obj, cnt),
+                    pill,
                     theme::HUD_AMBER,
                     theme::CARTEL_CRIMSON_DIM,
                     theme::HUD_AMBER,
@@ -155,31 +314,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut DScanTabState, bus: &EventBus) {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.add(theme::slate_button("Copy Breakdown")).clicked() {
-                    let summary: Vec<String> = state
-                        .current
-                        .class_summaries
-                        .iter()
-                        .map(|cs| {
-                            let ships: Vec<String> = cs
-                                .ships
-                                .iter()
-                                .map(|(n, q, _)| {
-                                    if *q > 1 {
-                                        format!("{} x{}", n, q)
-                                    } else {
-                                        n.clone()
-                                    }
-                                })
-                                .collect();
-                            format!(
-                                "{} : {} : {}",
-                                cs.ship_class,
-                                cs.total_count,
-                                ships.join(", ")
-                            )
-                        })
-                        .collect();
-                    ui.ctx().copy_text(summary.join("\n"));
+                    ui.ctx().copy_text(state.cached.copy_breakdown.clone());
                 }
             });
         });
@@ -188,7 +323,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut DScanTabState, bus: &EventBus) {
         let table_h = (ui.available_height() - 10.0).max(160.0);
         theme::well_frame().show(ui, |ui| {
             ui.set_min_size(egui::vec2(ui.available_width(), table_h));
-            ScrollArea::vertical()
+            ScrollArea::both()
                 .id_salt("dscan_table_scroll")
                 .max_height(table_h)
                 .show(ui, |ui| {
@@ -204,40 +339,24 @@ pub fn show(ui: &mut egui::Ui, state: &mut DScanTabState, bus: &EventBus) {
                                 RichText::new("Vessel Breakdown (Types & Quantities)").strong(),
                             );
                             ui.end_row();
-                            for cs in &state.current.class_summaries {
-                                let ships_str: Vec<String> = cs
-                                    .ships
-                                    .iter()
-                                    .map(|(n, q, _)| {
-                                        if *q > 1 {
-                                            format!("{} x{}", n, q)
-                                        } else {
-                                            n.clone()
-                                        }
-                                    })
-                                    .collect();
+                            for row in &state.cached.class_rows {
                                 ui.label(
-                                    RichText::new(&cs.ship_class)
+                                    RichText::new(&row.ship_class)
                                         .color(theme::HUD_AMBER)
                                         .strong(),
                                 );
                                 ui.label(
-                                    RichText::new(&cs.threat_classification)
+                                    RichText::new(&row.threat_classification)
                                         .color(theme::CARTEL_ALERT)
                                         .small(),
                                 );
                                 ui.label(
-                                    RichText::new(cs.total_count.to_string())
+                                    RichText::new(&row.count_str)
                                         .color(theme::BONE_WHITE)
                                         .strong(),
                                 );
-                                ui.label(
-                                    RichText::new(format_distance_au(cs.closest_au))
-                                        .color(theme::HUD_CYAN),
-                                );
-                                ui.label(
-                                    RichText::new(ships_str.join(", ")).color(theme::BONE_IVORY),
-                                );
+                                ui.label(RichText::new(&row.closest_str).color(theme::HUD_CYAN));
+                                ui.label(RichText::new(&row.ships_str).color(theme::BONE_IVORY));
                                 ui.end_row();
                             }
                         });
@@ -246,12 +365,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut DScanTabState, bus: &EventBus) {
                         ui.add_space(10.0);
                         ui.separator();
                         ui.label(
-                            RichText::new(format!(
-                                "Snapshot Diff vs Baseline (Δt {:.1}s):",
-                                diff.time_delta_sec
-                            ))
-                            .color(theme::HUD_CYAN)
-                            .strong(),
+                            RichText::new(&state.cached.diff_header)
+                                .color(theme::HUD_CYAN)
+                                .strong(),
                         );
                         if diff.added.is_empty() && diff.removed.is_empty() {
                             ui.label(
@@ -259,25 +375,15 @@ pub fn show(ui: &mut egui::Ui, state: &mut DScanTabState, bus: &EventBus) {
                                     .color(theme::STATUS_ONLINE),
                             );
                         } else {
-                            if !diff.added.is_empty() {
-                                let s: Vec<String> = diff
-                                    .added
-                                    .iter()
-                                    .map(|(n, q)| format!("+{} {}", q, n))
-                                    .collect();
+                            if !state.cached.diff_added.is_empty() {
                                 ui.label(
-                                    RichText::new(format!("ARRIVED: {}", s.join(", ")))
+                                    RichText::new(&state.cached.diff_added)
                                         .color(theme::CARTEL_ALERT),
                                 );
                             }
-                            if !diff.removed.is_empty() {
-                                let s: Vec<String> = diff
-                                    .removed
-                                    .iter()
-                                    .map(|(n, q)| format!("-{} {}", q, n))
-                                    .collect();
+                            if !state.cached.diff_removed.is_empty() {
                                 ui.label(
-                                    RichText::new(format!("DEPARTED: {}", s.join(", ")))
+                                    RichText::new(&state.cached.diff_removed)
                                         .color(theme::STATUS_ONLINE),
                                 );
                             }

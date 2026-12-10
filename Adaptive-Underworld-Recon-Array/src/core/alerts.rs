@@ -14,7 +14,10 @@
 //! Synthesized pure-Rust `cpal` audio chimes, debounced in-app toast banners, OS desktop notifications, clipboard access, and global PTT polling.
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use crossbeam_channel::{Sender, bounded};
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -68,21 +71,36 @@ impl AlertManager {
     /// Returns `true` if `key` is outside its debounce cooldown window and records the firing time.
     /// When `debounce_sec == 0`, debouncing is disabled and alerts always fire immediately.
     pub fn should_fire(&mut self, key: &str, debounce_sec: u64) -> bool {
+        const MAX_COOLDOWN_ENTRIES: usize = 512;
+        if debounce_sec == 0 {
+            return true;
+        }
         let now = Instant::now();
-        if debounce_sec > 0 {
-            let cooldown = Duration::from_secs(debounce_sec);
-            if let Some(&prev) = self.last_fired.get(key)
-                && now.duration_since(prev) < cooldown
-            {
+        let cooldown = Duration::from_secs(debounce_sec);
+        if let Some(prev) = self.last_fired.get_mut(key) {
+            if now.duration_since(*prev) < cooldown {
                 return false;
+            }
+            *prev = now;
+            return true;
+        }
+        if self.last_fired.len() >= MAX_COOLDOWN_ENTRIES {
+            self.last_fired
+                .retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(300));
+            if self.last_fired.len() >= MAX_COOLDOWN_ENTRIES {
+                // Evict oldest half when all entries are within 300s
+                let mut entries: Vec<(String, Instant)> = self.last_fired.drain().collect();
+                entries.sort_by_key(|(_, ts)| *ts);
+                let keep_from = entries.len() / 2;
+                for (k, ts) in entries.into_iter().skip(keep_from) {
+                    self.last_fired.insert(k, ts);
+                }
+            }
+            if self.last_fired.capacity() > MAX_COOLDOWN_ENTRIES * 2 {
+                self.last_fired.shrink_to(MAX_COOLDOWN_ENTRIES);
             }
         }
         self.last_fired.insert(key.to_string(), now);
-        // Bound map size
-        if self.last_fired.len() > 256 {
-            self.last_fired
-                .retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(300));
-        }
         true
     }
 
@@ -91,21 +109,21 @@ impl AlertManager {
         if !self.should_fire(req.dedup_key, req.debounce_sec) {
             return false;
         }
-        let is_critical = matches!(req.tone, AlertTone::IntelCritical | AlertTone::XmppCta);
-        self.toasts.push_front(ToastBanner {
-            title: req.title.clone(),
-            body: req.body.clone(),
-            is_critical,
-            created_at: Instant::now(),
-        });
-        while self.toasts.len() > 4 {
-            self.toasts.pop_back();
-        }
         if req.sound_enabled && req.volume_pct > 0 {
             play_alert_tone(req.tone, req.volume_pct);
         }
         if req.desktop_enabled {
             dispatch_os_notification(&req.title, &req.body);
+        }
+        let is_critical = matches!(req.tone, AlertTone::IntelCritical | AlertTone::XmppCta);
+        self.toasts.push_front(ToastBanner {
+            title: req.title,
+            body: req.body,
+            is_critical,
+            created_at: Instant::now(),
+        });
+        while self.toasts.len() > 4 {
+            self.toasts.pop_back();
         }
         true
     }
@@ -116,8 +134,166 @@ impl AlertManager {
     }
 }
 
-/// Play a short synthesized chime asynchronously using `cpal`.
-pub fn play_alert_tone(tone: AlertTone, volume_pct: u32) {
+/// Encode `text` into a fixed-size NUL-terminated UTF-16 buffer without splitting surrogate pairs.
+pub fn encode_wide_fixed<const N: usize>(text: &str) -> [u16; N] {
+    let mut buf = [0u16; N];
+    let max_units = N.saturating_sub(1);
+    let mut used = 0usize;
+    let mut tmp = [0u16; 2];
+    for ch in text.chars() {
+        let encoded = ch.encode_utf16(&mut tmp);
+        if used + encoded.len() > max_units {
+            break;
+        }
+        for &u in &*encoded {
+            buf[used] = u;
+            used += 1;
+        }
+    }
+    buf
+}
+
+enum AlertWorkerCmd {
+    PlayTone { tone: AlertTone, volume_pct: u32 },
+    Notify { title: String, body: String },
+    Shutdown,
+}
+
+struct AlertWorkerHandle {
+    tx: Sender<AlertWorkerCmd>,
+    stop_flag: Arc<AtomicBool>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+static ALERT_WORKER: Mutex<Option<AlertWorkerHandle>> = Mutex::new(None);
+
+fn send_worker_cmd(cmd: AlertWorkerCmd) {
+    let mut guard = ALERT_WORKER.lock().unwrap_or_else(|e| e.into_inner());
+    let need_spawn = match guard.as_ref() {
+        Some(h) => h.stop_flag.load(Ordering::Acquire),
+        None => true,
+    };
+    if need_spawn {
+        let (tx, rx) = bounded::<AlertWorkerCmd>(16);
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let stop_clone = Arc::clone(&stop_flag);
+        let done_clone = Arc::clone(&done);
+        if let Ok(handle) = thread::Builder::new()
+            .name("aura-alert-worker".to_string())
+            .spawn(move || run_alert_worker(rx, stop_clone, done_clone))
+        {
+            *guard = Some(AlertWorkerHandle {
+                tx,
+                stop_flag,
+                done,
+                join: Some(handle),
+            });
+        } else {
+            return;
+        }
+    }
+    if let Some(ref handle) = *guard {
+        let _ = handle.tx.try_send(cmd);
+    }
+}
+
+/// Immediately shut down the background alert worker, delete any active OS tray notification,
+/// and wait up to 150 ms for clean termination.
+pub fn shutdown() {
+    let maybe_handle = {
+        let mut guard = ALERT_WORKER.lock().unwrap_or_else(|e| e.into_inner());
+        guard.take()
+    };
+    let Some(mut handle) = maybe_handle else {
+        return;
+    };
+    handle.stop_flag.store(true, Ordering::Release);
+    let _ = handle.tx.try_send(AlertWorkerCmd::Shutdown);
+
+    let (lock, cvar) = &*handle.done;
+    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let (guard, _) = cvar
+        .wait_timeout_while(guard, Duration::from_millis(150), |finished| !*finished)
+        .unwrap_or_else(|e| e.into_inner());
+    let finished = *guard;
+    drop(guard);
+
+    if finished && let Some(jh) = handle.join.take() {
+        let _ = jh.join();
+    }
+}
+
+struct WorkerDoneGuard(Arc<(Mutex<bool>, Condvar)>);
+impl Drop for WorkerDoneGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = true;
+        cvar.notify_all();
+    }
+}
+
+fn run_alert_worker(
+    rx: crossbeam_channel::Receiver<AlertWorkerCmd>,
+    stop_flag: Arc<AtomicBool>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+) {
+    let _done_guard = WorkerDoneGuard(done);
+    #[cfg(target_os = "windows")]
+    let mut win_tray = win_notify::WinTrayState::new();
+
+    loop {
+        if stop_flag.load(Ordering::Acquire) {
+            break;
+        }
+        #[cfg(target_os = "windows")]
+        let timeout = win_tray.next_timeout();
+        #[cfg(not(target_os = "windows"))]
+        let timeout: Option<Duration> = None;
+
+        let cmd = match timeout {
+            Some(wait) => match rx.recv_timeout(wait) {
+                Ok(c) => c,
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                    #[cfg(target_os = "windows")]
+                    win_tray.expire_if_due();
+                    continue;
+                }
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+            },
+            None => match rx.recv() {
+                Ok(c) => c,
+                Err(_) => break,
+            },
+        };
+
+        match cmd {
+            AlertWorkerCmd::PlayTone { tone, volume_pct } => {
+                play_tone_sync(tone, volume_pct, &stop_flag);
+            }
+            AlertWorkerCmd::Notify { title, body } => {
+                #[cfg(target_os = "windows")]
+                win_tray.show(&title, &body);
+                #[cfg(not(target_os = "windows"))]
+                show_non_windows_notification(&title, &body);
+            }
+            AlertWorkerCmd::Shutdown => break,
+        }
+
+        #[cfg(target_os = "windows")]
+        win_tray.expire_if_due();
+    }
+
+    #[cfg(target_os = "windows")]
+    win_tray.cleanup();
+}
+
+fn play_tone_sync(tone: AlertTone, volume_pct: u32, stop_flag: &AtomicBool) {
+    if stop_flag.load(Ordering::Acquire) {
+        return;
+    }
     let gain = (volume_pct.min(100) as f32 / 100.0) * 0.28;
     let notes: &'static [(f32, u32)] = match tone {
         AlertTone::IntelWarning => &[(660.0, 110), (880.0, 130)],
@@ -126,97 +302,150 @@ pub fn play_alert_tone(tone: AlertTone, volume_pct: u32) {
         AlertTone::XmppCta => &[(783.99, 110), (1046.5, 110), (1318.5, 170)],
     };
 
-    thread::spawn(move || {
-        let host = cpal::default_host();
-        let Some(dev) = host.default_output_device() else {
-            return;
-        };
-        let Ok(cfg) = dev.default_output_config() else {
-            return;
-        };
-        let rate = cfg.sample_rate().0 as f32;
-        let channels = cfg.channels() as usize;
-        let fmt = cfg.sample_format();
-        let stream_cfg: cpal::StreamConfig = cfg.into();
+    let host = cpal::default_host();
+    let Some(dev) = host.default_output_device() else {
+        return;
+    };
+    let Ok(cfg) = dev.default_output_config() else {
+        return;
+    };
+    let rate = cfg.sample_rate().0 as f32;
+    let channels = (cfg.channels() as usize).max(1);
+    let fmt = cfg.sample_format();
+    let stream_cfg: cpal::StreamConfig = cfg.into();
 
-        // Pre-synthesize mono waveform with smooth 8ms fade-in/out envelope
-        let mut mono = Vec::new();
-        for &(freq, ms) in notes {
-            let n = ((rate * ms as f32) / 1000.0) as usize;
-            let fade = ((rate * 0.008) as usize).max(1);
-            for i in 0..n {
-                let env = if i < fade {
-                    i as f32 / fade as f32
-                } else if i + fade > n {
-                    (n - i) as f32 / fade as f32
-                } else {
-                    1.0
-                };
-                let t = i as f32 / rate;
-                let s = (2.0 * std::f32::consts::PI * freq * t).sin() * gain * env;
-                mono.push(s);
+    let total_samples: usize = notes
+        .iter()
+        .map(|(_, ms)| ((rate * *ms as f32) / 1000.0) as usize + ((rate * 0.020) as usize))
+        .sum();
+    let mut mono = Vec::with_capacity(total_samples);
+    for &(freq, ms) in notes {
+        let n = ((rate * ms as f32) / 1000.0) as usize;
+        let fade = ((rate * 0.008) as usize).max(1);
+        for i in 0..n {
+            let env = if i < fade {
+                i as f32 / fade as f32
+            } else if i + fade > n {
+                (n - i) as f32 / fade as f32
+            } else {
+                1.0
+            };
+            let t = i as f32 / rate;
+            let s = (2.0 * std::f32::consts::PI * freq * t).sin() * gain * env;
+            mono.push(s);
+        }
+        mono.resize(mono.len() + ((rate * 0.020) as usize), 0.0);
+    }
+
+    let total_ms: u64 = notes.iter().map(|(_, ms)| *ms as u64 + 20).sum::<u64>() + 80;
+    let mut cursor = 0usize;
+
+    let stream = match fmt {
+        cpal::SampleFormat::F32 => dev.build_output_stream(
+            &stream_cfg,
+            move |data: &mut [f32], _| {
+                for frame in data.chunks_mut(channels) {
+                    let s = mono.get(cursor).copied().unwrap_or(0.0);
+                    if cursor < mono.len() {
+                        cursor += 1;
+                    }
+                    for slot in frame.iter_mut() {
+                        *slot = s;
+                    }
+                }
+            },
+            |_| {},
+            None,
+        ),
+        cpal::SampleFormat::I16 => dev.build_output_stream(
+            &stream_cfg,
+            move |data: &mut [i16], _| {
+                for frame in data.chunks_mut(channels) {
+                    let s = mono.get(cursor).copied().unwrap_or(0.0);
+                    if cursor < mono.len() {
+                        cursor += 1;
+                    }
+                    let v = (s * 32767.0).clamp(-32768.0, 32767.0) as i16;
+                    for slot in frame.iter_mut() {
+                        *slot = v;
+                    }
+                }
+            },
+            |_| {},
+            None,
+        ),
+        cpal::SampleFormat::U16 => dev.build_output_stream(
+            &stream_cfg,
+            move |data: &mut [u16], _| {
+                for frame in data.chunks_mut(channels) {
+                    let s = mono.get(cursor).copied().unwrap_or(0.0);
+                    if cursor < mono.len() {
+                        cursor += 1;
+                    }
+                    let v = ((s * 32767.0).clamp(-32768.0, 32767.0) as i32 + 32768) as u16;
+                    for slot in frame.iter_mut() {
+                        *slot = v;
+                    }
+                }
+            },
+            |_| {},
+            None,
+        ),
+        cpal::SampleFormat::I32 => dev.build_output_stream(
+            &stream_cfg,
+            move |data: &mut [i32], _| {
+                for frame in data.chunks_mut(channels) {
+                    let s = mono.get(cursor).copied().unwrap_or(0.0);
+                    if cursor < mono.len() {
+                        cursor += 1;
+                    }
+                    let v = (s as f64 * 2_147_483_647.0).clamp(-2_147_483_648.0, 2_147_483_647.0)
+                        as i32;
+                    for slot in frame.iter_mut() {
+                        *slot = v;
+                    }
+                }
+            },
+            |_| {},
+            None,
+        ),
+        _ => return,
+    };
+
+    if let Ok(st) = stream
+        && st.play().is_ok()
+    {
+        let deadline = Instant::now() + Duration::from_millis(total_ms);
+        while !stop_flag.load(Ordering::Acquire) {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
             }
-            // 20ms silence gap between notes
-            mono.resize(mono.len() + ((rate * 0.020) as usize), 0.0);
+            thread::sleep((deadline - now).min(Duration::from_millis(15)));
         }
-        let total_ms: u64 = notes.iter().map(|(_, ms)| *ms as u64 + 20).sum::<u64>() + 80;
-        let mut cursor = 0usize;
-
-        let stream = match fmt {
-            cpal::SampleFormat::F32 => dev.build_output_stream(
-                &stream_cfg,
-                move |data: &mut [f32], _| {
-                    let ch = channels.max(1);
-                    for frame in data.chunks_mut(ch) {
-                        let s = mono.get(cursor).copied().unwrap_or(0.0);
-                        if cursor < mono.len() {
-                            cursor += 1;
-                        }
-                        for slot in frame.iter_mut() {
-                            *slot = s;
-                        }
-                    }
-                },
-                |_| {},
-                None,
-            ),
-            cpal::SampleFormat::I16 => dev.build_output_stream(
-                &stream_cfg,
-                move |data: &mut [i16], _| {
-                    let ch = channels.max(1);
-                    for frame in data.chunks_mut(ch) {
-                        let s = mono.get(cursor).copied().unwrap_or(0.0);
-                        if cursor < mono.len() {
-                            cursor += 1;
-                        }
-                        let v = (s * 32767.0).clamp(-32768.0, 32767.0) as i16;
-                        for slot in frame.iter_mut() {
-                            *slot = v;
-                        }
-                    }
-                },
-                |_| {},
-                None,
-            ),
-            _ => return,
-        };
-
-        if let Ok(st) = stream
-            && st.play().is_ok()
-        {
-            thread::sleep(Duration::from_millis(total_ms));
-        }
-    });
+    }
 }
 
-/// Dispatch a non-blocking Windows desktop balloon notification using 100% pure-Rust
-/// Win32 FFI (`Shell_NotifyIconW` in `shell32.dll` + message-only window in `user32.dll`).
-/// Zero PowerShell, zero external subprocesses, zero extra crates.
-#[cfg(target_os = "windows")]
-fn dispatch_os_notification(title: &str, body: &str) {
-    use std::sync::atomic::{AtomicU32, Ordering};
+/// Play a short synthesized chime asynchronously using `cpal`.
+pub fn play_alert_tone(tone: AlertTone, volume_pct: u32) {
+    send_worker_cmd(AlertWorkerCmd::PlayTone { tone, volume_pct });
+}
 
-    static NEXT_ICON_ID: AtomicU32 = AtomicU32::new(1);
+#[cfg(target_os = "windows")]
+mod win_notify {
+    use super::encode_wide_fixed;
+    use std::time::{Duration, Instant};
+
+    const HWND_MESSAGE: isize = -3;
+    const NIM_ADD: u32 = 0x0000_0000;
+    const NIM_MODIFY: u32 = 0x0000_0001;
+    const NIM_DELETE: u32 = 0x0000_0002;
+    const NIF_ICON: u32 = 0x0000_0002;
+    const NIF_TIP: u32 = 0x0000_0004;
+    const NIF_INFO: u32 = 0x0000_0010;
+    const NIIF_WARNING: u32 = 0x0000_0002;
+    const IDI_WARNING: *const u16 = 32515 as *const u16;
+    const TRAY_ICON_ID: u32 = 1;
 
     #[repr(C)]
     struct NotifyIconDataW {
@@ -262,89 +491,151 @@ fn dispatch_os_notification(title: &str, body: &str) {
         fn Shell_NotifyIconW(dw_message: u32, lp_data: *const NotifyIconDataW) -> i32;
     }
 
-    fn encode_wide_fixed<const N: usize>(text: &str) -> [u16; N] {
-        let mut buf = [0u16; N];
-        for (i, u) in text.encode_utf16().take(N.saturating_sub(1)).enumerate() {
-            buf[i] = u;
-        }
-        buf
+    pub(super) struct WinTrayState {
+        hwnd: isize,
+        hicon: isize,
+        icon_added: bool,
+        expires_at: Option<Instant>,
     }
 
-    let title_owned = title.replace(['\r', '\n'], " ");
-    let body_owned = body.replace(['\r', '\n'], " ");
-    let icon_id = NEXT_ICON_ID.fetch_add(1, Ordering::Relaxed);
+    impl WinTrayState {
+        pub(super) fn new() -> Self {
+            Self {
+                hwnd: 0,
+                hicon: 0,
+                icon_added: false,
+                expires_at: None,
+            }
+        }
 
-    thread::spawn(move || {
-        const HWND_MESSAGE: isize = -3;
-        const NIM_ADD: u32 = 0x0000_0000;
-        const NIM_DELETE: u32 = 0x0000_0002;
-        const NIF_ICON: u32 = 0x0000_0002;
-        const NIF_TIP: u32 = 0x0000_0004;
-        const NIF_INFO: u32 = 0x0000_0010;
-        const NIIF_WARNING: u32 = 0x0000_0002;
-        const IDI_WARNING: *const u16 = 32515 as *const u16;
+        pub(super) fn next_timeout(&self) -> Option<Duration> {
+            self.expires_at
+                .map(|exp| exp.saturating_duration_since(Instant::now()))
+        }
 
-        let class_static: [u16; 7] = [
-            b'S' as u16,
-            b'T' as u16,
-            b'A' as u16,
-            b'T' as u16,
-            b'I' as u16,
-            b'C' as u16,
-            0,
-        ];
-        let win_name: [u16; 5] = [b'A' as u16, b'U' as u16, b'R' as u16, b'A' as u16, 0];
+        fn ensure_window(&mut self) -> bool {
+            if self.hwnd != 0 {
+                return true;
+            }
+            let class_static: [u16; 7] = [
+                b'S' as u16,
+                b'T' as u16,
+                b'A' as u16,
+                b'T' as u16,
+                b'I' as u16,
+                b'C' as u16,
+                0,
+            ];
+            let win_name: [u16; 5] = [b'A' as u16, b'U' as u16, b'R' as u16, b'A' as u16, 0];
+            // SAFETY: `class_static` and `win_name` are NUL-terminated UTF-16 buffers valid for the
+            // duration of `CreateWindowExW`, and `LoadIconW(0, IDI_WARNING)` loads a system icon.
+            unsafe {
+                let hwnd = CreateWindowExW(
+                    0,
+                    class_static.as_ptr(),
+                    win_name.as_ptr(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    HWND_MESSAGE,
+                    0,
+                    0,
+                    core::ptr::null_mut(),
+                );
+                if hwnd == 0 {
+                    return false;
+                }
+                self.hwnd = hwnd;
+                self.hicon = LoadIconW(0, IDI_WARNING);
+            }
+            true
+        }
 
-        // SAFETY: `class_static` and `win_name` are NUL-terminated UTF-16 buffers valid for the
-        // duration of `CreateWindowExW`, and `nid` is a stack-allocated, fully initialized
-        // `NotifyIconDataW` whose `cb_size` matches its exact layout. The created message-only
-        // window and tray icon are cleaned up before the thread exits.
-        unsafe {
-            let hwnd = CreateWindowExW(
-                0,
-                class_static.as_ptr(),
-                win_name.as_ptr(),
-                0,
-                0,
-                0,
-                0,
-                0,
-                HWND_MESSAGE,
-                0,
-                0,
-                core::ptr::null_mut(),
-            );
-            if hwnd == 0 {
+        pub(super) fn show(&mut self, title: &str, body: &str) {
+            if !self.ensure_window() {
                 return;
             }
-            let hicon = LoadIconW(0, IDI_WARNING);
             let nid = NotifyIconDataW {
                 cb_size: core::mem::size_of::<NotifyIconDataW>() as u32,
-                h_wnd: hwnd,
-                u_id: icon_id,
+                h_wnd: self.hwnd,
+                u_id: TRAY_ICON_ID,
                 u_flags: NIF_ICON | NIF_TIP | NIF_INFO,
                 u_callback_message: 0,
-                h_icon: hicon,
+                h_icon: self.hicon,
                 sz_tip: encode_wide_fixed::<128>("A.U.R.A. Tactical Alert"),
                 dw_state: 0,
                 dw_state_mask: 0,
-                sz_info: encode_wide_fixed::<256>(&body_owned),
+                sz_info: encode_wide_fixed::<256>(body),
                 u_timeout_or_version: 6000,
-                sz_info_title: encode_wide_fixed::<64>(&title_owned),
+                sz_info_title: encode_wide_fixed::<64>(title),
                 dw_info_flags: NIIF_WARNING,
                 guid_item: [0u8; 16],
                 h_balloon_icon: 0,
             };
-            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
-            thread::sleep(Duration::from_secs(6));
-            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
-            let _ = DestroyWindow(hwnd);
+            let msg = if self.icon_added { NIM_MODIFY } else { NIM_ADD };
+            // SAFETY: `nid` is a stack-allocated, fully initialized `NotifyIconDataW` whose
+            // `cb_size` matches its layout and whose `h_wnd` is a valid message-only window.
+            let ok = unsafe { Shell_NotifyIconW(msg, &nid) };
+            if ok != 0 {
+                self.icon_added = true;
+                self.expires_at = Some(Instant::now() + Duration::from_secs(6));
+            }
         }
-    });
+
+        pub(super) fn expire_if_due(&mut self) {
+            if let Some(exp) = self.expires_at
+                && Instant::now() >= exp
+            {
+                self.remove_icon();
+            }
+        }
+
+        fn remove_icon(&mut self) {
+            if self.icon_added && self.hwnd != 0 {
+                let mut nid: NotifyIconDataW = NotifyIconDataW {
+                    cb_size: core::mem::size_of::<NotifyIconDataW>() as u32,
+                    h_wnd: self.hwnd,
+                    u_id: TRAY_ICON_ID,
+                    u_flags: 0,
+                    u_callback_message: 0,
+                    h_icon: 0,
+                    sz_tip: [0u16; 128],
+                    dw_state: 0,
+                    dw_state_mask: 0,
+                    sz_info: [0u16; 256],
+                    u_timeout_or_version: 0,
+                    sz_info_title: [0u16; 64],
+                    dw_info_flags: 0,
+                    guid_item: [0u8; 16],
+                    h_balloon_icon: 0,
+                };
+                nid.cb_size = core::mem::size_of::<NotifyIconDataW>() as u32;
+                // SAFETY: `nid` identifies the active `(h_wnd, u_id)` tray icon to delete.
+                unsafe {
+                    let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+                }
+            }
+            self.icon_added = false;
+            self.expires_at = None;
+        }
+
+        pub(super) fn cleanup(&mut self) {
+            self.remove_icon();
+            if self.hwnd != 0 {
+                // SAFETY: `self.hwnd` was created by `CreateWindowExW` and has not been destroyed.
+                unsafe {
+                    let _ = DestroyWindow(self.hwnd);
+                }
+                self.hwnd = 0;
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
-fn dispatch_os_notification(title: &str, body: &str) {
+fn show_non_windows_notification(title: &str, body: &str) {
     let sanitize = |s: &str| {
         s.replace('\\', "\\\\")
             .replace('"', "\\\"")
@@ -355,22 +646,30 @@ fn dispatch_os_notification(title: &str, body: &str) {
         sanitize(body),
         sanitize(title)
     );
-    thread::spawn(move || {
-        let _ = std::process::Command::new("osascript")
-            .arg("-e")
-            .arg(script)
-            .status();
-    });
+    let _ = std::process::Command::new("osascript")
+        .arg("-e")
+        .arg(script)
+        .status();
 }
 
 #[cfg(target_os = "linux")]
+fn show_non_windows_notification(title: &str, body: &str) {
+    let _ = std::process::Command::new("notify-send")
+        .args(["--app-name=A.U.R.A.", "--", title, body])
+        .status();
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+fn show_non_windows_notification(_title: &str, _body: &str) {}
+
+/// Dispatch a non-blocking desktop notification via the shared background alert worker.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 fn dispatch_os_notification(title: &str, body: &str) {
     let title_owned = title.replace(['\r', '\n'], " ");
     let body_owned = body.replace(['\r', '\n'], " ");
-    thread::spawn(move || {
-        let _ = std::process::Command::new("notify-send")
-            .args(["--app-name=A.U.R.A.", "--", &title_owned, &body_owned])
-            .status();
+    send_worker_cmd(AlertWorkerCmd::Notify {
+        title: title_owned,
+        body: body_owned,
     });
 }
 
@@ -399,37 +698,63 @@ pub fn read_system_clipboard_text() -> Option<String> {
         unsafe extern "system" {
             fn GlobalLock(h_mem: isize) -> *const u16;
             fn GlobalUnlock(h_mem: isize) -> i32;
+            fn GlobalSize(h_mem: isize) -> usize;
         }
 
-        // SAFETY: Win32 clipboard API calls are paired (`OpenClipboard`/`CloseClipboard` and
-        // `GlobalLock`/`GlobalUnlock`), `ptr` is checked for null, and the UTF-16 scan is capped
-        // at 4M code units before constructing the slice via `from_raw_parts`.
-        unsafe {
-            if OpenClipboard(0) == 0 {
-                return None;
+        struct ClipboardGuard;
+        impl Drop for ClipboardGuard {
+            fn drop(&mut self) {
+                // SAFETY: `ClipboardGuard` is constructed only after `OpenClipboard(0)` succeeds.
+                unsafe {
+                    let _ = CloseClipboard();
+                }
             }
-            let result = (|| {
-                let handle = GetClipboardData(CF_UNICODETEXT);
-                if handle == 0 {
-                    return None;
-                }
-                let ptr = GlobalLock(handle);
-                if ptr.is_null() {
-                    return None;
-                }
-                // Scan until NUL terminator (capped at 4M UTF-16 code units for safety)
-                let mut len = 0usize;
-                while len < 4_000_000 && *ptr.add(len) != 0 {
-                    len += 1;
-                }
-                let slice = core::slice::from_raw_parts(ptr, len);
-                let text = String::from_utf16_lossy(slice);
-                let _ = GlobalUnlock(handle);
-                Some(text)
-            })();
-            let _ = CloseClipboard();
-            result
         }
+
+        struct GlobalLockGuard {
+            handle: isize,
+        }
+        impl Drop for GlobalLockGuard {
+            fn drop(&mut self) {
+                // SAFETY: `GlobalLockGuard` is constructed only after `GlobalLock` returns non-null.
+                unsafe {
+                    let _ = GlobalUnlock(self.handle);
+                }
+            }
+        }
+
+        // SAFETY: `OpenClipboard(0)` is paired with `ClipboardGuard::drop` -> `CloseClipboard()`.
+        if unsafe { OpenClipboard(0) } == 0 {
+            return None;
+        }
+        let _clipboard_guard = ClipboardGuard;
+
+        // SAFETY: Clipboard is open; `GetClipboardData` returns 0 or a valid `HGLOBAL`.
+        let handle = unsafe { GetClipboardData(CF_UNICODETEXT) };
+        if handle == 0 {
+            return None;
+        }
+        // SAFETY: `handle` is non-zero; `GlobalSize` returns its allocated byte count (or 0).
+        let byte_size = unsafe { GlobalSize(handle) };
+        let max_u16 = (byte_size / 2).min(4_000_000);
+        if max_u16 == 0 {
+            return None;
+        }
+        // SAFETY: `handle` is valid; `GlobalLock` is paired with `GlobalLockGuard::drop`.
+        let ptr = unsafe { GlobalLock(handle) };
+        if ptr.is_null() {
+            return None;
+        }
+        let _lock_guard = GlobalLockGuard { handle };
+
+        let mut len = 0usize;
+        // SAFETY: `ptr` points to a locked global buffer of at least `byte_size` bytes (`>= max_u16` UTF-16 units).
+        while len < max_u16 && unsafe { *ptr.add(len) } != 0 {
+            len += 1;
+        }
+        // SAFETY: `ptr` is non-null, `u16`-aligned, and `len <= max_u16` is strictly within bounds.
+        let slice = unsafe { core::slice::from_raw_parts(ptr, len) };
+        Some(String::from_utf16_lossy(slice))
     }
     #[cfg(target_os = "macos")]
     {
@@ -529,7 +854,7 @@ mod macos_ptt {
 
 #[cfg(target_os = "linux")]
 mod linux_ptt {
-    use core::ffi::{c_char, c_int, c_ulong, c_void};
+    use core::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
     use std::sync::{Mutex, OnceLock};
 
     const RTLD_LAZY: c_int = 1;
@@ -542,78 +867,171 @@ mod linux_ptt {
     type XOpenDisplayFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
     type XKeysymToKeycodeFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> u8;
     type XQueryKeymapFn = unsafe extern "C" fn(*mut c_void, *mut u8) -> c_int;
+    type XDefaultRootWindowFn = unsafe extern "C" fn(*mut c_void) -> c_ulong;
+    type XQueryPointerFn = unsafe extern "C" fn(
+        *mut c_void,
+        c_ulong,
+        *mut c_ulong,
+        *mut c_ulong,
+        *mut c_int,
+        *mut c_int,
+        *mut c_int,
+        *mut c_int,
+        *mut c_uint,
+    ) -> c_int;
+
+    #[derive(Clone, Copy)]
+    struct X11Syms {
+        open_display: XOpenDisplayFn,
+        keysym_to_keycode: XKeysymToKeycodeFn,
+        query_keymap: XQueryKeymapFn,
+        default_root_window: Option<XDefaultRootWindowFn>,
+        query_pointer: Option<XQueryPointerFn>,
+    }
 
     struct X11Api {
         display: *mut c_void,
-        keysym_to_keycode: XKeysymToKeycodeFn,
-        query_keymap: XQueryKeymapFn,
+        syms: X11Syms,
+        cached_keycodes: [Option<u8>; 5],
     }
 
     // SAFETY: Access to `X11Api` is serialized behind a `Mutex`.
     unsafe impl Send for X11Api {}
 
-    fn x11_api() -> &'static Mutex<Option<X11Api>> {
-        static API: OnceLock<Mutex<Option<X11Api>>> = OnceLock::new();
-        API.get_or_init(|| {
-            // SAFETY: `dlopen`/`dlsym` are called with static NUL-terminated C strings, every
-            // returned pointer is null-checked before `transmute` to its exact X11 C signature,
-            // and `open_display(NULL)` is checked for null before storing in `X11Api`.
-            let api = unsafe {
+    fn x11_syms() -> Option<&'static X11Syms> {
+        static SYMS: OnceLock<Option<X11Syms>> = OnceLock::new();
+        SYMS.get_or_init(|| {
+            // SAFETY: `dlopen`/`dlsym` are called with static NUL-terminated C strings, and every
+            // returned pointer is null-checked before `transmute` to its exact X11 C signature.
+            unsafe {
                 let handle = dlopen(c"libX11.so.6".as_ptr(), RTLD_LAZY);
                 if handle.is_null() {
-                    None
-                } else {
-                    let open_sym = dlsym(handle, c"XOpenDisplay".as_ptr());
-                    let k2k_sym = dlsym(handle, c"XKeysymToKeycode".as_ptr());
-                    let qkm_sym = dlsym(handle, c"XQueryKeymap".as_ptr());
-                    if open_sym.is_null() || k2k_sym.is_null() || qkm_sym.is_null() {
+                    return None;
+                }
+                let open_sym = dlsym(handle, c"XOpenDisplay".as_ptr());
+                let k2k_sym = dlsym(handle, c"XKeysymToKeycode".as_ptr());
+                let qkm_sym = dlsym(handle, c"XQueryKeymap".as_ptr());
+                if open_sym.is_null() || k2k_sym.is_null() || qkm_sym.is_null() {
+                    return None;
+                }
+                let root_sym = dlsym(handle, c"XDefaultRootWindow".as_ptr());
+                let ptr_sym = dlsym(handle, c"XQueryPointer".as_ptr());
+                Some(X11Syms {
+                    open_display: core::mem::transmute(open_sym),
+                    keysym_to_keycode: core::mem::transmute(k2k_sym),
+                    query_keymap: core::mem::transmute(qkm_sym),
+                    default_root_window: if root_sym.is_null() {
                         None
                     } else {
-                        let open_display: XOpenDisplayFn = core::mem::transmute(open_sym);
-                        let keysym_to_keycode: XKeysymToKeycodeFn = core::mem::transmute(k2k_sym);
-                        let query_keymap: XQueryKeymapFn = core::mem::transmute(qkm_sym);
-                        let display = open_display(core::ptr::null());
-                        if display.is_null() {
-                            None
-                        } else {
-                            Some(X11Api {
-                                display,
-                                keysym_to_keycode,
-                                query_keymap,
-                            })
-                        }
-                    }
-                }
-            };
-            Mutex::new(api)
+                        Some(core::mem::transmute(root_sym))
+                    },
+                    query_pointer: if ptr_sym.is_null() {
+                        None
+                    } else {
+                        Some(core::mem::transmute(ptr_sym))
+                    },
+                })
+            }
         })
+        .as_ref()
     }
 
+    static API_STATE: Mutex<Option<X11Api>> = Mutex::new(None);
+
     pub fn is_key_pressed(key_name: &str) -> bool {
-        let keysym: c_ulong = match key_name {
-            "RightCtrl" => 0xFFE4, // XK_Control_R
-            "LeftAlt" => 0xFFE9,   // XK_Alt_L
-            "CapsLock" => 0xFFE5,  // XK_Caps_Lock
-            "V" => 0x0076,         // XK_v
-            "F13" => 0xFFCA,       // XK_F13
-            _ => return false,
+        let key_slot: Option<(usize, c_ulong)> = match key_name {
+            "RightCtrl" => Some((0, 0xFFE4)), // XK_Control_R
+            "LeftAlt" => Some((1, 0xFFE9)),   // XK_Alt_L
+            "CapsLock" => Some((2, 0xFFE5)),  // XK_Caps_Lock
+            "V" => Some((3, 0x0076)),         // XK_v
+            "F13" => Some((4, 0xFFCA)),       // XK_F13
+            _ => None,
         };
-        let Ok(guard) = x11_api().lock() else {
+        let mouse_mask: Option<c_uint> = match key_name {
+            "Mouse4 (XButton1)" => Some(1 << 11), // Button4Mask
+            "Mouse5 (XButton2)" => Some(1 << 12), // Button5Mask
+            _ => None,
+        };
+        if key_slot.is_none() && mouse_mask.is_none() {
+            return false;
+        }
+
+        let Ok(mut guard) = API_STATE.lock() else {
             return false;
         };
-        let Some(ref api) = *guard else {
-            return false;
-        };
-        // SAFETY: `api.display` is a valid X11 `Display*` serialized by the `Mutex` guard,
-        // and `keymap` is a 32-byte stack buffer matching `XQueryKeymap`'s fixed `[c_char; 32]`
-        // output contract.
-        unsafe {
-            let kc = (api.keysym_to_keycode)(api.display, keysym);
-            if kc == 0 {
+        if guard.is_none() {
+            let Some(&syms) = x11_syms() else {
+                return false;
+            };
+            // SAFETY: `syms.open_display` is a validated X11 function pointer and null is checked.
+            let display = unsafe { (syms.open_display)(core::ptr::null()) };
+            if display.is_null() {
                 return false;
             }
+            *guard = Some(X11Api {
+                display,
+                syms,
+                cached_keycodes: [None; 5],
+            });
+        }
+        let Some(ref mut api) = *guard else {
+            return false;
+        };
+
+        if let Some(mask_bit) = mouse_mask {
+            let (Some(get_root), Some(query_ptr)) =
+                (api.syms.default_root_window, api.syms.query_pointer)
+            else {
+                return false;
+            };
+            // SAFETY: `api.display` is a valid X11 `Display*` serialized by `API_STATE` mutex,
+            // and all out-pointers point to valid initialized stack variables.
+            unsafe {
+                let root = get_root(api.display);
+                let mut root_ret: c_ulong = 0;
+                let mut child_ret: c_ulong = 0;
+                let mut rx: c_int = 0;
+                let mut ry: c_int = 0;
+                let mut wx: c_int = 0;
+                let mut wy: c_int = 0;
+                let mut mask: c_uint = 0;
+                let ok = query_ptr(
+                    api.display,
+                    root,
+                    &mut root_ret,
+                    &mut child_ret,
+                    &mut rx,
+                    &mut ry,
+                    &mut wx,
+                    &mut wy,
+                    &mut mask,
+                );
+                return ok != 0 && (mask & mask_bit) != 0;
+            }
+        }
+
+        let Some((slot, keysym)) = key_slot else {
+            return false;
+        };
+        let kc = match api.cached_keycodes[slot] {
+            Some(cached) => cached,
+            None => {
+                // SAFETY: `api.display` is a valid X11 `Display*` serialized by the `Mutex`.
+                let fetched = unsafe { (api.syms.keysym_to_keycode)(api.display, keysym) };
+                if fetched != 0 {
+                    api.cached_keycodes[slot] = Some(fetched);
+                }
+                fetched
+            }
+        };
+        if kc == 0 {
+            return false;
+        }
+        // SAFETY: `api.display` is a valid X11 `Display*` serialized by the `Mutex` guard,
+        // and `keymap` is a 32-byte stack buffer matching `XQueryKeymap`'s `[c_char; 32]` contract.
+        unsafe {
             let mut keymap = [0u8; 32];
-            (api.query_keymap)(api.display, keymap.as_mut_ptr());
+            (api.syms.query_keymap)(api.display, keymap.as_mut_ptr());
             let byte_idx = (kc as usize) / 8;
             let bit_mask = 1u8 << ((kc as usize) % 8);
             byte_idx < 32 && (keymap[byte_idx] & bit_mask) != 0

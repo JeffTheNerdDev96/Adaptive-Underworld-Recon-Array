@@ -14,10 +14,38 @@
 
 //! Friendly vs. hostile fleet composition parser, role breakdown, doctrine/tank detection, and primary-calling priority engine.
 
-use crate::core::eve_data::eve_data;
+use crate::core::eve_data::{ShipInfo, ships_data};
+use crate::core::fast_hash::FxHashMap;
 use regex::Regex;
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 use std::sync::OnceLock;
+
+const MAX_FLEET_COMP_INPUT_BYTES: usize = 2 * 1024 * 1024;
+
+#[inline]
+fn cap_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(n.len())
+        .any(|w| w.eq_ignore_ascii_case(n))
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct FleetBreakdown {
@@ -49,50 +77,62 @@ pub struct MatchupAssessment {
 }
 
 struct CompRegexes {
-    col_split: Regex,
-    seg_split: Regex,
     chat_prefix: Regex,
 }
 
 fn comp_re() -> &'static CompRegexes {
     static RE: OnceLock<CompRegexes> = OnceLock::new();
     RE.get_or_init(|| CompRegexes {
-        col_split: Regex::new(r"\t+|\s{2,}").expect("valid static regex"),
-        seg_split: Regex::new(r"[,;|]+").expect("valid static regex"),
         chat_prefix: Regex::new(r"^\[\s*[\d.\s:]+\s*\]\s*[^>]+>\s*").expect("valid static regex"),
     })
 }
 
+#[inline]
+fn ends_with_ascii_ci(s: &str, suffix: &str) -> bool {
+    let sb = s.as_bytes();
+    let pb = suffix.as_bytes();
+    sb.len() >= pb.len() && sb[sb.len() - pb.len()..].eq_ignore_ascii_case(pb)
+}
+
+#[inline]
 fn is_distance_cell(cell: &str) -> bool {
-    let low = cell.trim().to_ascii_lowercase();
-    low == "-"
-        || low.ends_with(" km")
-        || low.ends_with("km")
-        || low.ends_with(" m")
-        || low.ends_with("m3")
-        || low.ends_with(" au")
-        || low.ends_with("au")
+    let t = cell.trim();
+    t == "-"
+        || ends_with_ascii_ci(t, "km")
+        || ends_with_ascii_ci(t, " m")
+        || ends_with_ascii_ci(t, "m3")
+        || ends_with_ascii_ci(t, "au")
+}
+
+#[inline]
+fn is_wreck_or_capsule(cell: &str) -> bool {
+    let t = cell.trim();
+    t.eq_ignore_ascii_case("capsule") || contains_ascii_ci(t, "wreck")
 }
 
 /// Greedy left-to-right longest-hull scanner for free-text lines (`8 Muninn`,
 /// `4 Cerberus, 4 Scimitar`, `[ 19:15:23 ] Scout > +3 Muninn Cerberus holding gate`).
-fn consume_ships(segment: &str, counts: &mut HashMap<String, usize>) -> usize {
-    let data = eve_data();
-    let tokens: Vec<String> = segment
-        .split_whitespace()
-        .map(|t| {
-            t.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '+')
-                .to_string()
-        })
-        .filter(|t| !t.is_empty())
-        .collect();
+fn consume_ships<'a>(
+    segment: &'a str,
+    tokens: &mut Vec<&'a str>,
+    counts: &mut FxHashMap<&'static str, (usize, &'static ShipInfo)>,
+) -> usize {
+    let ships = ships_data();
+    tokens.clear();
+    for raw in segment.split_whitespace() {
+        let tok = raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '+');
+        if !tok.is_empty() {
+            tokens.push(tok);
+        }
+    }
 
+    let mut stack_buf = [0u8; 128];
     let mut matched_total = 0usize;
     let mut i = 0usize;
     let mut pending_qty: Option<usize> = None;
 
     while i < tokens.len() {
-        let tok = &tokens[i];
+        let tok = tokens[i];
         // Leading quantity token: `+3`, `8`, `5x`, `x5`
         if let Some(q) = parse_qty_token(tok) {
             pending_qty = Some(q);
@@ -105,18 +145,46 @@ fn consume_ships(segment: &str, counts: &mut HashMap<String, usize>) -> usize {
             if i + n > tokens.len() {
                 continue;
             }
-            let phrase = tokens[i..i + n].join(" ");
-            if let Some((canon, _)) = data.lookup_ship(&phrase) {
+            let found = if n == 1 {
+                ships.lookup_ship(tokens[i])
+            } else {
+                let slice = &tokens[i..i + n];
+                let total_len: usize = slice.iter().map(|s| s.len()).sum::<usize>() + (n - 1);
+                if total_len <= stack_buf.len() {
+                    let mut pos = 0usize;
+                    for (k, part) in slice.iter().enumerate() {
+                        if k > 0 {
+                            stack_buf[pos] = b' ';
+                            pos += 1;
+                        }
+                        let b = part.as_bytes();
+                        stack_buf[pos..pos + b.len()].copy_from_slice(b);
+                        pos += b.len();
+                    }
+                    std::str::from_utf8(&stack_buf[..pos])
+                        .ok()
+                        .and_then(|phrase| ships.lookup_ship(phrase))
+                } else {
+                    let phrase = slice.join(" ");
+                    ships.lookup_ship(&phrase)
+                }
+            };
+
+            if let Some((canon, info)) = found {
                 let mut qty = pending_qty.take().unwrap_or(1);
                 // Check trailing `xN` token immediately after ship name
                 if i + n < tokens.len()
-                    && let Some(tq) = parse_trailing_x_token(&tokens[i + n])
+                    && let Some(tq) = parse_trailing_x_token(tokens[i + n])
                 {
                     qty = tq;
                     i += 1;
                 }
-                *counts.entry(canon.to_string()).or_insert(0) += qty;
-                matched_total += qty;
+                if let Some((cnt, _)) = counts.get_mut(canon) {
+                    *cnt = cnt.saturating_add(qty);
+                } else {
+                    counts.insert(canon, (qty, info));
+                }
+                matched_total = matched_total.saturating_add(qty);
                 i += n;
                 hit = true;
                 break;
@@ -148,7 +216,7 @@ fn parse_qty_token(tok: &str) -> Option<usize> {
         let n = rest.parse::<usize>().ok()?;
         return (1..=500).contains(&n).then_some(n);
     }
-    if t.chars().all(|c| c.is_ascii_digit()) {
+    if t.bytes().all(|b| b.is_ascii_digit()) {
         let n = t.parse::<usize>().ok()?;
         // Guard `< 200` against EVE type IDs
         return (1..200).contains(&n).then_some(n);
@@ -169,13 +237,56 @@ fn parse_trailing_x_token(tok: &str) -> Option<usize> {
     None
 }
 
+/// Match a tab-delimited row (`type_id \t name \t ship_type \t distance` or 2-col `name \t ship_type`).
+/// When Col 2 exists, lookup is locked authoritatively to Col 2 so pilot-editable Col 1 never
+/// matches when Col 2 is a Wreck, Capsule, or non-ship object.
+fn match_tab_row(cols: &[&str]) -> Option<(&'static str, &'static ShipInfo)> {
+    let ships = ships_data();
+    if let Some(&c2) = cols.get(2) {
+        if c2.is_empty()
+            || is_distance_cell(c2)
+            || is_wreck_or_capsule(c2)
+            || c2.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        return ships.lookup_ship(c2);
+    }
+
+    // 2-column tab row: check Col 1 first; if Col 1 is Wreck/Capsule do not fall back to Col 0.
+    let c1 = cols.get(1).copied().unwrap_or("");
+    if is_wreck_or_capsule(c1) {
+        return None;
+    }
+    if !c1.is_empty()
+        && !is_distance_cell(c1)
+        && !c1.bytes().all(|b| b.is_ascii_digit())
+        && let Some(hit) = ships.lookup_ship(c1)
+    {
+        return Some(hit);
+    }
+    let c0 = cols.first().copied().unwrap_or("");
+    if !c0.is_empty()
+        && !is_distance_cell(c0)
+        && !is_wreck_or_capsule(c0)
+        && !c0.bytes().all(|b| b.is_ascii_digit())
+    {
+        return ships.lookup_ship(c0);
+    }
+    None
+}
+
 /// Columnar Overview / Fleet Window / D-Scan / Free-Text ship counter.
 /// Returns `(ship_counts, unmatched_lines)`.
-fn extract_fleet_ship_counts(raw_text: &str) -> (HashMap<String, usize>, usize) {
-    let data = eve_data();
+fn extract_fleet_ship_counts(
+    raw_text: &str,
+) -> (FxHashMap<&'static str, (usize, &'static ShipInfo)>, usize) {
+    let raw_text = cap_utf8(raw_text, MAX_FLEET_COMP_INPUT_BYTES);
     let rx = comp_re();
-    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut counts: FxHashMap<&'static str, (usize, &'static ShipInfo)> = FxHashMap::default();
     let mut unmatched_lines = 0usize;
+    let mut cols: Vec<&str> = Vec::with_capacity(8);
+    let mut tokens: Vec<&str> = Vec::with_capacity(16);
 
     for line in raw_text.lines() {
         let trimmed = line.trim();
@@ -183,50 +294,94 @@ fn extract_fleet_ship_counts(raw_text: &str) -> (HashMap<String, usize>, usize) 
             continue;
         }
 
-        // 1. Tab or multi-space columnar rows (EVE Overview / Fleet Window / D-Scan)
-        let cols: Vec<&str> = rx.col_split.split(trimmed).map(|s| s.trim()).collect();
-        if cols.len() >= 2 && trimmed.contains('\t') {
-            let mut matched = None;
-            if let Some(c2) = cols.get(2)
-                && !is_distance_cell(c2)
-                && let Some((canon, _)) = data.lookup_ship(c2)
-            {
-                matched = Some(canon);
-            }
-            if matched.is_none() {
-                for col in cols.iter().rev() {
-                    if col.is_empty()
-                        || is_distance_cell(col)
-                        || col.chars().all(|c| c.is_ascii_digit())
-                    {
-                        continue;
+        // 1. Tab-delimited columnar rows (EVE Overview / Fleet Window / D-Scan)
+        if trimmed.contains('\t') {
+            cols.clear();
+            cols.extend(trimmed.split('\t').map(str::trim));
+            if cols.len() >= 2 {
+                if let Some((canon, info)) = match_tab_row(&cols) {
+                    if let Some((cnt, _)) = counts.get_mut(canon) {
+                        *cnt = cnt.saturating_add(1);
+                    } else {
+                        counts.insert(canon, (1, info));
                     }
-                    if let Some((canon, _)) = data.lookup_ship(col) {
-                        matched = Some(canon);
-                        break;
-                    }
+                } else {
+                    unmatched_lines = unmatched_lines.saturating_add(1);
                 }
+                continue;
             }
-            if let Some(canon) = matched {
-                *counts.entry(canon.to_string()).or_insert(0) += 1;
-            } else {
-                unmatched_lines += 1;
-            }
-            continue;
         }
 
         // 2. Free-text / comma-separated / chat intel lines
-        let stripped = rx.chat_prefix.replace(trimmed, "");
+        let stripped = if trimmed.starts_with('[')
+            && let Some(m) = rx.chat_prefix.find(trimmed)
+        {
+            &trimmed[m.end()..]
+        } else {
+            trimmed
+        };
         let mut line_hits = 0usize;
-        for seg in rx.seg_split.split(&stripped) {
-            line_hits += consume_ships(seg.trim(), &mut counts);
+        for seg in stripped.split([',', ';', '|']) {
+            let s = seg.trim();
+            if !s.is_empty() {
+                line_hits = line_hits.saturating_add(consume_ships(s, &mut tokens, &mut counts));
+            }
         }
         if line_hits == 0 {
-            unmatched_lines += 1;
+            unmatched_lines = unmatched_lines.saturating_add(1);
         }
     }
 
     (counts, unmatched_lines)
+}
+
+#[derive(Debug, Clone)]
+pub struct PreformattedRoleRow {
+    pub role: &'static str,
+    pub friendly_count: usize,
+    pub hostile_count: usize,
+    pub friendly_cell: String,
+    pub hostile_cell: String,
+    pub delta: isize,
+}
+
+pub const FLEET_ROLE_ORDER: [&str; 8] = [
+    "Mainline DPS",
+    "Logistics",
+    "Strategic Cruisers (T3C)",
+    "Interdictors / Tackle",
+    "T2 Recons / EWAR",
+    "Covert Ops / Bombers",
+    "Capitals / Supers",
+    "Support / Other",
+];
+
+/// Pre-format all 8 role summary rows for `CompositionTabState` once per assessment change.
+pub fn preformat_matchup_role_rows(assessment: &MatchupAssessment) -> Vec<PreformattedRoleRow> {
+    let f = &assessment.friendly;
+    let h = &assessment.hostile;
+    let counts = [
+        (f.mainline_dps, h.mainline_dps),
+        (f.logistics, h.logistics),
+        (f.strategic_cruisers, h.strategic_cruisers),
+        (f.tackle_dictors, h.tackle_dictors),
+        (f.recons_ewar, h.recons_ewar),
+        (f.covert_ops, h.covert_ops),
+        (f.capitals, h.capitals),
+        (f.support_other, h.support_other),
+    ];
+    FLEET_ROLE_ORDER
+        .iter()
+        .zip(counts)
+        .map(|(&role, (fc, hc))| PreformattedRoleRow {
+            role,
+            friendly_count: fc,
+            hostile_count: hc,
+            friendly_cell: format_role_cell(fc, f.role_hulls.get(role)),
+            hostile_cell: format_role_cell(hc, h.role_hulls.get(role)),
+            delta: fc as isize - hc as isize,
+        })
+        .collect()
 }
 
 /// Format a per-role cell showing top 3 hulls plus `", +N more"` overflow indicator.
@@ -240,16 +395,19 @@ pub fn format_role_cell(total: usize, hulls: Option<&BTreeMap<String, usize>>) -
     let mut items: Vec<(&String, &usize)> = map.iter().collect();
     items.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
     let overflow = items.len().saturating_sub(3);
-    let summary: Vec<String> = items
-        .into_iter()
-        .take(3)
-        .map(|(name, qty)| format!("{}x {}", qty, name))
-        .collect();
-    if overflow > 0 {
-        format!("{} ({}, +{} more)", total, summary.join(", "), overflow)
-    } else {
-        format!("{} ({})", total, summary.join(", "))
+    let mut out = format!("{} (", total);
+    for (idx, (name, qty)) in items.into_iter().take(3).enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "{}x {}", qty, name);
     }
+    if overflow > 0 {
+        let _ = write!(out, ", +{} more)", overflow);
+    } else {
+        out.push(')');
+    }
+    out
 }
 
 fn top_hulls_list(hulls: Option<&BTreeMap<String, usize>>, limit: usize) -> String {
@@ -258,18 +416,22 @@ fn top_hulls_list(hulls: Option<&BTreeMap<String, usize>>, limit: usize) -> Stri
     };
     let mut items: Vec<(&String, &usize)> = map.iter().collect();
     items.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
-    items
-        .into_iter()
-        .take(limit)
-        .map(|(n, q)| format!("{}x {}", q, n))
-        .collect::<Vec<_>>()
-        .join(", ")
+    let mut out = String::new();
+    for (idx, (n, q)) in items.into_iter().take(limit).enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "{}x {}", q, n);
+    }
+    out
 }
 
 pub fn classify_fleet(raw_text: &str) -> FleetBreakdown {
     let (ship_counts, unmatched_lines) = extract_fleet_ship_counts(raw_text);
-    let data = eve_data();
-    let total_ships: usize = ship_counts.values().sum();
+    let mut total_ships = 0usize;
+    for &(qty, _) in ship_counts.values() {
+        total_ships = total_ships.saturating_add(qty);
+    }
     let mut fb = FleetBreakdown {
         total_ships,
         unmatched_lines,
@@ -278,106 +440,101 @@ pub fn classify_fleet(raw_text: &str) -> FleetBreakdown {
 
     let mut shield_weight = 0usize;
     let mut armor_weight = 0usize;
-    let mut top_mainline: Option<(String, usize)> = None;
+    let mut top_mainline: Option<(&'static str, usize)> = None;
 
-    for (ship_name, qty) in ship_counts {
-        fb.by_hull.insert(ship_name.clone(), qty);
-        let Some((_, info)) = data.lookup_ship(&ship_name) else {
-            fb.support_other += qty;
-            *fb.role_hulls
-                .entry("Support / Other".into())
-                .or_default()
-                .entry(ship_name)
-                .or_insert(0) += qty;
-            continue;
-        };
-        let cls = info.ship_class.to_lowercase();
-        let role = info.role.to_lowercase();
-        let threat = info.threat.to_lowercase();
-        let tank = info.tank.to_lowercase();
+    for (canon, (qty, info)) in ship_counts {
+        fb.by_hull.insert(canon.to_string(), qty);
+        let cls = info.ship_class.as_str();
+        let role = info.role.as_str();
+        let threat = info.threat.as_str();
+        let tank = info.tank.as_str();
 
-        if tank.contains("shield") {
-            shield_weight += qty;
-        } else if tank.contains("armor") {
-            armor_weight += qty;
+        if contains_ascii_ci(tank, "shield") {
+            shield_weight = shield_weight.saturating_add(qty);
+        } else if contains_ascii_ci(tank, "armor") {
+            armor_weight = armor_weight.saturating_add(qty);
         }
 
         // Force Auxiliary counts in BOTH Capitals and Logistics (capital logi backbone)
-        let bucket = if cls.contains("force auxiliary") {
-            fb.capitals += qty;
-            fb.logistics += qty;
-            *fb.role_hulls
+        let bucket = if contains_ascii_ci(cls, "force auxiliary") {
+            fb.capitals = fb.capitals.saturating_add(qty);
+            fb.logistics = fb.logistics.saturating_add(qty);
+            let logi_entry = fb
+                .role_hulls
                 .entry("Logistics".to_string())
                 .or_default()
-                .entry(ship_name.clone())
-                .or_insert(0) += qty;
+                .entry(canon.to_string())
+                .or_insert(0);
+            *logi_entry = logi_entry.saturating_add(qty);
             "Capitals / Supers"
-        } else if cls.contains("titan")
-            || cls.contains("supercarrier")
-            || cls.contains("dreadnought")
-            || cls.contains("carrier")
+        } else if contains_ascii_ci(cls, "titan")
+            || contains_ascii_ci(cls, "supercarrier")
+            || contains_ascii_ci(cls, "dreadnought")
+            || contains_ascii_ci(cls, "carrier")
         {
-            fb.capitals += qty;
+            fb.capitals = fb.capitals.saturating_add(qty);
             "Capitals / Supers"
-        } else if cls.contains("logistics")
-            || threat.contains("logi")
-            || role.contains("logistics")
-            || role.contains("remote repair")
-            || role.contains("remote rep")
+        } else if contains_ascii_ci(cls, "logistics")
+            || contains_ascii_ci(threat, "logi")
+            || contains_ascii_ci(role, "logistics")
+            || contains_ascii_ci(role, "remote repair")
+            || contains_ascii_ci(role, "remote rep")
         {
-            fb.logistics += qty;
+            fb.logistics = fb.logistics.saturating_add(qty);
             "Logistics"
-        } else if cls.contains("interdictor")
-            || cls.contains("heavy interdiction")
-            || cls.contains("interceptor")
-            || threat.contains("bubble")
+        } else if contains_ascii_ci(cls, "interdictor")
+            || contains_ascii_ci(cls, "heavy interdiction")
+            || contains_ascii_ci(cls, "interceptor")
+            || contains_ascii_ci(threat, "bubble")
         {
-            fb.tackle_dictors += qty;
+            fb.tackle_dictors = fb.tackle_dictors.saturating_add(qty);
             "Interdictors / Tackle"
-        } else if cls.contains("strategic cruiser") {
-            fb.strategic_cruisers += qty;
-            if top_mainline.as_ref().is_none_or(|(_, q)| qty > *q) {
-                top_mainline = Some((ship_name.clone(), qty));
+        } else if contains_ascii_ci(cls, "strategic cruiser") {
+            fb.strategic_cruisers = fb.strategic_cruisers.saturating_add(qty);
+            if top_mainline.is_none_or(|(_, q)| qty > q) {
+                top_mainline = Some((canon, qty));
             }
             "Strategic Cruisers (T3C)"
-        } else if cls.contains("recon")
-            || cls.contains("electronic attack")
-            || threat.contains("ecm")
-            || role.contains("ewar")
+        } else if contains_ascii_ci(cls, "recon")
+            || contains_ascii_ci(cls, "electronic attack")
+            || contains_ascii_ci(threat, "ecm")
+            || contains_ascii_ci(role, "ewar")
         {
-            fb.recons_ewar += qty;
+            fb.recons_ewar = fb.recons_ewar.saturating_add(qty);
             "T2 Recons / EWAR"
-        } else if cls.contains("covert")
-            || cls.contains("stealth bomber")
-            || cls.contains("blockade runner")
-            || threat.contains("covert")
+        } else if contains_ascii_ci(cls, "covert")
+            || contains_ascii_ci(cls, "stealth bomber")
+            || contains_ascii_ci(cls, "blockade runner")
+            || contains_ascii_ci(threat, "covert")
         {
-            fb.covert_ops += qty;
+            fb.covert_ops = fb.covert_ops.saturating_add(qty);
             "Covert Ops / Bombers"
-        } else if cls.contains("battleship")
-            || cls.contains("marauder")
-            || cls.contains("battlecruiser")
-            || cls.contains("command ship")
-            || cls.contains("cruiser")
-            || cls.contains("destroyer")
-            || cls.contains("assault frigate")
-            || cls.contains("frigate")
+        } else if contains_ascii_ci(cls, "battleship")
+            || contains_ascii_ci(cls, "marauder")
+            || contains_ascii_ci(cls, "battlecruiser")
+            || contains_ascii_ci(cls, "command ship")
+            || contains_ascii_ci(cls, "cruiser")
+            || contains_ascii_ci(cls, "destroyer")
+            || contains_ascii_ci(cls, "assault frigate")
+            || contains_ascii_ci(cls, "frigate")
         {
-            fb.mainline_dps += qty;
-            if top_mainline.as_ref().is_none_or(|(_, q)| qty > *q) {
-                top_mainline = Some((ship_name.clone(), qty));
+            fb.mainline_dps = fb.mainline_dps.saturating_add(qty);
+            if top_mainline.is_none_or(|(_, q)| qty > q) {
+                top_mainline = Some((canon, qty));
             }
             "Mainline DPS"
         } else {
-            fb.support_other += qty;
+            fb.support_other = fb.support_other.saturating_add(qty);
             "Support / Other"
         };
 
-        *fb.role_hulls
+        let bucket_entry = fb
+            .role_hulls
             .entry(bucket.to_string())
             .or_default()
-            .entry(ship_name)
-            .or_insert(0) += qty;
+            .entry(canon.to_string())
+            .or_insert(0);
+        *bucket_entry = bucket_entry.saturating_add(qty);
     }
 
     fb.dominant_tank = if shield_weight > armor_weight && shield_weight > 0 {
@@ -413,8 +570,12 @@ pub fn evaluate_matchup(friendly_text: &str, hostile_text: &str) -> MatchupAsses
     let mut notes = Vec::new();
     let mut primary_order = Vec::new();
 
-    let f_dps_pool = friendly.mainline_dps + friendly.strategic_cruisers;
-    let h_dps_pool = hostile.mainline_dps + hostile.strategic_cruisers;
+    let f_dps_pool = friendly
+        .mainline_dps
+        .saturating_add(friendly.strategic_cruisers);
+    let h_dps_pool = hostile
+        .mainline_dps
+        .saturating_add(hostile.strategic_cruisers);
     let logi_to_dps_summary = format!(
         "Logi-to-DPS (incl. T3C): Friendly {}:{} vs Hostile {}:{}",
         friendly.logistics, f_dps_pool, hostile.logistics, h_dps_pool
@@ -492,24 +653,30 @@ pub fn evaluate_matchup(friendly_text: &str, hostile_text: &str) -> MatchupAsses
 
     // Numbers comparison
     if hostile.total_ships > 0 {
-        let ratio = friendly.total_ships as f64 / hostile.total_ships as f64;
-        if ratio >= 1.35 {
+        if friendly.total_ships == 0 {
             notes.push(format!(
-                "Numbers Advantage: Friendly outnumbers hostile {:.2}:1 ({} vs {}).",
-                ratio, friendly.total_ships, hostile.total_ships
-            ));
-        } else if ratio <= 0.70 {
-            notes.push(format!(
-                "Outnumbered: Hostile outnumbers friendly {:.2}:1 ({} vs {}). Avoid brawling on zero.",
-                1.0 / ratio.max(0.01),
-                hostile.total_ships,
-                friendly.total_ships
+                "No friendly fleet entered — {} hostile hull(s) spotted.",
+                hostile.total_ships
             ));
         } else {
-            notes.push(format!(
-                "Even Numbers: {} friendly vs {} hostile — execution and logi positioning decide.",
-                friendly.total_ships, hostile.total_ships
-            ));
+            let ratio = friendly.total_ships as f64 / hostile.total_ships as f64;
+            if ratio >= 1.35 {
+                notes.push(format!(
+                    "Numbers Advantage: Friendly outnumbers hostile {:.2}:1 ({} vs {}).",
+                    ratio, friendly.total_ships, hostile.total_ships
+                ));
+            } else if ratio <= 0.70 {
+                let hostile_ratio = hostile.total_ships as f64 / friendly.total_ships as f64;
+                notes.push(format!(
+                    "Outnumbered: Hostile outnumbers friendly {:.2}:1 ({} vs {}). Avoid brawling on zero.",
+                    hostile_ratio, hostile.total_ships, friendly.total_ships
+                ));
+            } else {
+                notes.push(format!(
+                    "Even Numbers: {} friendly vs {} hostile — execution and logi positioning decide.",
+                    friendly.total_ships, hostile.total_ships
+                ));
+            }
         }
     }
 

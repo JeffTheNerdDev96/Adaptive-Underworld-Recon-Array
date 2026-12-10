@@ -9,7 +9,7 @@
 
 //! Typed cross-subsystem event bus (`AppEvent` / `EventBus`) built on `crossbeam-channel`.
 
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 
 #[derive(Debug, Clone)]
 pub enum AppEvent {
@@ -55,7 +55,6 @@ pub enum AppEvent {
     StatusMessage(String),
 }
 
-#[derive(Clone)]
 pub struct EventBus {
     tx: Sender<AppEvent>,
     rx: Receiver<AppEvent>,
@@ -69,19 +68,25 @@ impl Default for EventBus {
 
 impl EventBus {
     pub fn new() -> Self {
-        let (tx, rx) = unbounded();
+        let (tx, rx) = bounded(1024);
         Self { tx, rx }
     }
 
     pub fn publish(&self, event: AppEvent) {
-        let _ = self.tx.send(event);
+        if let Err(TrySendError::Full(_)) = self.tx.try_send(event) {
+            eprintln!("[AURA] EventBus overflow (capacity 1024): dropping event");
+        }
+    }
+
+    pub fn drain_into(&self, out: &mut Vec<AppEvent>) {
+        while let Ok(ev) = self.rx.try_recv() {
+            out.push(ev);
+        }
     }
 
     pub fn drain(&self) -> Vec<AppEvent> {
         let mut events = Vec::new();
-        while let Ok(ev) = self.rx.try_recv() {
-            events.push(ev);
-        }
+        self.drain_into(&mut events);
         events
     }
 }

@@ -13,7 +13,7 @@ Lead Architect & Maintainer: **JeffTheNerdDev96**
 A.U.R.A. source code is licensed under the **[GNU Affero General Public License Version 3 (AGPL-3.0)](LICENSE)**. Specific bundled assets and dependencies are governed by their respective independent licenses:
 
 * **Application Core:** Licensed under **GNU AGPLv3**.
-* **Third-Party Rust Crates:** Libraries compiled into this binary (e.g., `eframe`, `egui`, `egui_extras`, `serde`, `serde_json`, `native-tls`, `cpal`, `rusty-opus`, `crossbeam-channel`, `regex`, `chrono`, `directories`, `rfd`, `image`, `base64`) are governed by their respective upstream licenses. The full list is in `Adaptive-Underworld-Recon-Array/Cargo.toml` and `Cargo.lock`.
+* **Third-Party Rust Crates:** Libraries compiled into this binary (e.g., `eframe`, `egui`, `serde`, `serde_json`, `native-tls`, `cpal`, `rusty-opus`, `crossbeam-channel`, `regex`, `chrono`, `directories`, `rfd`, `base64`, `zeroize`, plus build-time `image`) are governed by their respective upstream licenses. The full list is in `Adaptive-Underworld-Recon-Array/Cargo.toml` and `Cargo.lock`.
 * **Typography Assets:** Typefaces bundled within this application (including the Orbitron Font Family) are distributed under the **SIL Open Font License 1.1 (OFL-1.1)**. The original OFL license text and copyright notices are preserved intact within the repository (`Adaptive-Underworld-Recon-Array/assets/fonts/Orbitron-OFL.txt`).
 * **Zero AI Models or Weights:** The Standard Edition contains **no** machine learning models, neural network weights, LLM runtimes, or OCR binaries.
 

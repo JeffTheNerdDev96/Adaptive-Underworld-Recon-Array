@@ -6,14 +6,15 @@
 // ==============================================================================
 //
 // Full EVE Online Dogma Calculation Engine in pure Rust.
-// Backed 100% by official CCP Static Data Export (data/eve_dogma.json).
+// Backed 100% by official CCP Static Data Export (compiled into OUT_DIR/eve_dogma.bin).
 
 //! Full offline CCP SDE Dogma calculation engine: modifier graph evaluation, stacking penalties, DPS/EHP/mobility, and event-driven capacitor simulation.
 
+use crate::core::error_handler::{AuraErrorCode, log_diagnostic_error};
 use crate::core::eve_data::ResistProfile;
-use serde::Deserialize;
+use crate::core::fast_hash::{FxHashMap, FxHashSet};
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap};
 use std::sync::OnceLock;
 
 // Category IDs
@@ -137,41 +138,67 @@ const OP_POST_PERCENT: i32 = 6;
 const OP_POST_ASSIGN: i32 = 7;
 
 // ============================================================================
-// Raw JSON Schema & Indexed In-Memory Store
+// Compact Binary SDE Schema & Indexed In-Memory Store
 // ============================================================================
 
-type RawModifierTuple = (String, String, i32, i32, i32, i32, i32);
-type RawEffectEntry = (i32, i32, i32, Vec<RawModifierTuple>);
-type RawTypeEntry = (
-    i32,
-    String,
-    i32,
-    i32,
-    f64,
-    f64,
-    f64,
-    Vec<(i32, f64)>,
-    Vec<i32>,
-);
-
-#[derive(Deserialize)]
-struct RawDogmaJson {
-    groups: HashMap<String, (i32, String)>,
-    attributes: HashMap<String, (f64, i32, i32)>,
-    effects: HashMap<String, RawEffectEntry>,
-    types: Vec<RawTypeEntry>,
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DogmaFunc {
+    ItemModifier = 0,
+    LocationModifier = 1,
+    LocationGroupModifier = 2,
+    LocationRequiredSkillModifier = 3,
+    OwnerRequiredSkillModifier = 4,
+    Unknown = 255,
 }
 
-#[derive(Debug, Clone)]
+impl DogmaFunc {
+    #[inline]
+    fn from_u8(b: u8) -> Self {
+        match b {
+            0 => Self::ItemModifier,
+            1 => Self::LocationModifier,
+            2 => Self::LocationGroupModifier,
+            3 => Self::LocationRequiredSkillModifier,
+            4 => Self::OwnerRequiredSkillModifier,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DogmaDomain {
+    ShipId = 0,
+    CharId = 1,
+    ItemId = 2,
+    OtherId = 3,
+    Unknown = 255,
+}
+
+impl DogmaDomain {
+    #[inline]
+    fn from_u8(b: u8) -> Self {
+        match b {
+            0 => Self::ShipId,
+            1 => Self::CharId,
+            2 => Self::ItemId,
+            3 => Self::OtherId,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct DogmaAttrDef {
     pub default_value: f64,
     pub stackable: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct DogmaModifierDef {
-    pub func: String,
-    pub domain: String,
+    pub func: DogmaFunc,
+    pub domain: DogmaDomain,
     pub modified_attr: i32,
     pub modifying_attr: i32,
     pub operation: i32,
@@ -196,19 +223,108 @@ pub struct EveDogmaType {
     pub mass: f64,
     pub volume: f64,
     pub capacity: f64,
-    pub attrs: HashMap<i32, f64>,
-    pub effects: Vec<i32>,
+    pub attr_start: u32,
+    pub attr_len: u16,
+    pub eff_start: u32,
+    pub eff_len: u16,
 }
 
 pub struct DogmaSde {
-    pub groups: HashMap<i32, (i32, String)>,
-    pub attributes: HashMap<i32, DogmaAttrDef>,
-    pub effects: HashMap<i32, DogmaEffectDef>,
-    pub types: HashMap<i32, EveDogmaType>,
-    pub name_lower_to_id: HashMap<String, i32>,
-    pub norm_to_id: HashMap<String, i32>,
-    pub types_by_group: HashMap<i32, Vec<i32>>,
+    groups: FxHashMap<i32, (i32, String)>,
+    attributes: FxHashMap<i32, DogmaAttrDef>,
+    effects: FxHashMap<i32, DogmaEffectDef>,
+    attr_arena: Vec<(i32, f64)>,
+    effect_arena: Vec<i32>,
+    pub types: Vec<EveDogmaType>,
+    type_id_to_idx: FxHashMap<i32, u16>,
+    name_lower_to_ids: FxHashMap<String, Vec<u16>>,
+    norm_to_ids: FxHashMap<String, Vec<u16>>,
+    types_by_group: FxHashMap<i32, Vec<u16>>,
     pub skill_ids: Vec<i32>,
+    skill_indices: Vec<u16>,
+    ship_count: usize,
+}
+
+struct DogmaBinReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> DogmaBinReader<'a> {
+    fn new(data: &'a [u8]) -> Result<Self, &'static str> {
+        if data.len() < 8 || &data[..8] != b"AURADGM1" {
+            return Err("invalid eve_dogma.bin magic header");
+        }
+        Ok(Self { data, pos: 8 })
+    }
+
+    fn read_exact(&mut self, len: usize) -> Result<&'a [u8], &'static str> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or("eve_dogma.bin offset overflow")?;
+        if end > self.data.len() {
+            return Err("unexpected EOF in eve_dogma.bin");
+        }
+        let slice = &self.data[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_u8(&mut self) -> Result<u8, &'static str> {
+        Ok(self.read_exact(1)?[0])
+    }
+
+    fn read_u16(&mut self) -> Result<u16, &'static str> {
+        let b = self.read_exact(2)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+
+    fn read_u32(&mut self) -> Result<u32, &'static str> {
+        let b = self.read_exact(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_i32(&mut self) -> Result<i32, &'static str> {
+        let b = self.read_exact(4)?;
+        Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_f64(&mut self) -> Result<f64, &'static str> {
+        let b = self.read_exact(8)?;
+        Ok(f64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    fn read_str_u16(&mut self) -> Result<String, &'static str> {
+        let len = usize::from(self.read_u16()?);
+        let bytes = self.read_exact(len)?;
+        std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|_| "invalid UTF-8 string in eve_dogma.bin")
+    }
+}
+
+fn dogma_bin_panic(err: &str) -> ! {
+    log_diagnostic_error(AuraErrorCode::DogmaEvalError, "DogmaSde::load", err);
+    panic!("Failed to decode embedded eve_dogma.bin: {}", err);
+}
+
+#[inline]
+fn with_lower_ascii<R>(s: &str, f: impl FnOnce(&str) -> R) -> R {
+    let bytes = s.as_bytes();
+    if bytes.len() <= 128 && bytes.is_ascii() {
+        let mut buf = [0u8; 128];
+        for (dst, &src) in buf[..bytes.len()].iter_mut().zip(bytes) {
+            *dst = src.to_ascii_lowercase();
+        }
+        if let Ok(lower) = std::str::from_utf8(&buf[..bytes.len()]) {
+            return f(lower);
+        }
+    }
+    let lower = s.to_lowercase();
+    f(&lower)
 }
 
 fn norm_key(s: &str) -> String {
@@ -218,124 +334,246 @@ fn norm_key(s: &str) -> String {
         .collect()
 }
 
+#[inline]
+fn with_norm_key<R>(s: &str, f: impl FnOnce(&str) -> R) -> R {
+    let bytes = s.as_bytes();
+    if bytes.len() <= 128 && bytes.is_ascii() {
+        let mut buf = [0u8; 128];
+        let mut len = 0usize;
+        for &b in bytes {
+            if b.is_ascii_alphanumeric() {
+                buf[len] = b.to_ascii_lowercase();
+                len += 1;
+            }
+        }
+        if let Ok(nk) = std::str::from_utf8(&buf[..len]) {
+            return f(nk);
+        }
+    }
+    let nk = norm_key(s);
+    f(&nk)
+}
+
 impl DogmaSde {
     fn load() -> Self {
-        let raw_str = include_str!("../../data/eve_dogma.json");
-        let raw: RawDogmaJson = serde_json::from_str(raw_str).unwrap_or_else(|e| {
-            crate::core::error_handler::log_diagnostic_error(
-                crate::core::error_handler::AuraErrorCode::DogmaEvalError,
-                "DogmaSde::load",
-                &format!("Failed to parse embedded eve_dogma.json: {}", e),
-            );
-            panic!("valid embedded eve_dogma.json: {}", e);
-        });
+        let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/eve_dogma.bin"));
+        Self::decode_bin(bytes).unwrap_or_else(|e| dogma_bin_panic(e))
+    }
 
-        let mut groups = HashMap::with_capacity(raw.groups.len());
-        for (k, v) in raw.groups {
-            if let Ok(gid) = k.parse::<i32>() {
-                groups.insert(gid, v);
-            }
+    fn decode_bin(bytes: &[u8]) -> Result<Self, &'static str> {
+        let mut r = DogmaBinReader::new(bytes)?;
+
+        let group_count = usize::try_from(r.read_u32()?).map_err(|_| "group count overflow")?;
+        let mut groups = FxHashMap::with_capacity_and_hasher(group_count, Default::default());
+        for _ in 0..group_count {
+            let gid = r.read_i32()?;
+            let cid = r.read_i32()?;
+            let name = r.read_str_u16()?;
+            groups.insert(gid, (cid, name));
         }
 
-        let mut attributes = HashMap::with_capacity(raw.attributes.len());
-        for (k, (def_v, _hig, stackable)) in raw.attributes {
-            if let Ok(aid) = k.parse::<i32>() {
-                attributes.insert(
-                    aid,
-                    DogmaAttrDef {
-                        default_value: def_v,
-                        stackable: stackable != 0,
-                    },
-                );
-            }
-        }
-
-        let mut effects = HashMap::with_capacity(raw.effects.len());
-        for (k, (ecat, dur, dis, mods)) in raw.effects {
-            if let Ok(eid) = k.parse::<i32>() {
-                let modifiers = mods
-                    .into_iter()
-                    .map(
-                        |(
-                            func,
-                            domain,
-                            modified_attr,
-                            modifying_attr,
-                            operation,
-                            group_id,
-                            skill_type_id,
-                        )| {
-                            DogmaModifierDef {
-                                func,
-                                domain,
-                                modified_attr,
-                                modifying_attr,
-                                operation,
-                                group_id,
-                                skill_type_id,
-                            }
-                        },
-                    )
-                    .collect();
-                effects.insert(
-                    eid,
-                    DogmaEffectDef {
-                        effect_category: ecat,
-                        duration_attr: dur,
-                        discharge_attr: dis,
-                        modifiers,
-                    },
-                );
-            }
-        }
-
-        let mut types = HashMap::with_capacity(raw.types.len());
-        let mut name_lower_to_id = HashMap::with_capacity(raw.types.len());
-        let mut norm_to_id = HashMap::with_capacity(raw.types.len());
-        let mut types_by_group: HashMap<i32, Vec<i32>> = HashMap::new();
-        let mut skill_ids = Vec::with_capacity(600);
-
-        for (tid, name, gid, cid, mass, vol, cap, attrs_vec, effs_vec) in raw.types {
-            let mut attrs: HashMap<i32, f64> = attrs_vec.into_iter().collect();
-            if mass > 0.0 && attrs.get(&ATTR_MASS).copied().unwrap_or(0.0) <= 0.0 {
-                attrs.insert(ATTR_MASS, mass);
-            }
-            let lower = name.to_lowercase();
-            name_lower_to_id.insert(lower, tid);
-            let nk = norm_key(&name);
-            if !nk.is_empty() {
-                norm_to_id.entry(nk).or_insert(tid);
-            }
-            types_by_group.entry(gid).or_default().push(tid);
-            if cid == CAT_SKILL {
-                skill_ids.push(tid);
-            }
-            types.insert(
-                tid,
-                EveDogmaType {
-                    type_id: tid,
-                    name,
-                    group_id: gid,
-                    category_id: cid,
-                    mass,
-                    volume: vol,
-                    capacity: cap,
-                    attrs,
-                    effects: effs_vec,
+        let attr_count = usize::try_from(r.read_u32()?).map_err(|_| "attr count overflow")?;
+        let mut attributes = FxHashMap::with_capacity_and_hasher(attr_count, Default::default());
+        for _ in 0..attr_count {
+            let aid = r.read_i32()?;
+            let default_value = r.read_f64()?;
+            let stackable = r.read_u8()? != 0;
+            attributes.insert(
+                aid,
+                DogmaAttrDef {
+                    default_value,
+                    stackable,
                 },
             );
         }
 
-        Self {
+        let effect_count = usize::try_from(r.read_u32()?).map_err(|_| "effect count overflow")?;
+        let mut effects = FxHashMap::with_capacity_and_hasher(effect_count, Default::default());
+        for _ in 0..effect_count {
+            let eid = r.read_i32()?;
+            let effect_category = r.read_i32()?;
+            let duration_attr = r.read_i32()?;
+            let discharge_attr = r.read_i32()?;
+            let mod_count = usize::from(r.read_u16()?);
+            let mut modifiers = Vec::with_capacity(mod_count);
+            for _ in 0..mod_count {
+                let func = DogmaFunc::from_u8(r.read_u8()?);
+                let domain = DogmaDomain::from_u8(r.read_u8()?);
+                let modified_attr = r.read_i32()?;
+                let modifying_attr = r.read_i32()?;
+                let operation = r.read_i32()?;
+                let group_id = r.read_i32()?;
+                let skill_type_id = r.read_i32()?;
+                modifiers.push(DogmaModifierDef {
+                    func,
+                    domain,
+                    modified_attr,
+                    modifying_attr,
+                    operation,
+                    group_id,
+                    skill_type_id,
+                });
+            }
+            effects.insert(
+                eid,
+                DogmaEffectDef {
+                    effect_category,
+                    duration_attr,
+                    discharge_attr,
+                    modifiers,
+                },
+            );
+        }
+
+        let attr_arena_len =
+            usize::try_from(r.read_u32()?).map_err(|_| "attr arena len overflow")?;
+        let mut attr_arena = Vec::with_capacity(attr_arena_len);
+        for _ in 0..attr_arena_len {
+            let aid = r.read_i32()?;
+            let val = r.read_f64()?;
+            attr_arena.push((aid, val));
+        }
+
+        let eff_arena_len = usize::try_from(r.read_u32()?).map_err(|_| "eff arena len overflow")?;
+        let mut effect_arena = Vec::with_capacity(eff_arena_len);
+        for _ in 0..eff_arena_len {
+            effect_arena.push(r.read_i32()?);
+        }
+
+        let type_count = usize::try_from(r.read_u32()?).map_err(|_| "type count overflow")?;
+        let mut types = Vec::with_capacity(type_count);
+        let mut type_id_to_idx =
+            FxHashMap::with_capacity_and_hasher(type_count, Default::default());
+        let mut name_lower_to_ids: FxHashMap<String, Vec<u16>> =
+            FxHashMap::with_capacity_and_hasher(type_count, Default::default());
+        let mut norm_to_ids: FxHashMap<String, Vec<u16>> =
+            FxHashMap::with_capacity_and_hasher(type_count, Default::default());
+        let mut types_by_group: FxHashMap<i32, Vec<u16>> =
+            FxHashMap::with_capacity_and_hasher(512, Default::default());
+        let mut skill_ids = Vec::with_capacity(600);
+        let mut skill_indices = Vec::with_capacity(600);
+        let mut ship_count = 0usize;
+
+        for raw_idx in 0..type_count {
+            let idx = u16::try_from(raw_idx).map_err(|_| "type index exceeds u16::MAX")?;
+            let type_id = r.read_i32()?;
+            let group_id = r.read_i32()?;
+            let category_id = r.read_i32()?;
+            let mass = r.read_f64()?;
+            let volume = r.read_f64()?;
+            let capacity = r.read_f64()?;
+            let attr_start = r.read_u32()?;
+            let attr_len = r.read_u16()?;
+            let eff_start = r.read_u32()?;
+            let eff_len = r.read_u16()?;
+            let name = r.read_str_u16()?;
+
+            let attr_end = (attr_start as usize)
+                .checked_add(attr_len as usize)
+                .ok_or("attr slice overflow")?;
+            if attr_end > attr_arena.len() {
+                return Err("attr slice out of bounds in eve_dogma.bin");
+            }
+            let eff_end = (eff_start as usize)
+                .checked_add(eff_len as usize)
+                .ok_or("effect slice overflow")?;
+            if eff_end > effect_arena.len() {
+                return Err("effect slice out of bounds in eve_dogma.bin");
+            }
+
+            let lower = name.to_lowercase();
+            name_lower_to_ids.entry(lower).or_default().push(idx);
+            let nk = norm_key(&name);
+            if !nk.is_empty() {
+                norm_to_ids.entry(nk).or_default().push(idx);
+            }
+
+            type_id_to_idx.insert(type_id, idx);
+            types_by_group.entry(group_id).or_default().push(idx);
+            if category_id == CAT_SKILL {
+                skill_ids.push(type_id);
+                skill_indices.push(idx);
+            } else if category_id == CAT_SHIP {
+                ship_count += 1;
+            }
+
+            types.push(EveDogmaType {
+                type_id,
+                name,
+                group_id,
+                category_id,
+                mass,
+                volume,
+                capacity,
+                attr_start,
+                attr_len,
+                eff_start,
+                eff_len,
+            });
+        }
+
+        attr_arena.shrink_to_fit();
+        effect_arena.shrink_to_fit();
+        types.shrink_to_fit();
+        skill_ids.shrink_to_fit();
+        skill_indices.shrink_to_fit();
+
+        Ok(Self {
             groups,
             attributes,
             effects,
+            attr_arena,
+            effect_arena,
             types,
-            name_lower_to_id,
-            norm_to_id,
+            type_id_to_idx,
+            name_lower_to_ids,
+            norm_to_ids,
             types_by_group,
             skill_ids,
+            skill_indices,
+            ship_count,
+        })
+    }
+
+    #[inline]
+    pub fn ship_count(&self) -> usize {
+        self.ship_count
+    }
+
+    #[inline]
+    pub fn type_by_id(&self, type_id: i32) -> Option<&EveDogmaType> {
+        self.type_id_to_idx
+            .get(&type_id)
+            .map(|&idx| &self.types[idx as usize])
+    }
+
+    #[inline]
+    pub fn type_attrs(&self, t: &EveDogmaType) -> &[(i32, f64)] {
+        if t.attr_len == 0 {
+            &[]
+        } else {
+            let start = t.attr_start as usize;
+            &self.attr_arena[start..start + t.attr_len as usize]
         }
+    }
+
+    #[inline]
+    pub fn type_effects(&self, t: &EveDogmaType) -> &[i32] {
+        if t.eff_len == 0 {
+            &[]
+        } else {
+            let start = t.eff_start as usize;
+            &self.effect_arena[start..start + t.eff_len as usize]
+        }
+    }
+
+    #[inline]
+    pub fn type_attr_opt(&self, t: &EveDogmaType, attr_id: i32) -> Option<f64> {
+        let slice = self.type_attrs(t);
+        slice
+            .binary_search_by_key(&attr_id, |&(aid, _)| aid)
+            .ok()
+            .map(|pos| slice[pos].1)
     }
 
     pub fn resolve_type(&self, name: &str, category_filter: Option<i32>) -> Option<&EveDogmaType> {
@@ -343,25 +581,68 @@ impl DogmaSde {
         if trimmed.is_empty() {
             return None;
         }
-        let low = trimmed.to_lowercase();
-        if let Some(&tid) = self.name_lower_to_id.get(&low)
-            && let Some(t) = self.types.get(&tid)
-            && (category_filter.is_none() || category_filter == Some(t.category_id))
-        {
-            return Some(t);
+        let exact = with_lower_ascii(trimmed, |low| {
+            let ids = self.name_lower_to_ids.get(low)?;
+            for &idx in ids {
+                let t = &self.types[idx as usize];
+                if category_filter.is_none() || category_filter == Some(t.category_id) {
+                    return Some(t);
+                }
+            }
+            None
+        });
+        if exact.is_some() {
+            return exact;
         }
-        let nk = norm_key(trimmed);
-        if let Some(&tid) = self.norm_to_id.get(&nk)
-            && let Some(t) = self.types.get(&tid)
-            && (category_filter.is_none() || category_filter == Some(t.category_id))
-        {
-            return Some(t);
+        with_norm_key(trimmed, |nk| {
+            if nk.is_empty() {
+                return None;
+            }
+            let ids = self.norm_to_ids.get(nk)?;
+            for &idx in ids {
+                let t = &self.types[idx as usize];
+                if category_filter.is_none() || category_filter == Some(t.category_id) {
+                    return Some(t);
+                }
+            }
+            None
+        })
+    }
+
+    pub(crate) fn resolve_module_or_subsystem(&self, name: &str) -> Option<&EveDogmaType> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return None;
         }
-        None
+        let pick = |ids: &[u16]| -> Option<&EveDogmaType> {
+            let mut sub_match: Option<&EveDogmaType> = None;
+            for &idx in ids {
+                let t = &self.types[idx as usize];
+                if t.category_id == CAT_MODULE {
+                    return Some(t);
+                }
+                if t.category_id == CAT_SUBSYSTEM && sub_match.is_none() {
+                    sub_match = Some(t);
+                }
+            }
+            sub_match
+        };
+        let exact = with_lower_ascii(trimmed, |low| {
+            self.name_lower_to_ids.get(low).and_then(|ids| pick(ids))
+        });
+        if exact.is_some() {
+            return exact;
+        }
+        with_norm_key(trimmed, |nk| {
+            if nk.is_empty() {
+                return None;
+            }
+            self.norm_to_ids.get(nk).and_then(|ids| pick(ids))
+        })
     }
 
     pub fn attr_value(&self, t: &EveDogmaType, attr_id: i32) -> f64 {
-        if let Some(&v) = t.attrs.get(&attr_id) {
+        if let Some(v) = self.type_attr_opt(t, attr_id) {
             return v;
         }
         self.attributes
@@ -378,15 +659,16 @@ impl DogmaSde {
     }
 
     pub fn slot_type(&self, t: &EveDogmaType) -> Option<&'static str> {
-        if t.effects.contains(&EFF_HI_POWER) {
+        let effs = self.type_effects(t);
+        if effs.contains(&EFF_HI_POWER) {
             Some("High")
-        } else if t.effects.contains(&EFF_MED_POWER) {
+        } else if effs.contains(&EFF_MED_POWER) {
             Some("Med")
-        } else if t.effects.contains(&EFF_LO_POWER) {
+        } else if effs.contains(&EFF_LO_POWER) {
             Some("Low")
-        } else if t.effects.contains(&EFF_RIG_SLOT) {
+        } else if effs.contains(&EFF_RIG_SLOT) {
             Some("Rig")
-        } else if t.effects.contains(&EFF_SUBSYSTEM) {
+        } else if effs.contains(&EFF_SUBSYSTEM) {
             Some("Subsystem")
         } else {
             None
@@ -394,15 +676,15 @@ impl DogmaSde {
     }
 
     pub fn is_turret(&self, t: &EveDogmaType) -> bool {
-        t.effects.contains(&EFF_TURRET_FITTED)
+        self.type_effects(t).contains(&EFF_TURRET_FITTED)
     }
 
     pub fn is_launcher(&self, t: &EveDogmaType) -> bool {
-        t.effects.contains(&EFF_LAUNCHER_FITTED)
+        self.type_effects(t).contains(&EFF_LAUNCHER_FITTED)
     }
 
     pub fn is_active_module(&self, t: &EveDogmaType) -> bool {
-        for &eid in &t.effects {
+        for &eid in self.type_effects(t) {
             if eid == EFF_ONLINE {
                 continue;
             }
@@ -419,39 +701,39 @@ impl DogmaSde {
         let Some(mt) = self.resolve_type(module_name, Some(CAT_MODULE)) else {
             return Vec::new();
         };
-        let mut charge_groups = Vec::new();
+        let mut charge_groups = [0i32; 5];
+        let mut cg_len = 0usize;
         for &aid in &CHARGE_GROUP_ATTRS {
-            if let Some(&gid) = mt.attrs.get(&aid)
+            if let Some(gid) = self.type_attr_opt(mt, aid)
                 && gid > 0.0
             {
-                charge_groups.push(gid as i32);
+                charge_groups[cg_len] = gid as i32;
+                cg_len += 1;
             }
         }
-        if charge_groups.is_empty() {
+        if cg_len == 0 {
             return Vec::new();
         }
-        let req_size = mt.attrs.get(&ATTR_CHARGE_SIZE).copied().unwrap_or(0.0) as i32;
+        let req_size = self.type_attr_opt(mt, ATTR_CHARGE_SIZE).unwrap_or(0.0) as i32;
         let mod_cap = mt.capacity;
         let mut out = Vec::new();
-        for gid in charge_groups {
-            if let Some(tids) = self.types_by_group.get(&gid) {
-                for &tid in tids {
-                    if let Some(ct) = self.types.get(&tid) {
-                        if ct.category_id != CAT_CHARGE {
-                            continue;
-                        }
-                        if req_size > 0 {
-                            let c_size =
-                                ct.attrs.get(&ATTR_CHARGE_SIZE).copied().unwrap_or(0.0) as i32;
-                            if c_size > 0 && c_size != req_size {
-                                continue;
-                            }
-                        }
-                        if mod_cap > 0.0 && ct.volume > mod_cap {
-                            continue;
-                        }
-                        out.push(ct.name.clone());
+        for &gid in &charge_groups[..cg_len] {
+            if let Some(indices) = self.types_by_group.get(&gid) {
+                for &idx in indices {
+                    let ct = &self.types[idx as usize];
+                    if ct.category_id != CAT_CHARGE {
+                        continue;
                     }
+                    if req_size > 0 {
+                        let c_size = self.type_attr_opt(ct, ATTR_CHARGE_SIZE).unwrap_or(0.0) as i32;
+                        if c_size > 0 && c_size != req_size {
+                            continue;
+                        }
+                    }
+                    if mod_cap > 0.0 && ct.volume > mod_cap {
+                        continue;
+                    }
+                    out.push(ct.name.clone());
                 }
             }
         }
@@ -514,17 +796,80 @@ pub struct ModuleDogmaSummary {
 
 #[derive(Debug, Clone)]
 struct Entity {
-    #[allow(dead_code)]
-    uid: usize,
     type_id: i32,
     category_id: i32,
     group_id: i32,
     volume: f64,
-    base_attrs: HashMap<i32, f64>,
-    effects: Vec<i32>,
-    required_skills: Vec<i32>,
+    attr_start: u32,
+    attr_len: u16,
+    eff_start: u32,
+    eff_len: u16,
+    sparse_attrs: [(i32, f64); 4],
+    sparse_len: u8,
+    req_skills: [i32; 6],
+    req_skills_len: u8,
     state: ModState,
     other_uid: Option<usize>,
+}
+
+impl Entity {
+    #[inline]
+    fn from_type(t: &EveDogmaType, state: ModState, other_uid: Option<usize>) -> Self {
+        Self {
+            type_id: t.type_id,
+            category_id: t.category_id,
+            group_id: t.group_id,
+            volume: t.volume,
+            attr_start: t.attr_start,
+            attr_len: t.attr_len,
+            eff_start: t.eff_start,
+            eff_len: t.eff_len,
+            sparse_attrs: [(0, 0.0); 4],
+            sparse_len: 0,
+            req_skills: [0; 6],
+            req_skills_len: 0,
+            state,
+            other_uid,
+        }
+    }
+
+    #[inline]
+    fn push_sparse_attr(&mut self, aid: i32, val: f64) {
+        let len = self.sparse_len as usize;
+        if len < self.sparse_attrs.len() {
+            self.sparse_attrs[len] = (aid, val);
+            self.sparse_len = (len + 1) as u8;
+        }
+    }
+
+    #[inline]
+    fn populate_req_skills(&mut self, sde: &DogmaSde, t: &EveDogmaType) {
+        let mut count = 0usize;
+        for &aid in &REQUIRED_SKILL_ATTRS {
+            if let Some(v) = sde.type_attr_opt(t, aid)
+                && v > 0.0
+            {
+                self.req_skills[count] = v as i32;
+                count += 1;
+            }
+        }
+        self.req_skills_len = count as u8;
+    }
+
+    #[inline]
+    fn has_required_skill(&self, skill_type_id: i32) -> bool {
+        self.req_skills[..self.req_skills_len as usize].contains(&skill_type_id)
+    }
+
+    #[inline]
+    fn effects<'a>(&self, sde: &'a DogmaSde) -> &'a [i32] {
+        if self.eff_len == 0 {
+            &[]
+        } else {
+            let start = self.eff_start as usize;
+            &sde.effect_arena[start..start + self.eff_len as usize]
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -654,11 +999,10 @@ impl Eq for CapEvent {}
 
 impl Ord for CapEvent {
     fn cmp(&self, other: &Self) -> Ordering {
-        // Min-heap by time
+        // Min-heap by time (total_cmp guarantees strict weak ordering even on NaN)
         other
             .time
-            .partial_cmp(&self.time)
-            .unwrap_or(Ordering::Equal)
+            .total_cmp(&self.time)
             .then_with(|| other.idx.cmp(&self.idx))
     }
 }
@@ -669,18 +1013,64 @@ impl PartialOrd for CapEvent {
     }
 }
 
-struct EngineRuntime<'a> {
+struct EngineData<'a> {
     sde: &'a DogmaSde,
     entities: Vec<Entity>,
-    modifiers: HashMap<(usize, i32), Vec<ModEntry>>,
-    cache: HashMap<(usize, i32), f64>,
-    computing: HashSet<(usize, i32)>,
+    modifiers: FxHashMap<(usize, i32), Vec<ModEntry>>,
 }
 
-impl<'a> EngineRuntime<'a> {
+#[derive(Default)]
+struct ScratchSlot {
+    pre_unpen: Vec<f64>,
+    pre_pen_pos: Vec<f64>,
+    pre_pen_neg: Vec<f64>,
+    post_unpen: Vec<f64>,
+    post_pen_pos: Vec<f64>,
+    post_pen_neg: Vec<f64>,
+}
+
+impl ScratchSlot {
+    fn clear(&mut self) {
+        self.pre_unpen.clear();
+        self.pre_pen_pos.clear();
+        self.pre_pen_neg.clear();
+        self.post_unpen.clear();
+        self.post_pen_pos.clear();
+        self.post_pen_neg.clear();
+    }
+}
+
+struct EngineEvalState {
+    cache: FxHashMap<(usize, i32), f64>,
+    computing: FxHashSet<(usize, i32)>,
+    scratch_pool: Vec<ScratchSlot>,
+}
+
+impl EngineEvalState {
+    fn new() -> Self {
+        Self {
+            cache: FxHashMap::with_capacity_and_hasher(256, Default::default()),
+            computing: FxHashSet::with_capacity_and_hasher(16, Default::default()),
+            scratch_pool: Vec::with_capacity(4),
+        }
+    }
+}
+
+impl<'a> EngineData<'a> {
+    #[inline]
     fn get_base_attr(&self, uid: usize, attr_id: i32) -> f64 {
-        if let Some(&v) = self.entities[uid].base_attrs.get(&attr_id) {
-            return v;
+        let e = &self.entities[uid];
+        for &(aid, val) in &e.sparse_attrs[..e.sparse_len as usize] {
+            if aid == attr_id {
+                return val;
+            }
+        }
+        if e.attr_len > 0 {
+            let start = e.attr_start as usize;
+            let slice = &self.sde.attr_arena[start..start + e.attr_len as usize];
+            if let Ok(pos) = slice.binary_search_by_key(&attr_id, |&(aid, _)| aid) {
+                return slice[pos].1;
+            }
         }
         self.sde
             .attributes
@@ -689,43 +1079,40 @@ impl<'a> EngineRuntime<'a> {
             .unwrap_or(0.0)
     }
 
-    fn get_attr(&mut self, uid: usize, attr_id: i32) -> f64 {
+    fn get_attr(&self, state: &mut EngineEvalState, uid: usize, attr_id: i32) -> f64 {
         let key = (uid, attr_id);
-        if let Some(&cached) = self.cache.get(&key) {
+        if let Some(&cached) = state.cache.get(&key) {
             return cached;
         }
-        if self.computing.contains(&key) {
+        if state.computing.contains(&key) {
             return self.get_base_attr(uid, attr_id);
         }
-        self.computing.insert(key);
-        let val = self.compute_attr(uid, attr_id);
-        self.computing.remove(&key);
-        self.cache.insert(key, val);
+        state.computing.insert(key);
+        let val = self.compute_attr(state, uid, attr_id);
+        state.computing.remove(&key);
+        state.cache.insert(key, val);
         val
     }
 
-    fn compute_attr(&mut self, uid: usize, attr_id: i32) -> f64 {
+    fn compute_attr(&self, state: &mut EngineEvalState, uid: usize, attr_id: i32) -> f64 {
         let mut val = self.get_base_attr(uid, attr_id);
-        let mods = match self.modifiers.get(&(uid, attr_id)) {
-            Some(m) if !m.is_empty() => m.clone(),
-            _ => return val,
+        let Some(mods) = self.modifiers.get(&(uid, attr_id)) else {
+            return val;
         };
+        if mods.is_empty() {
+            return val;
+        }
+
+        let mut scratch = state.scratch_pool.pop().unwrap_or_default();
+        scratch.clear();
 
         let mut pre_assign: Option<f64> = None;
         let mut post_assign: Option<f64> = None;
         let mut mod_add = 0.0;
         let mut mod_sub = 0.0;
 
-        let mut pre_unpen = Vec::new();
-        let mut pre_pen_pos = Vec::new();
-        let mut pre_pen_neg = Vec::new();
-
-        let mut post_unpen = Vec::new();
-        let mut post_pen_pos = Vec::new();
-        let mut post_pen_neg = Vec::new();
-
-        for m in mods {
-            let mv = self.get_attr(m.source_uid, m.modifying_attr);
+        for &m in mods {
+            let mv = self.get_attr(state, m.source_uid, m.modifying_attr);
             match m.operation {
                 OP_PRE_ASSIGN => pre_assign = Some(mv),
                 OP_POST_ASSIGN => post_assign = Some(mv),
@@ -744,12 +1131,12 @@ impl<'a> EngineRuntime<'a> {
                     }
                     if m.penalized {
                         if mult > 1.0 {
-                            pre_pen_pos.push(mult);
+                            scratch.pre_pen_pos.push(mult);
                         } else {
-                            pre_pen_neg.push(mult);
+                            scratch.pre_pen_neg.push(mult);
                         }
                     } else {
-                        pre_unpen.push(mult);
+                        scratch.pre_unpen.push(mult);
                     }
                 }
                 OP_POST_MUL | OP_POST_DIV | OP_POST_PERCENT => {
@@ -769,12 +1156,12 @@ impl<'a> EngineRuntime<'a> {
                     }
                     if m.penalized {
                         if mult > 1.0 {
-                            post_pen_pos.push(mult);
+                            scratch.post_pen_pos.push(mult);
                         } else {
-                            post_pen_neg.push(mult);
+                            scratch.post_pen_neg.push(mult);
                         }
                     } else {
-                        post_unpen.push(mult);
+                        scratch.post_unpen.push(mult);
                     }
                 }
                 _ => {}
@@ -784,17 +1171,12 @@ impl<'a> EngineRuntime<'a> {
         if let Some(pa) = pre_assign {
             val = pa;
         }
-        for mult in pre_unpen {
+        for &mult in &scratch.pre_unpen {
             val *= mult;
         }
-        for chain in [&mut pre_pen_pos, &mut pre_pen_neg] {
+        for chain in [&mut scratch.pre_pen_pos, &mut scratch.pre_pen_neg] {
             if !chain.is_empty() {
-                chain.sort_by(|a, b| {
-                    (b - 1.0)
-                        .abs()
-                        .partial_cmp(&(a - 1.0).abs())
-                        .unwrap_or(Ordering::Equal)
-                });
+                chain.sort_by(|a, b| (b - 1.0).abs().total_cmp(&(a - 1.0).abs()));
                 for (i, &mult) in chain.iter().enumerate() {
                     val *= 1.0 + (mult - 1.0) * stacking_factor(i + 1);
                 }
@@ -803,17 +1185,12 @@ impl<'a> EngineRuntime<'a> {
 
         val += mod_add - mod_sub;
 
-        for mult in post_unpen {
+        for &mult in &scratch.post_unpen {
             val *= mult;
         }
-        for chain in [&mut post_pen_pos, &mut post_pen_neg] {
+        for chain in [&mut scratch.post_pen_pos, &mut scratch.post_pen_neg] {
             if !chain.is_empty() {
-                chain.sort_by(|a, b| {
-                    (b - 1.0)
-                        .abs()
-                        .partial_cmp(&(a - 1.0).abs())
-                        .unwrap_or(Ordering::Equal)
-                });
+                chain.sort_by(|a, b| (b - 1.0).abs().total_cmp(&(a - 1.0).abs()));
                 for (i, &mult) in chain.iter().enumerate() {
                     val *= 1.0 + (mult - 1.0) * stacking_factor(i + 1);
                 }
@@ -823,6 +1200,9 @@ impl<'a> EngineRuntime<'a> {
         if let Some(pa) = post_assign {
             val = pa;
         }
+
+        scratch.clear();
+        state.scratch_pool.push(scratch);
         val
     }
 
@@ -874,17 +1254,27 @@ pub fn simulate_capacitor(
     cap_recharge_s: f64,
     cap_events: &[(f64, f64)],
 ) -> (bool, f64, Option<f64>) {
-    if cap_capacity <= 0.0 || cap_events.is_empty() {
+    if !cap_capacity.is_finite()
+        || cap_capacity <= 0.0
+        || !cap_recharge_s.is_finite()
+        || cap_events.is_empty()
+    {
         return (true, 100.0, None);
     }
-    let mut heap = BinaryHeap::new();
+    let mut heap = BinaryHeap::with_capacity(cap_events.len());
     for (idx, &(period, drain)) in cap_events.iter().enumerate() {
+        if !period.is_finite() || period <= 0.0 || !drain.is_finite() {
+            continue;
+        }
         heap.push(CapEvent {
             time: 0.0,
             idx,
             period,
             drain,
         });
+    }
+    if heap.is_empty() {
+        return (true, 100.0, None);
     }
     let mut cap = cap_capacity;
     let mut t_cur = 0.0;
@@ -893,6 +1283,7 @@ pub fn simulate_capacitor(
     let mut min_cap_after = cap_capacity;
     let mut depleted_at: Option<f64> = None;
     let mut steps = 0usize;
+    let tau = cap_recharge_s.max(0.1);
 
     while let Some(ev) = heap.pop() {
         if ev.time > t_limit || steps >= 100_000 {
@@ -901,12 +1292,12 @@ pub fn simulate_capacitor(
         let dt = ev.time - t_cur;
         if dt > 0.0 {
             let u = (cap / cap_capacity).max(0.0).sqrt();
-            let u_new = 1.0 + (u - 1.0) * (-5.0 * dt / cap_recharge_s.max(0.1)).exp();
+            let u_new = 1.0 + (u - 1.0) * (-5.0 * dt / tau).exp();
             cap = cap_capacity * u_new * u_new;
             t_cur = ev.time;
         }
         cap = (cap - ev.drain).min(cap_capacity);
-        if cap < 0.0 {
+        if !cap.is_finite() || cap < 0.0 {
             depleted_at = Some(t_cur);
             break;
         }
@@ -916,12 +1307,15 @@ pub fn simulate_capacitor(
         if t_cur >= 600.0 && cap < min_cap_after {
             min_cap_after = cap;
         }
-        heap.push(CapEvent {
-            time: ev.time + ev.period,
-            idx: ev.idx,
-            period: ev.period,
-            drain: ev.drain,
-        });
+        let next_t = ev.time + ev.period;
+        if next_t.is_finite() {
+            heap.push(CapEvent {
+                time: next_t,
+                idx: ev.idx,
+                period: ev.period,
+                drain: ev.drain,
+            });
+        }
         steps += 1;
     }
 
@@ -933,7 +1327,12 @@ pub fn simulate_capacitor(
         } else {
             (min_cap_seen / cap_capacity) * 100.0
         };
-        (true, eq.clamp(0.0, 100.0), None)
+        let eq_clean = if eq.is_finite() {
+            eq.clamp(0.0, 100.0)
+        } else {
+            100.0
+        };
+        (true, eq_clean, None)
     }
 }
 
@@ -963,27 +1362,32 @@ struct BuiltFitEntities {
     implant_uids: Vec<usize>,
     module_uids: Vec<usize>,
     charge_uids: Vec<usize>,
-    drone_uids: Vec<(usize, usize)>,
+    drone_uids: Vec<(usize, usize, Option<usize>)>,
     owned_uids: Vec<usize>,
     warnings: Vec<String>,
 }
 
-fn extract_required_skills(attrs: &HashMap<i32, f64>) -> Vec<i32> {
-    REQUIRED_SKILL_ATTRS
-        .iter()
-        .filter_map(|a| attrs.get(a).copied())
-        .filter(|&v| v > 0.0)
-        .map(|v| v as i32)
-        .collect()
+pub(crate) struct FitBuildInputs<'a> {
+    pub modules: &'a [EngineModuleInput],
+    pub drones: &'a [EngineDroneInput],
+    pub implants: &'a [String],
+    pub boosters: &'a [String],
+    pub skill_level: u8,
+    pub skill_overrides: &'a HashMap<String, u8>,
 }
 
-struct FitBuildInputs<'a> {
-    modules: &'a [EngineModuleInput],
-    drones: &'a [EngineDroneInput],
-    implants: &'a [String],
-    boosters: &'a [String],
-    skill_level: u8,
-    skill_overrides: &'a HashMap<String, u8>,
+pub(crate) struct WeatherCapScale {
+    pub cap_capacity_mult: f64,
+    pub cap_recharge_mult: f64,
+}
+
+impl Default for WeatherCapScale {
+    fn default() -> Self {
+        Self {
+            cap_capacity_mult: 1.0,
+            cap_recharge_mult: 1.0,
+        }
+    }
 }
 
 fn build_fit_entities(
@@ -999,108 +1403,95 @@ fn build_fit_entities(
         skill_level,
         skill_overrides,
     } = *inputs;
-    let mut entities: Vec<Entity> = Vec::with_capacity(600);
+    let cap_est = 2
+        + sde.skill_indices.len()
+        + implants.len()
+        + boosters.len()
+        + modules.len() * 2
+        + drones.len();
+    let mut entities: Vec<Entity> = Vec::with_capacity(cap_est);
 
     // 0: Character
-    let mut char_attrs = HashMap::new();
-    char_attrs.insert(ATTR_MAX_LOCKED_TARGETS, 2.0);
-    char_attrs.insert(ATTR_MISSILE_DMG_MULT, 1.0);
-    char_attrs.insert(353, 0.0); // maxActiveDrones
-    char_attrs.insert(352, 20000.0); // droneControlDistance (m)
     let char_uid = entities.len();
-    entities.push(Entity {
-        uid: char_uid,
+    let mut char_entity = Entity {
         type_id: 0,
         category_id: 1,
         group_id: 0,
         volume: 0.0,
-        base_attrs: char_attrs,
-        effects: Vec::new(),
-        required_skills: Vec::new(),
+        attr_start: 0,
+        attr_len: 0,
+        eff_start: 0,
+        eff_len: 0,
+        sparse_attrs: [
+            (ATTR_MAX_LOCKED_TARGETS, 2.0),
+            (ATTR_MISSILE_DMG_MULT, 1.0),
+            (353, 0.0),     // maxActiveDrones
+            (352, 20000.0), // droneControlDistance (m)
+        ],
+        sparse_len: 4,
+        req_skills: [0; 6],
+        req_skills_len: 0,
         state: ModState::Passive,
         other_uid: None,
-    });
+    };
+    let _ = &mut char_entity;
+    entities.push(char_entity);
 
     // 1: Ship
     let ship_uid = entities.len();
-    let mut ship_attrs = ship_type.attrs.clone();
-    if ship_type.mass > 0.0 {
-        ship_attrs.insert(ATTR_MASS, ship_type.mass);
+    let mut ship_entity = Entity::from_type(ship_type, ModState::Passive, None);
+    if ship_type.mass > 0.0 && sde.type_attr_opt(ship_type, ATTR_MASS) != Some(ship_type.mass) {
+        ship_entity.push_sparse_attr(ATTR_MASS, ship_type.mass);
     }
-    let ship_req = extract_required_skills(&ship_attrs);
-    entities.push(Entity {
-        uid: ship_uid,
-        type_id: ship_type.type_id,
-        category_id: ship_type.category_id,
-        group_id: ship_type.group_id,
-        volume: ship_type.volume,
-        base_attrs: ship_attrs,
-        effects: ship_type.effects.clone(),
-        required_skills: ship_req,
-        state: ModState::Passive,
-        other_uid: None,
-    });
+    ship_entity.populate_req_skills(sde, ship_type);
+    entities.push(ship_entity);
 
-    // Skills (all published EVE skills from SDE, honoring per-skill overrides)
+    // Skills (all published EVE skills from SDE, zero-clone attr/effect slices + sparse skill_level override)
     let clamped_lvl = skill_level.min(5) as f64;
-    let skill_start = entities.len();
-    for &sid in &sde.skill_ids {
-        if let Some(st) = sde.types.get(&sid) {
-            let mut s_attrs = st.attrs.clone();
-            let eff_lvl = skill_overrides
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(&st.name))
-                .map(|(_, &v)| v.min(5) as f64)
-                .unwrap_or(clamped_lvl);
-            s_attrs.insert(ATTR_SKILL_LEVEL, eff_lvl);
-            let uid = entities.len();
-            entities.push(Entity {
-                uid,
-                type_id: st.type_id,
-                category_id: st.category_id,
-                group_id: st.group_id,
-                volume: st.volume,
-                base_attrs: s_attrs,
-                effects: st.effects.clone(),
-                required_skills: Vec::new(),
-                state: ModState::Passive,
-                other_uid: None,
-            });
+    let overrides_lower: Option<FxHashMap<String, u8>> = if skill_overrides.is_empty() {
+        None
+    } else {
+        let mut map =
+            FxHashMap::with_capacity_and_hasher(skill_overrides.len(), Default::default());
+        for (k, &v) in skill_overrides {
+            map.insert(k.to_lowercase(), v.min(5));
         }
+        Some(map)
+    };
+
+    let skill_start = entities.len();
+    for &s_idx in &sde.skill_indices {
+        let st = &sde.types[s_idx as usize];
+        let eff_lvl = if let Some(ref ov_map) = overrides_lower {
+            with_lower_ascii(&st.name, |low| ov_map.get(low).copied())
+                .map(f64::from)
+                .unwrap_or(clamped_lvl)
+        } else {
+            clamped_lvl
+        };
+        let mut se = Entity::from_type(st, ModState::Passive, None);
+        se.push_sparse_attr(ATTR_SKILL_LEVEL, eff_lvl);
+        entities.push(se);
     }
     let skill_end = entities.len();
 
     // Real SDE Implants & Combat Boosters (`CAT_IMPLANT`, category 20)
-    let mut implant_uids: Vec<usize> = Vec::new();
+    let mut implant_uids: Vec<usize> = Vec::with_capacity(implants.len() + boosters.len());
     for imp_name in implants.iter().chain(boosters.iter()) {
         if let Some(it) = sde.resolve_type(imp_name, Some(CAT_IMPLANT)) {
             let uid = entities.len();
-            entities.push(Entity {
-                uid,
-                type_id: it.type_id,
-                category_id: it.category_id,
-                group_id: it.group_id,
-                volume: it.volume,
-                base_attrs: it.attrs.clone(),
-                effects: it.effects.clone(),
-                required_skills: Vec::new(),
-                state: ModState::Passive,
-                other_uid: None,
-            });
+            entities.push(Entity::from_type(it, ModState::Passive, None));
             implant_uids.push(uid);
         }
     }
 
     // Fitted modules, rigs, subsystems + charges
     let mut module_uids: Vec<usize> = Vec::with_capacity(modules.len());
-    let mut charge_uids: Vec<usize> = Vec::new();
+    let mut charge_uids: Vec<usize> = Vec::with_capacity(modules.len());
     let mut warnings: Vec<String> = Vec::new();
 
     for m_in in modules {
-        let mt = sde
-            .resolve_type(&m_in.name, Some(CAT_MODULE))
-            .or_else(|| sde.resolve_type(&m_in.name, Some(CAT_SUBSYSTEM)));
-        let Some(mt) = mt else {
+        let Some(mt) = sde.resolve_module_or_subsystem(&m_in.name) else {
             warnings.push(format!("Unrecognized module: '{}'", m_in.name));
             continue;
         };
@@ -1114,59 +1505,32 @@ fn build_fit_entities(
             }
         });
         let mod_uid = entities.len();
-        entities.push(Entity {
-            uid: mod_uid,
-            type_id: mt.type_id,
-            category_id: mt.category_id,
-            group_id: mt.group_id,
-            volume: mt.volume,
-            base_attrs: mt.attrs.clone(),
-            effects: mt.effects.clone(),
-            required_skills: extract_required_skills(&mt.attrs),
-            state,
-            other_uid: None,
-        });
+        let mut me = Entity::from_type(mt, state, None);
+        me.populate_req_skills(sde, mt);
+        entities.push(me);
         module_uids.push(mod_uid);
 
         if let Some(ref chg_name) = m_in.charge
             && let Some(ct) = sde.resolve_type(chg_name, Some(CAT_CHARGE))
         {
             let chg_uid = entities.len();
-            entities.push(Entity {
-                uid: chg_uid,
-                type_id: ct.type_id,
-                category_id: ct.category_id,
-                group_id: ct.group_id,
-                volume: ct.volume,
-                base_attrs: ct.attrs.clone(),
-                effects: ct.effects.clone(),
-                required_skills: extract_required_skills(&ct.attrs),
-                state: ModState::Passive,
-                other_uid: Some(mod_uid),
-            });
+            let mut ce = Entity::from_type(ct, ModState::Passive, Some(mod_uid));
+            ce.populate_req_skills(sde, ct);
+            entities.push(ce);
             entities[mod_uid].other_uid = Some(chg_uid);
             charge_uids.push(chg_uid);
         }
     }
 
-    // Drones
-    let mut drone_uids: Vec<(usize, usize)> = Vec::new();
+    // Drones (keep active_opt aligned inside drone_uids so unresolved entries never shift indices)
+    let mut drone_uids: Vec<(usize, usize, Option<usize>)> = Vec::with_capacity(drones.len());
     for d_in in drones {
         if let Some(dt) = sde.resolve_type(&d_in.name, Some(CAT_DRONE)) {
             let d_uid = entities.len();
-            entities.push(Entity {
-                uid: d_uid,
-                type_id: dt.type_id,
-                category_id: dt.category_id,
-                group_id: dt.group_id,
-                volume: dt.volume,
-                base_attrs: dt.attrs.clone(),
-                effects: dt.effects.clone(),
-                required_skills: extract_required_skills(&dt.attrs),
-                state: ModState::Active,
-                other_uid: None,
-            });
-            drone_uids.push((d_uid, d_in.qty.max(1)));
+            let mut de = Entity::from_type(dt, ModState::Active, None);
+            de.populate_req_skills(sde, dt);
+            entities.push(de);
+            drone_uids.push((d_uid, d_in.qty.max(1), d_in.active));
         }
     }
 
@@ -1175,7 +1539,7 @@ fn build_fit_entities(
     owned_uids.push(ship_uid);
     owned_uids.extend_from_slice(&module_uids);
     owned_uids.extend_from_slice(&charge_uids);
-    for &(du, _) in &drone_uids {
+    for &(du, _, _) in &drone_uids {
         owned_uids.push(du);
     }
 
@@ -1195,19 +1559,19 @@ fn build_fit_entities(
 }
 
 fn register_entity_effects(
-    rt: &mut EngineRuntime<'_>,
+    data: &mut EngineData<'_>,
     char_uid: usize,
     ship_uid: usize,
     reg_uids: &[usize],
     module_uids: &[usize],
     owned_uids: &[usize],
 ) {
-    let sde = rt.sde;
+    let sde = data.sde;
     for &src_uid in reg_uids {
-        let state = rt.entities[src_uid].state;
-        let other_uid = rt.entities[src_uid].other_uid;
-        let effs = rt.entities[src_uid].effects.clone();
-        for eid in effs {
+        let state = data.entities[src_uid].state;
+        let other_uid = data.entities[src_uid].other_uid;
+        let effs = data.entities[src_uid].effects(sde);
+        for &eid in effs {
             if eid == EFF_SKILL_EFFECT || eid == EFF_ONLINE {
                 continue;
             }
@@ -1217,7 +1581,7 @@ fn register_entity_effects(
             if !effect_is_active(state, ed.effect_category) {
                 continue;
             }
-            if apply_builtin_effect(rt, ship_uid, src_uid, eid) {
+            if apply_builtin_effect(data, ship_uid, src_uid, eid) {
                 continue;
             }
             let mod_ctx = ModifierTargetCtx {
@@ -1229,14 +1593,14 @@ fn register_entity_effects(
                 owned_uids,
             };
             for m in &ed.modifiers {
-                apply_dogma_modifier(rt, m, eid, &mod_ctx);
+                apply_dogma_modifier(data, m, eid, &mod_ctx);
             }
         }
     }
 }
 
 fn apply_builtin_effect(
-    rt: &mut EngineRuntime<'_>,
+    data: &mut EngineData<'_>,
     ship_uid: usize,
     src_uid: usize,
     eid: i32,
@@ -1250,8 +1614,8 @@ fn apply_builtin_effect(
     };
     match eid {
         EFF_MWD => {
-            rt.add_modifier(ship_uid, ATTR_MASS, mk(ATTR_MASS_ADDITION, OP_MOD_ADD));
-            rt.add_modifier(
+            data.add_modifier(ship_uid, ATTR_MASS, mk(ATTR_MASS_ADDITION, OP_MOD_ADD));
+            data.add_modifier(
                 ship_uid,
                 ATTR_SIG_RADIUS,
                 mk(ATTR_SIG_RADIUS_BONUS, OP_POST_PERCENT),
@@ -1259,7 +1623,7 @@ fn apply_builtin_effect(
             true
         }
         EFF_AB => {
-            rt.add_modifier(ship_uid, ATTR_MASS, mk(ATTR_MASS_ADDITION, OP_MOD_ADD));
+            data.add_modifier(ship_uid, ATTR_MASS, mk(ATTR_MASS_ADDITION, OP_MOD_ADD));
             true
         }
         EFF_ADAPTIVE_ARMOR_HARDENER => {
@@ -1269,19 +1633,19 @@ fn apply_builtin_effect(
                 ATTR_ARMOR_KIN_RES,
                 ATTR_ARMOR_THM_RES,
             ] {
-                rt.add_modifier(ship_uid, ra, mk(ra, OP_PRE_MUL));
+                data.add_modifier(ship_uid, ra, mk(ra, OP_PRE_MUL));
             }
             true
         }
         EFF_HARDPOINT_MODIFIER => {
-            rt.add_modifier(ship_uid, ATTR_TURRET_SLOTS, mk(1368, OP_MOD_ADD));
-            rt.add_modifier(ship_uid, ATTR_LAUNCHER_SLOTS, mk(1369, OP_MOD_ADD));
+            data.add_modifier(ship_uid, ATTR_TURRET_SLOTS, mk(1368, OP_MOD_ADD));
+            data.add_modifier(ship_uid, ATTR_LAUNCHER_SLOTS, mk(1369, OP_MOD_ADD));
             true
         }
         EFF_SLOT_MODIFIER => {
-            rt.add_modifier(ship_uid, ATTR_HI_SLOTS, mk(1374, OP_MOD_ADD));
-            rt.add_modifier(ship_uid, ATTR_MED_SLOTS, mk(1375, OP_MOD_ADD));
-            rt.add_modifier(ship_uid, ATTR_LOW_SLOTS, mk(1376, OP_MOD_ADD));
+            data.add_modifier(ship_uid, ATTR_HI_SLOTS, mk(1374, OP_MOD_ADD));
+            data.add_modifier(ship_uid, ATTR_MED_SLOTS, mk(1375, OP_MOD_ADD));
+            data.add_modifier(ship_uid, ATTR_LOW_SLOTS, mk(1376, OP_MOD_ADD));
             true
         }
         _ => false,
@@ -1298,7 +1662,7 @@ struct ModifierTargetCtx<'a> {
 }
 
 fn apply_dogma_modifier(
-    rt: &mut EngineRuntime<'_>,
+    data: &mut EngineData<'_>,
     m: &DogmaModifierDef,
     eid: i32,
     ctx: &ModifierTargetCtx<'_>,
@@ -1310,42 +1674,46 @@ fn apply_dogma_modifier(
         effect_id: eid,
         penalized_override: None,
     };
-    match m.func.as_str() {
-        "ItemModifier" => {
-            let tgt = match m.domain.as_str() {
-                "shipID" => Some(ctx.ship_uid),
-                "charID" => Some(ctx.char_uid),
-                "itemID" => Some(ctx.src_uid),
-                "otherID" => ctx.other_uid,
-                _ => None,
+    match m.func {
+        DogmaFunc::ItemModifier => {
+            let tgt = match m.domain {
+                DogmaDomain::ShipId => Some(ctx.ship_uid),
+                DogmaDomain::CharId => Some(ctx.char_uid),
+                DogmaDomain::ItemId => Some(ctx.src_uid),
+                DogmaDomain::OtherId => ctx.other_uid,
+                DogmaDomain::Unknown => None,
             };
             if let Some(t_uid) = tgt {
-                rt.add_modifier(t_uid, m.modified_attr, spec);
+                data.add_modifier(t_uid, m.modified_attr, spec);
             }
         }
-        "LocationModifier" if m.domain == "shipID" => {
+        DogmaFunc::LocationModifier if m.domain == DogmaDomain::ShipId => {
             for &mu in ctx.module_uids {
-                rt.add_modifier(mu, m.modified_attr, spec);
+                data.add_modifier(mu, m.modified_attr, spec);
             }
         }
-        "LocationGroupModifier" if m.domain == "shipID" && m.group_id > 0 => {
+        DogmaFunc::LocationGroupModifier if m.domain == DogmaDomain::ShipId && m.group_id > 0 => {
             for &mu in ctx.module_uids {
-                if rt.entities[mu].group_id == m.group_id {
-                    rt.add_modifier(mu, m.modified_attr, spec);
+                if data.entities[mu].group_id == m.group_id {
+                    data.add_modifier(mu, m.modified_attr, spec);
                 }
             }
         }
-        "LocationRequiredSkillModifier" if m.domain == "shipID" && m.skill_type_id > 0 => {
+        DogmaFunc::LocationRequiredSkillModifier
+            if m.domain == DogmaDomain::ShipId && m.skill_type_id > 0 =>
+        {
             for &mu in ctx.module_uids {
-                if rt.entities[mu].required_skills.contains(&m.skill_type_id) {
-                    rt.add_modifier(mu, m.modified_attr, spec);
+                if data.entities[mu].has_required_skill(m.skill_type_id) {
+                    data.add_modifier(mu, m.modified_attr, spec);
                 }
             }
         }
-        "OwnerRequiredSkillModifier" if m.domain == "charID" && m.skill_type_id > 0 => {
+        DogmaFunc::OwnerRequiredSkillModifier
+            if m.domain == DogmaDomain::CharId && m.skill_type_id > 0 =>
+        {
             for &ou in ctx.owned_uids {
-                if rt.entities[ou].required_skills.contains(&m.skill_type_id) {
-                    rt.add_modifier(ou, m.modified_attr, spec);
+                if data.entities[ou].has_required_skill(m.skill_type_id) {
+                    data.add_modifier(ou, m.modified_attr, spec);
                 }
             }
         }
@@ -1354,38 +1722,61 @@ fn apply_dogma_modifier(
 }
 
 fn evaluate_resources_and_slots(
-    rt: &mut EngineRuntime<'_>,
+    data: &EngineData<'_>,
+    state: &mut EngineEvalState,
     ship_uid: usize,
     ship_name: &str,
     module_uids: &[usize],
     result: &mut DogmaFitResult,
 ) {
-    let sde = rt.sde;
-    result.high_slots_max = rt.get_attr(ship_uid, ATTR_HI_SLOTS).round().max(0.0) as usize;
-    result.med_slots_max = rt.get_attr(ship_uid, ATTR_MED_SLOTS).round().max(0.0) as usize;
-    result.low_slots_max = rt.get_attr(ship_uid, ATTR_LOW_SLOTS).round().max(0.0) as usize;
-    result.rig_slots_max = rt.get_attr(ship_uid, ATTR_RIG_SLOTS).round().max(0.0) as usize;
-    result.sub_slots_max = rt.get_attr(ship_uid, ATTR_SUBSYSTEM_SLOTS).round().max(0.0) as usize;
-    result.turrets_max = rt.get_attr(ship_uid, ATTR_TURRET_SLOTS).round().max(0.0) as usize;
-    result.launchers_max = rt.get_attr(ship_uid, ATTR_LAUNCHER_SLOTS).round().max(0.0) as usize;
+    let sde = data.sde;
+    result.high_slots_max = data
+        .get_attr(state, ship_uid, ATTR_HI_SLOTS)
+        .round()
+        .max(0.0) as usize;
+    result.med_slots_max = data
+        .get_attr(state, ship_uid, ATTR_MED_SLOTS)
+        .round()
+        .max(0.0) as usize;
+    result.low_slots_max = data
+        .get_attr(state, ship_uid, ATTR_LOW_SLOTS)
+        .round()
+        .max(0.0) as usize;
+    result.rig_slots_max = data
+        .get_attr(state, ship_uid, ATTR_RIG_SLOTS)
+        .round()
+        .max(0.0) as usize;
+    result.sub_slots_max = data
+        .get_attr(state, ship_uid, ATTR_SUBSYSTEM_SLOTS)
+        .round()
+        .max(0.0) as usize;
+    result.turrets_max = data
+        .get_attr(state, ship_uid, ATTR_TURRET_SLOTS)
+        .round()
+        .max(0.0) as usize;
+    result.launchers_max = data
+        .get_attr(state, ship_uid, ATTR_LAUNCHER_SLOTS)
+        .round()
+        .max(0.0) as usize;
 
-    result.cpu_max = rt.get_attr(ship_uid, ATTR_CPU_OUTPUT);
-    result.pg_max = rt.get_attr(ship_uid, ATTR_POWER_OUTPUT);
-    result.cal_max = rt.get_attr(ship_uid, ATTR_UPGRADE_CAPACITY);
+    result.cpu_max = data.get_attr(state, ship_uid, ATTR_CPU_OUTPUT);
+    result.pg_max = data.get_attr(state, ship_uid, ATTR_POWER_OUTPUT);
+    result.cal_max = data.get_attr(state, ship_uid, ATTR_UPGRADE_CAPACITY);
 
-    let mut group_counts: HashMap<i32, usize> = HashMap::new();
-    let ship_rig_size = rt.get_attr(ship_uid, ATTR_RIG_SIZE).round() as i32;
+    let mut group_counts: FxHashMap<i32, usize> =
+        FxHashMap::with_capacity_and_hasher(module_uids.len(), Default::default());
+    let ship_rig_size = data.get_attr(state, ship_uid, ATTR_RIG_SIZE).round() as i32;
 
     for &mu in module_uids {
-        if rt.entities[mu].state != ModState::Offline {
-            result.cpu_used += rt.get_attr(mu, ATTR_CPU);
-            result.pg_used += rt.get_attr(mu, ATTR_POWER);
+        if data.entities[mu].state != ModState::Offline {
+            result.cpu_used += data.get_attr(state, mu, ATTR_CPU);
+            result.pg_used += data.get_attr(state, mu, ATTR_POWER);
         }
-        result.cal_used += rt.get_attr(mu, ATTR_UPGRADE_COST);
-        let tid = rt.entities[mu].type_id;
-        let gid = rt.entities[mu].group_id;
+        result.cal_used += data.get_attr(state, mu, ATTR_UPGRADE_COST);
+        let tid = data.entities[mu].type_id;
+        let gid = data.entities[mu].group_id;
         *group_counts.entry(gid).or_insert(0) += 1;
-        if let Some(mt) = sde.types.get(&tid) {
+        if let Some(mt) = sde.type_by_id(tid) {
             if sde.is_turret(mt) {
                 result.turrets_used += 1;
             }
@@ -1404,13 +1795,14 @@ fn evaluate_resources_and_slots(
         }
     }
 
-    let mut warned_groups: HashSet<i32> = HashSet::new();
+    let mut warned_groups: FxHashSet<i32> =
+        FxHashSet::with_capacity_and_hasher(8, Default::default());
     for &mu in module_uids {
-        let gid = rt.entities[mu].group_id;
+        let gid = data.entities[mu].group_id;
         if warned_groups.contains(&gid) {
             continue;
         }
-        let max_grp = rt.get_attr(mu, ATTR_MAX_GROUP_FITTED).round() as usize;
+        let max_grp = data.get_attr(state, mu, ATTR_MAX_GROUP_FITTED).round() as usize;
         if max_grp > 0 {
             let cnt = group_counts.get(&gid).copied().unwrap_or(0);
             if cnt > max_grp {
@@ -1458,16 +1850,26 @@ fn evaluate_resources_and_slots(
 }
 
 fn evaluate_defense_and_tank(
-    rt: &mut EngineRuntime<'_>,
+    data: &EngineData<'_>,
+    state: &mut EngineEvalState,
     ship_uid: usize,
     module_uids: &[usize],
     result: &mut DogmaFitResult,
 ) {
-    let shield_hp = rt.get_attr(ship_uid, ATTR_SHIELD_CAPACITY).max(0.0);
-    let armor_hp = rt.get_attr(ship_uid, ATTR_ARMOR_HP).max(0.0);
-    let hull_hp = rt.get_attr(ship_uid, ATTR_HP).max(0.0);
+    let shield_hp = data
+        .get_attr(state, ship_uid, ATTR_SHIELD_CAPACITY)
+        .max(0.0);
+    let armor_hp = data.get_attr(state, ship_uid, ATTR_ARMOR_HP).max(0.0);
+    let hull_hp = data.get_attr(state, ship_uid, ATTR_HP).max(0.0);
 
-    let mut get_res = |aid: i32| -> f64 { 1.0 - rt.get_attr(ship_uid, aid).clamp(0.001, 1.0) };
+    let mut get_res = |aid: i32| -> f64 {
+        let v = data.get_attr(state, ship_uid, aid);
+        if v.is_finite() {
+            1.0 - v.clamp(0.001, 1.0)
+        } else {
+            0.0
+        }
+    };
     let shield_resists = ResistProfile {
         em: get_res(ATTR_SHIELD_EM_RES),
         thermal: get_res(ATTR_SHIELD_THM_RES),
@@ -1518,7 +1920,7 @@ fn evaluate_defense_and_tank(
             hull_resists.explosive,
         ));
 
-    let sh_rech_s = (rt.get_attr(ship_uid, ATTR_SHIELD_RECHARGE_RATE) / 1000.0).max(0.1);
+    let sh_rech_s = (data.get_attr(state, ship_uid, ATTR_SHIELD_RECHARGE_RATE) / 1000.0).max(0.1);
     let passive_sh_hps = if shield_hp > 0.0 {
         2.5 * shield_hp / sh_rech_s
     } else {
@@ -1530,29 +1932,29 @@ fn evaluate_defense_and_tank(
     let mut active_armor_hps = 0.0;
     for &mu in module_uids {
         if !matches!(
-            rt.entities[mu].state,
+            data.entities[mu].state,
             ModState::Active | ModState::Overheated
         ) {
             continue;
         }
-        let effs = &rt.entities[mu].effects;
+        let effs = data.entities[mu].effects(data.sde);
         let is_sh =
             effs.contains(&EFF_SHIELD_BOOSTING) || effs.contains(&EFF_FUELED_SHIELD_BOOSTING);
         let is_ar = effs.contains(&EFF_ARMOR_REPAIR) || effs.contains(&EFF_FUELED_ARMOR_REPAIR);
         let is_fueled_ar = effs.contains(&EFF_FUELED_ARMOR_REPAIR);
-        let has_chg = rt.entities[mu].other_uid.is_some();
+        let has_chg = data.entities[mu].other_uid.is_some();
         if is_sh {
-            let amt = rt.get_attr(mu, ATTR_SHIELD_BONUS);
-            let dur_s = rt.get_attr(mu, ATTR_DURATION) / 1000.0;
+            let amt = data.get_attr(state, mu, ATTR_SHIELD_BONUS);
+            let dur_s = data.get_attr(state, mu, ATTR_DURATION) / 1000.0;
             if amt > 0.0 && dur_s > 0.0 {
                 active_shield_hps += amt / dur_s;
             }
         }
         if is_ar {
-            let mut amt = rt.get_attr(mu, ATTR_ARMOR_DAMAGE_AMOUNT);
-            let dur_s = rt.get_attr(mu, ATTR_DURATION) / 1000.0;
+            let mut amt = data.get_attr(state, mu, ATTR_ARMOR_DAMAGE_AMOUNT);
+            let dur_s = data.get_attr(state, mu, ATTR_DURATION) / 1000.0;
             if is_fueled_ar && has_chg {
-                let mult = rt.get_attr(mu, ATTR_CHARGED_ARMOR_DMG_MULT);
+                let mult = data.get_attr(state, mu, ATTR_CHARGED_ARMOR_DMG_MULT);
                 if mult > 0.0 {
                     amt *= mult;
                 }
@@ -1585,13 +1987,14 @@ fn evaluate_defense_and_tank(
 }
 
 fn evaluate_module_offense(
-    rt: &mut EngineRuntime<'_>,
+    data: &EngineData<'_>,
+    state: &mut EngineEvalState,
     char_uid: usize,
     module_uids: &[usize],
     result: &mut DogmaFitResult,
 ) {
-    let sde = rt.sde;
-    let missile_mult = rt.get_attr(char_uid, ATTR_MISSILE_DMG_MULT);
+    let sde = data.sde;
+    let missile_mult = data.get_attr(state, char_uid, ATTR_MISSILE_DMG_MULT);
     let missile_mult = if missile_mult > 0.0 {
         missile_mult
     } else {
@@ -1600,12 +2003,11 @@ fn evaluate_module_offense(
     result.modules = Vec::with_capacity(module_uids.len());
 
     for &mu in module_uids {
-        let tid = rt.entities[mu].type_id;
-        let state = rt.entities[mu].state;
-        let active = matches!(state, ModState::Active | ModState::Overheated);
-        let (mod_name, slot_str) = sde
-            .types
-            .get(&tid)
+        let tid = data.entities[mu].type_id;
+        let mod_state = data.entities[mu].state;
+        let active = matches!(mod_state, ModState::Active | ModState::Overheated);
+        let mt_opt = sde.type_by_id(tid);
+        let (mod_name, slot_str) = mt_opt
             .map(|mt| {
                 (
                     mt.name.clone(),
@@ -1614,24 +2016,24 @@ fn evaluate_module_offense(
             })
             .unwrap_or_else(|| ("Unknown".to_string(), "Other".to_string()));
 
-        let m_cpu = if state == ModState::Offline {
+        let m_cpu = if mod_state == ModState::Offline {
             0.0
         } else {
-            rt.get_attr(mu, ATTR_CPU)
+            data.get_attr(state, mu, ATTR_CPU)
         };
-        let m_pg = if state == ModState::Offline {
+        let m_pg = if mod_state == ModState::Offline {
             0.0
         } else {
-            rt.get_attr(mu, ATTR_POWER)
+            data.get_attr(state, mu, ATTR_POWER)
         };
-        let m_cal = rt.get_attr(mu, ATTR_UPGRADE_COST);
-        let m_cap = rt.get_attr(mu, ATTR_CAP_NEED);
+        let m_cal = data.get_attr(state, mu, ATTR_UPGRADE_COST);
+        let m_cap = data.get_attr(state, mu, ATTR_CAP_NEED);
         let dur_ms = {
-            let d = rt.get_attr(mu, ATTR_DURATION);
+            let d = data.get_attr(state, mu, ATTR_DURATION);
             if d > 0.0 {
                 d
             } else {
-                rt.get_attr(mu, ATTR_SPEED)
+                data.get_attr(state, mu, ATTR_SPEED)
             }
         };
         let mut missile_range_km = 0.0;
@@ -1639,16 +2041,16 @@ fn evaluate_module_offense(
         let mut m_volley = 0.0;
 
         if active
-            && let Some(cu) = rt.entities[mu].other_uid
-            && let Some(mt) = sde.types.get(&tid)
+            && let Some(cu) = data.entities[mu].other_uid
+            && let Some(mt) = mt_opt
         {
-            let dmg_sum = rt.get_attr(cu, ATTR_EM_DMG)
-                + rt.get_attr(cu, ATTR_THM_DMG)
-                + rt.get_attr(cu, ATTR_KIN_DMG)
-                + rt.get_attr(cu, ATTR_EXP_DMG);
-            let cycle_s = rt.get_attr(mu, ATTR_SPEED) / 1000.0;
+            let dmg_sum = data.get_attr(state, cu, ATTR_EM_DMG)
+                + data.get_attr(state, cu, ATTR_THM_DMG)
+                + data.get_attr(state, cu, ATTR_KIN_DMG)
+                + data.get_attr(state, cu, ATTR_EXP_DMG);
+            let cycle_s = data.get_attr(state, mu, ATTR_SPEED) / 1000.0;
             if sde.is_turret(mt) && dmg_sum > 0.0 && cycle_s > 0.0 {
-                let dm = rt.get_attr(mu, ATTR_DAMAGE_MULT);
+                let dm = data.get_attr(state, mu, ATTR_DAMAGE_MULT);
                 let dm = if dm > 0.0 { dm } else { 1.0 };
                 m_volley = dmg_sum * dm;
                 m_dps = m_volley / cycle_s;
@@ -1656,8 +2058,8 @@ fn evaluate_module_offense(
                 result.alpha_volley += m_volley;
                 result.turret_dps += m_dps;
             } else if sde.is_launcher(mt) {
-                let m_vel = rt.get_attr(cu, ATTR_MAX_VELOCITY);
-                let m_delay_ms = rt.get_attr(cu, ATTR_EXPLOSION_DELAY);
+                let m_vel = data.get_attr(state, cu, ATTR_MAX_VELOCITY);
+                let m_delay_ms = data.get_attr(state, cu, ATTR_EXPLOSION_DELAY);
                 if m_vel > 0.0 && m_delay_ms > 0.0 {
                     missile_range_km = (m_vel * (m_delay_ms / 1000.0)) / 1000.0;
                 }
@@ -1671,10 +2073,19 @@ fn evaluate_module_offense(
             }
         }
 
+        let state_str = match mod_state {
+            ModState::Passive => "Passive",
+            ModState::Offline => "Offline",
+            ModState::Online => "Online",
+            ModState::Active => "Active",
+            ModState::Overheated => "Overheated",
+        }
+        .to_string();
+
         result.modules.push(ModuleDogmaSummary {
             name: mod_name,
             slot: slot_str,
-            state: format!("{:?}", state),
+            state: state_str,
             cpu: m_cpu,
             pg: m_pg,
             cal: m_cal,
@@ -1682,47 +2093,46 @@ fn evaluate_module_offense(
             duration_s: dur_ms / 1000.0,
             dps: m_dps,
             volley: m_volley,
-            optimal_km: rt.get_attr(mu, ATTR_MAX_RANGE) / 1000.0,
-            falloff_km: rt.get_attr(mu, ATTR_FALLOFF) / 1000.0,
-            tracking: rt.get_attr(mu, ATTR_TRACKING_SPEED),
+            optimal_km: data.get_attr(state, mu, ATTR_MAX_RANGE) / 1000.0,
+            falloff_km: data.get_attr(state, mu, ATTR_FALLOFF) / 1000.0,
+            tracking: data.get_attr(state, mu, ATTR_TRACKING_SPEED),
             missile_range_km,
         });
     }
 }
 
 fn evaluate_drone_offense(
-    rt: &mut EngineRuntime<'_>,
+    data: &EngineData<'_>,
+    state: &mut EngineEvalState,
     char_uid: usize,
     ship_uid: usize,
-    drone_uids: &[(usize, usize)],
-    drones: &[EngineDroneInput],
+    drone_uids: &[(usize, usize, Option<usize>)],
     result: &mut DogmaFitResult,
 ) {
-    let sde = rt.sde;
-    result.drone_bw_max = rt.get_attr(ship_uid, ATTR_DRONE_BANDWIDTH);
-    result.drone_bay_max = rt.get_attr(ship_uid, ATTR_DRONE_CAPACITY);
+    let sde = data.sde;
+    result.drone_bw_max = data.get_attr(state, ship_uid, ATTR_DRONE_BANDWIDTH);
+    result.drone_bay_max = data.get_attr(state, ship_uid, ATTR_DRONE_CAPACITY);
     let max_active_drones = {
-        let v = rt.get_attr(char_uid, 353).round().clamp(0.0, 5.0) as usize;
+        let v = data.get_attr(state, char_uid, 353).round().clamp(0.0, 5.0) as usize;
         if v == 0 { 5 } else { v }
     };
 
-    for (idx, &(du, qty)) in drone_uids.iter().enumerate() {
-        let vol = rt.entities[du].volume;
-        let bw = rt.get_attr(du, ATTR_DRONE_BANDWIDTH_USED);
-        result.drone_bay_used += vol * qty as f64;
-        let desired_active = drones
-            .get(idx)
-            .and_then(|d| d.active)
-            .unwrap_or(qty)
-            .min(qty);
+    for &(du, qty, active_opt) in drone_uids {
+        let vol = data.entities[du].volume.max(0.0);
+        let bw = data.get_attr(state, du, ATTR_DRONE_BANDWIDTH_USED).max(0.0);
+        if vol.is_finite() {
+            result.drone_bay_used += vol * qty as f64;
+        }
+        let remaining_slots = max_active_drones.saturating_sub(result.active_drones_count);
+        let desired_active = active_opt.unwrap_or(qty).min(qty).min(remaining_slots);
 
-        let dmg_sum = rt.get_attr(du, ATTR_EM_DMG)
-            + rt.get_attr(du, ATTR_THM_DMG)
-            + rt.get_attr(du, ATTR_KIN_DMG)
-            + rt.get_attr(du, ATTR_EXP_DMG);
-        let dm = rt.get_attr(du, ATTR_DAMAGE_MULT);
+        let dmg_sum = data.get_attr(state, du, ATTR_EM_DMG)
+            + data.get_attr(state, du, ATTR_THM_DMG)
+            + data.get_attr(state, du, ATTR_KIN_DMG)
+            + data.get_attr(state, du, ATTR_EXP_DMG);
+        let dm = data.get_attr(state, du, ATTR_DAMAGE_MULT);
         let dm = if dm > 0.0 { dm } else { 1.0 };
-        let cycle_s = (rt.get_attr(du, ATTR_SPEED) / 1000.0).max(0.1);
+        let cycle_s = (data.get_attr(state, du, ATTR_SPEED) / 1000.0).max(0.1);
         let per_volley = dmg_sum * dm;
         let per_dps = if dmg_sum > 0.0 {
             per_volley / cycle_s
@@ -1741,12 +2151,13 @@ fn evaluate_drone_offense(
                 result.drone_dps += per_dps;
                 result.drone_volley += per_volley;
                 result.alpha_volley += per_volley;
+            } else {
+                break;
             }
         }
         if launched > 0 {
             let dname = sde
-                .types
-                .get(&rt.entities[du].type_id)
+                .type_by_id(data.entities[du].type_id)
                 .map(|t| t.name.clone())
                 .unwrap_or_else(|| "Drone".to_string());
             result.active_drones.push((dname, launched));
@@ -1756,14 +2167,28 @@ fn evaluate_drone_offense(
 }
 
 fn evaluate_capacitor(
-    rt: &mut EngineRuntime<'_>,
+    data: &EngineData<'_>,
+    state: &mut EngineEvalState,
     ship_uid: usize,
     module_uids: &[usize],
+    cap_scale: &WeatherCapScale,
     result: &mut DogmaFitResult,
 ) {
-    let sde = rt.sde;
-    result.cap_capacity = rt.get_attr(ship_uid, ATTR_CAP_CAPACITY).max(0.0);
-    result.cap_recharge_s = (rt.get_attr(ship_uid, ATTR_RECHARGE_RATE) / 1000.0).max(0.1);
+    let sde = data.sde;
+    let base_cap = data.get_attr(state, ship_uid, ATTR_CAP_CAPACITY).max(0.0);
+    let base_rech = (data.get_attr(state, ship_uid, ATTR_RECHARGE_RATE) / 1000.0).max(0.1);
+    let cap_mult = if cap_scale.cap_capacity_mult.is_finite() {
+        cap_scale.cap_capacity_mult.max(0.1)
+    } else {
+        1.0
+    };
+    let rech_mult = if cap_scale.cap_recharge_mult.is_finite() {
+        cap_scale.cap_recharge_mult.max(0.1)
+    } else {
+        1.0
+    };
+    result.cap_capacity = base_cap * cap_mult;
+    result.cap_recharge_s = (base_rech * rech_mult).max(0.1);
     result.cap_peak_gj_s = if result.cap_capacity > 0.0 {
         2.5 * result.cap_capacity / result.cap_recharge_s
     } else {
@@ -1772,17 +2197,18 @@ fn evaluate_capacitor(
 
     for &mu in module_uids {
         if !matches!(
-            rt.entities[mu].state,
+            data.entities[mu].state,
             ModState::Active | ModState::Overheated
         ) {
             continue;
         }
-        if rt.entities[mu].effects.contains(&EFF_POWER_BOOSTER) {
-            let dur_ms = rt.get_attr(mu, ATTR_DURATION);
+        let effs = data.entities[mu].effects(sde);
+        if effs.contains(&EFF_POWER_BOOSTER) {
+            let dur_ms = data.get_attr(state, mu, ATTR_DURATION);
             if dur_ms > 0.0
-                && let Some(cu) = rt.entities[mu].other_uid
+                && let Some(cu) = data.entities[mu].other_uid
             {
-                let inj = rt.get_attr(cu, ATTR_CAP_BONUS);
+                let inj = data.get_attr(state, cu, ATTR_CAP_BONUS);
                 if inj > 0.0 {
                     let period = dur_ms / 1000.0;
                     result.cap_inject_gj_s += inj / period;
@@ -1794,8 +2220,7 @@ fn evaluate_capacitor(
 
         let mut cap_need = 0.0f64;
         let mut dur_ms = 0.0f64;
-        let effs = rt.entities[mu].effects.clone();
-        for eid in effs {
+        for &eid in effs {
             if eid == EFF_ONLINE {
                 continue;
             }
@@ -1803,29 +2228,31 @@ fn evaluate_capacitor(
                 && matches!(ed.effect_category, 1..=3)
             {
                 if ed.discharge_attr > 0 {
-                    cap_need = cap_need.max(rt.get_attr(mu, ed.discharge_attr));
+                    cap_need = cap_need.max(data.get_attr(state, mu, ed.discharge_attr));
                 }
                 if ed.duration_attr > 0 {
-                    dur_ms = dur_ms.max(rt.get_attr(mu, ed.duration_attr));
+                    dur_ms = dur_ms.max(data.get_attr(state, mu, ed.duration_attr));
                 }
             }
         }
         if cap_need <= 0.0 {
-            cap_need = rt.get_attr(mu, ATTR_CAP_NEED);
+            cap_need = data.get_attr(state, mu, ATTR_CAP_NEED);
         }
         if dur_ms <= 0.0 {
-            let d = rt.get_attr(mu, ATTR_DURATION);
+            let d = data.get_attr(state, mu, ATTR_DURATION);
             dur_ms = if d > 0.0 {
                 d
             } else {
-                rt.get_attr(mu, ATTR_SPEED)
+                data.get_attr(state, mu, ATTR_SPEED)
             };
         }
         if cap_need > 0.0 && dur_ms > 0.0 {
-            let react = rt.get_attr(mu, ATTR_REACTIVATION_DELAY).max(0.0);
+            let react = data.get_attr(state, mu, ATTR_REACTIVATION_DELAY).max(0.0);
             let period = (dur_ms + react) / 1000.0;
-            result.cap_drain_gj_s += cap_need / period;
-            result.cap_events.push((period, cap_need));
+            if period > 0.0 {
+                result.cap_drain_gj_s += cap_need / period;
+                result.cap_events.push((period, cap_need));
+            }
         }
     }
 
@@ -1840,27 +2267,29 @@ fn evaluate_capacitor(
 }
 
 fn evaluate_mobility_and_sensors(
-    rt: &mut EngineRuntime<'_>,
+    data: &EngineData<'_>,
+    state: &mut EngineEvalState,
     char_uid: usize,
     ship_uid: usize,
     module_uids: &[usize],
     result: &mut DogmaFitResult,
 ) {
-    let total_mass = rt.get_attr(ship_uid, ATTR_MASS).max(1.0);
-    let total_agility = rt.get_attr(ship_uid, ATTR_AGILITY).max(0.0);
+    let total_mass = data.get_attr(state, ship_uid, ATTR_MASS).max(1.0);
+    let total_agility = data.get_attr(state, ship_uid, ATTR_AGILITY).max(0.0);
     result.align_time_s = -(0.25f64.ln()) * total_mass * total_agility * 1e-6;
-    result.cold_velocity = rt.get_attr(ship_uid, ATTR_MAX_VELOCITY).max(0.0);
+    result.cold_velocity = data.get_attr(state, ship_uid, ATTR_MAX_VELOCITY).max(0.0);
     result.max_velocity = result.cold_velocity;
     for &mu in module_uids {
         if !matches!(
-            rt.entities[mu].state,
+            data.entities[mu].state,
             ModState::Active | ModState::Overheated
         ) {
             continue;
         }
-        if rt.entities[mu].effects.contains(&EFF_MWD) || rt.entities[mu].effects.contains(&EFF_AB) {
-            let sf = rt.get_attr(mu, ATTR_SPEED_FACTOR);
-            let thrust = rt.get_attr(mu, ATTR_SPEED_BOOST_FACTOR);
+        let effs = data.entities[mu].effects(data.sde);
+        if effs.contains(&EFF_MWD) || effs.contains(&EFF_AB) {
+            let sf = data.get_attr(state, mu, ATTR_SPEED_FACTOR);
+            let thrust = data.get_attr(state, mu, ATTR_SPEED_BOOST_FACTOR);
             if sf > 0.0 && thrust > 0.0 {
                 result.max_velocity =
                     result.cold_velocity * (1.0 + (sf / 100.0) * (thrust / total_mass));
@@ -1868,41 +2297,44 @@ fn evaluate_mobility_and_sensors(
         }
     }
     let base_warp = {
-        let v = rt.get_attr(ship_uid, ATTR_BASE_WARP_SPEED);
+        let v = data.get_attr(state, ship_uid, ATTR_BASE_WARP_SPEED);
         if v > 0.0 { v } else { 1.0 }
     };
     let warp_mult = {
-        let v = rt.get_attr(ship_uid, ATTR_WARP_SPEED_MULT);
+        let v = data.get_attr(state, ship_uid, ATTR_WARP_SPEED_MULT);
         if v > 0.0 { v } else { 1.0 }
     };
     result.warp_speed = base_warp * warp_mult;
-    result.sig_radius = rt.get_attr(ship_uid, ATTR_SIG_RADIUS);
-    result.lock_range_km = rt.get_attr(ship_uid, ATTR_MAX_TARGET_RANGE) / 1000.0;
-    result.scan_resolution = rt.get_attr(ship_uid, ATTR_SCAN_RESOLUTION);
+    result.sig_radius = data.get_attr(state, ship_uid, ATTR_SIG_RADIUS);
+    result.lock_range_km = data.get_attr(state, ship_uid, ATTR_MAX_TARGET_RANGE) / 1000.0;
+    result.scan_resolution = data.get_attr(state, ship_uid, ATTR_SCAN_RESOLUTION);
 
-    let ship_tgt = rt
-        .get_attr(ship_uid, ATTR_MAX_LOCKED_TARGETS)
+    let ship_tgt = data
+        .get_attr(state, ship_uid, ATTR_MAX_LOCKED_TARGETS)
         .round()
         .max(0.0) as usize;
-    let char_tgt = rt
-        .get_attr(char_uid, ATTR_MAX_LOCKED_TARGETS)
+    let char_tgt = data
+        .get_attr(state, char_uid, ATTR_MAX_LOCKED_TARGETS)
         .round()
         .max(0.0) as usize;
     result.max_locked_targets = ship_tgt.min(char_tgt);
 
     let sensors = [
-        ("Radar", rt.get_attr(ship_uid, ATTR_SCAN_RADAR)),
-        ("Ladar", rt.get_attr(ship_uid, ATTR_SCAN_LADAR)),
+        ("Radar", data.get_attr(state, ship_uid, ATTR_SCAN_RADAR)),
+        ("Ladar", data.get_attr(state, ship_uid, ATTR_SCAN_LADAR)),
         (
             "Magnetometric",
-            rt.get_attr(ship_uid, ATTR_SCAN_MAGNETOMETRIC),
+            data.get_attr(state, ship_uid, ATTR_SCAN_MAGNETOMETRIC),
         ),
-        ("Gravimetric", rt.get_attr(ship_uid, ATTR_SCAN_GRAVIMETRIC)),
+        (
+            "Gravimetric",
+            data.get_attr(state, ship_uid, ATTR_SCAN_GRAVIMETRIC),
+        ),
     ];
     let (sensor_type, sensor_strength) = sensors
         .iter()
         .copied()
-        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
         .unwrap_or(("", 0.0));
     result.sensor_type = sensor_type.to_string();
     result.sensor_strength = sensor_strength;
@@ -1919,6 +2351,25 @@ pub fn evaluate_dogma_fit_full(
     skill_level: u8,
     skill_overrides: &HashMap<String, u8>,
 ) -> DogmaFitResult {
+    evaluate_dogma_fit_with_weather(
+        hull_name,
+        &FitBuildInputs {
+            modules,
+            drones,
+            implants,
+            boosters,
+            skill_level,
+            skill_overrides,
+        },
+        &WeatherCapScale::default(),
+    )
+}
+
+pub(crate) fn evaluate_dogma_fit_with_weather(
+    hull_name: &str,
+    inputs: &FitBuildInputs<'_>,
+    cap_scale: &WeatherCapScale,
+) -> DogmaFitResult {
     let sde = dogma_sde();
     let Some(ship_type) = sde.resolve_type(hull_name, Some(CAT_SHIP)) else {
         return DogmaFitResult {
@@ -1929,18 +2380,7 @@ pub fn evaluate_dogma_fit_full(
         };
     };
 
-    let built = build_fit_entities(
-        sde,
-        ship_type,
-        &FitBuildInputs {
-            modules,
-            drones,
-            implants,
-            boosters,
-            skill_level,
-            skill_overrides,
-        },
-    );
+    let built = build_fit_entities(sde, ship_type, inputs);
 
     let mut reg_uids = Vec::with_capacity(
         (built.skill_end - built.skill_start)
@@ -1955,18 +2395,16 @@ pub fn evaluate_dogma_fit_full(
     reg_uids.push(built.ship_uid);
     reg_uids.extend_from_slice(&built.module_uids);
     reg_uids.extend_from_slice(&built.charge_uids);
-    reg_uids.extend(built.drone_uids.iter().map(|&(du, _)| du));
+    reg_uids.extend(built.drone_uids.iter().map(|&(du, _, _)| du));
 
-    let mut rt = EngineRuntime {
+    let mut data = EngineData {
         sde,
         entities: built.entities,
-        modifiers: HashMap::new(),
-        cache: HashMap::new(),
-        computing: HashSet::new(),
+        modifiers: FxHashMap::with_capacity_and_hasher(128, Default::default()),
     };
 
     register_entity_effects(
-        &mut rt,
+        &mut data,
         built.char_uid,
         built.ship_uid,
         &reg_uids,
@@ -1974,6 +2412,7 @@ pub fn evaluate_dogma_fit_full(
         &built.owned_uids,
     );
 
+    let mut state = EngineEvalState::new();
     let mut result = DogmaFitResult {
         hull_found: true,
         hull_name: ship_type.name.clone(),
@@ -1982,25 +2421,46 @@ pub fn evaluate_dogma_fit_full(
     };
 
     evaluate_resources_and_slots(
-        &mut rt,
+        &data,
+        &mut state,
         built.ship_uid,
         &ship_type.name,
         &built.module_uids,
         &mut result,
     );
-    evaluate_defense_and_tank(&mut rt, built.ship_uid, &built.module_uids, &mut result);
-    evaluate_module_offense(&mut rt, built.char_uid, &built.module_uids, &mut result);
+    evaluate_defense_and_tank(
+        &data,
+        &mut state,
+        built.ship_uid,
+        &built.module_uids,
+        &mut result,
+    );
+    evaluate_module_offense(
+        &data,
+        &mut state,
+        built.char_uid,
+        &built.module_uids,
+        &mut result,
+    );
     evaluate_drone_offense(
-        &mut rt,
+        &data,
+        &mut state,
         built.char_uid,
         built.ship_uid,
         &built.drone_uids,
-        drones,
         &mut result,
     );
-    evaluate_capacitor(&mut rt, built.ship_uid, &built.module_uids, &mut result);
+    evaluate_capacitor(
+        &data,
+        &mut state,
+        built.ship_uid,
+        &built.module_uids,
+        cap_scale,
+        &mut result,
+    );
     evaluate_mobility_and_sensors(
-        &mut rt,
+        &data,
+        &mut state,
         built.char_uid,
         built.ship_uid,
         &built.module_uids,

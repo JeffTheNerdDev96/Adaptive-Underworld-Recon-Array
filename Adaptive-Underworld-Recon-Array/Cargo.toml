@@ -16,13 +16,11 @@ name = "aura"
 path = "src/main.rs"
 
 [dependencies]
-eframe = { version = "0.31", default-features = true }
+eframe = { version = "0.31", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
 egui = "0.31"
-egui_extras = { version = "0.31", features = ["image"] }
-image = { version = "0.25", default-features = false, features = ["png"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-regex = "1"
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
 chrono = { version = "0.4", features = ["serde"] }
 crossbeam-channel = "0.5"
 directories = "6"
@@ -32,6 +30,11 @@ rfd = "0.15"
 cpal = "0.15"
 rusty-opus = "1.2"
 zeroize = "1.8"
+
+[build-dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [lints.clippy]
 unwrap_used = "warn"

@@ -16,7 +16,27 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
+
+struct DefaultProjectPaths {
+    config_dir: PathBuf,
+    data_local_dir: PathBuf,
+}
+
+fn default_project_paths() -> Option<&'static DefaultProjectPaths> {
+    static DEFAULT_DIRS: OnceLock<Option<DefaultProjectPaths>> = OnceLock::new();
+    DEFAULT_DIRS
+        .get_or_init(|| {
+            directories::ProjectDirs::from("com", "JeffTheNerdDev96", "AURA").map(|p| {
+                DefaultProjectPaths {
+                    config_dir: p.config_dir().to_path_buf(),
+                    data_local_dir: p.data_local_dir().to_path_buf(),
+                }
+            })
+        })
+        .as_ref()
+}
 
 /// Returns `true` if portable mode is enabled via `AURA_PORTABLE=1` (or `true`/`yes`).
 pub fn is_portable_mode() -> bool {
@@ -34,75 +54,68 @@ fn portable_root() -> PathBuf {
 }
 
 /// Resolve the directory for persistent configuration files (`aura_config.json`,
-/// `aura_saved_fits.json`). Creates the directory if it does not yet exist.
+/// `aura_saved_fits.json`). Does not create directories on read-only lookups.
 pub fn config_dir() -> PathBuf {
-    let dir = if let Ok(custom) = std::env::var("AURA_CONFIG_DIR") {
+    if let Ok(custom) = std::env::var("AURA_CONFIG_DIR") {
         let trimmed = custom.trim();
         if !trimmed.is_empty() {
-            PathBuf::from(trimmed)
-        } else {
-            default_config_dir()
+            return PathBuf::from(trimmed);
         }
-    } else if is_portable_mode() {
+    }
+    if is_portable_mode() {
         portable_root().join("config")
     } else {
         default_config_dir()
-    };
-    let _ = fs::create_dir_all(&dir);
-    dir
+    }
 }
 
 fn default_config_dir() -> PathBuf {
-    directories::ProjectDirs::from("com", "JeffTheNerdDev96", "AURA")
-        .map(|p| p.config_dir().to_path_buf())
+    default_project_paths()
+        .map(|p| p.config_dir.clone())
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// Resolve the directory for local user data files (saved chains, exports).
+/// Does not create directories on read-only lookups.
 pub fn data_dir() -> PathBuf {
-    let dir = if let Ok(custom) = std::env::var("AURA_DATA_DIR") {
+    if let Ok(custom) = std::env::var("AURA_DATA_DIR") {
         let trimmed = custom.trim();
         if !trimmed.is_empty() {
-            PathBuf::from(trimmed)
-        } else {
-            default_data_dir()
+            return PathBuf::from(trimmed);
         }
-    } else if is_portable_mode() {
+    }
+    if is_portable_mode() {
         portable_root().join("data")
     } else {
         default_data_dir()
-    };
-    let _ = fs::create_dir_all(&dir);
-    dir
+    }
 }
 
 fn default_data_dir() -> PathBuf {
-    directories::ProjectDirs::from("com", "JeffTheNerdDev96", "AURA")
-        .map(|p| p.data_local_dir().to_path_buf())
+    default_project_paths()
+        .map(|p| p.data_local_dir.clone())
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// Resolve the directory for diagnostic and crash logs (`crash.log`).
+/// Does not create directories on read-only lookups.
 pub fn logs_dir() -> PathBuf {
-    let dir = if let Ok(custom) = std::env::var("AURA_LOG_DIR") {
+    if let Ok(custom) = std::env::var("AURA_LOG_DIR") {
         let trimmed = custom.trim();
         if !trimmed.is_empty() {
-            PathBuf::from(trimmed)
-        } else {
-            default_logs_dir()
+            return PathBuf::from(trimmed);
         }
-    } else if is_portable_mode() {
+    }
+    if is_portable_mode() {
         portable_root().join("logs")
     } else {
         default_logs_dir()
-    };
-    let _ = fs::create_dir_all(&dir);
-    dir
+    }
 }
 
 fn default_logs_dir() -> PathBuf {
-    directories::ProjectDirs::from("com", "JeffTheNerdDev96", "AURA")
-        .map(|p| p.data_local_dir().join("logs"))
+    default_project_paths()
+        .map(|p| p.data_local_dir.join("logs"))
         .unwrap_or_else(|| PathBuf::from("logs"))
 }
 
@@ -120,6 +133,9 @@ pub fn crash_log_path() -> PathBuf {
 /// inside `logs_dir()`. Safe against missing directories or locked files.
 pub fn cleanup_old_logs(max_age_days: u64) {
     let dir = logs_dir();
+    if !dir.is_dir() {
+        return;
+    }
     let Ok(entries) = fs::read_dir(&dir) else {
         return;
     };

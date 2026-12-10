@@ -11,13 +11,11 @@ use aura_rust::core::{error_handler, paths, version};
 use aura_rust::ui::app::AuraApp;
 
 fn load_app_icon() -> Option<egui::IconData> {
-    let bytes = include_bytes!("../assets/brand/app_icon.png");
-    let img = image::load_from_memory(bytes).ok()?.into_rgba8();
-    let (w, h) = img.dimensions();
+    let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/app_icon_64.rgba"));
     Some(egui::IconData {
-        rgba: img.into_raw(),
-        width: w,
-        height: h,
+        rgba: bytes.to_vec(),
+        width: 64,
+        height: 64,
     })
 }
 

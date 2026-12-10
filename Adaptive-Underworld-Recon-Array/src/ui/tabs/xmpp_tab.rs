@@ -9,11 +9,20 @@
 
 use crate::core::events::{AppEvent, EventBus};
 use crate::subsystems::xmpp_chat::{
-    PingUrgency, XmppConnectionState, XmppMessage, XmppService, parse_broadcast_ping,
+    PingUrgency, XmppConnectionState, XmppMessage, XmppService, classify_and_parse_ping,
 };
 use crate::ui::theme;
 use egui::{Color32, RichText, ScrollArea};
 use std::collections::{BTreeMap, HashMap};
+
+const MAX_UNREAD_MAP_ENTRIES: usize = 512;
+
+struct CachedRosterMember {
+    jid: String,
+    jid_lower: String,
+    name: String,
+    presence: String,
+}
 
 pub struct XmppTabState {
     pub jid: String,
@@ -28,8 +37,20 @@ pub struct XmppTabState {
     pub is_muc_target: bool,
     pub compose_msg: String,
     pub unread_counts: HashMap<String, usize>,
-    pub last_seen_msg_count: usize,
-    pub visual_clear_watermark: usize,
+    pub last_seen_total: u64,
+    pub visual_clear_total: u64,
+    was_connected: bool,
+    cached_sidebar_rev: Option<u64>,
+    cached_filter: String,
+    cached_joined_rooms: Vec<String>,
+    cached_bookmarks: Vec<(String, String)>,
+    cached_directory: Vec<(String, String)>,
+    cached_roster_groups: Vec<(String, Vec<CachedRosterMember>)>,
+    cached_dm_peers: Vec<(String, String)>,
+    cached_msg_rev: Option<u64>,
+    cached_msg_target: String,
+    cached_msg_clear: u64,
+    cached_msg_indices: Vec<usize>,
 }
 
 impl Default for XmppTabState {
@@ -47,8 +68,187 @@ impl Default for XmppTabState {
             is_muc_target: true,
             compose_msg: String::new(),
             unread_counts: HashMap::new(),
-            last_seen_msg_count: 0,
-            visual_clear_watermark: 0,
+            last_seen_total: 0,
+            visual_clear_total: 0,
+            was_connected: false,
+            cached_sidebar_rev: None,
+            cached_filter: String::new(),
+            cached_joined_rooms: Vec::new(),
+            cached_bookmarks: Vec::new(),
+            cached_directory: Vec::new(),
+            cached_roster_groups: Vec::new(),
+            cached_dm_peers: Vec::new(),
+            cached_msg_rev: None,
+            cached_msg_target: String::new(),
+            cached_msg_clear: 0,
+            cached_msg_indices: Vec::new(),
+        }
+    }
+}
+
+impl XmppTabState {
+    fn update_unread_counts(&mut self, xmpp: &XmppService) {
+        let is_live = !matches!(
+            xmpp.state,
+            XmppConnectionState::Disconnected | XmppConnectionState::Error(_)
+        );
+        if is_live {
+            self.was_connected = true;
+        } else if self.was_connected && xmpp.state == XmppConnectionState::Disconnected {
+            self.was_connected = false;
+            self.unread_counts.retain(|k, _| {
+                xmpp.joined_rooms.iter().any(|r| r.eq_ignore_ascii_case(k))
+                    || xmpp.roster.keys().any(|j| j.eq_ignore_ascii_case(k))
+            });
+        }
+
+        let total = xmpp.total_messages_received;
+        if total < self.last_seen_total {
+            self.last_seen_total = total;
+            self.visual_clear_total = self.visual_clear_total.min(total);
+        }
+        let viewing_all =
+            self.active_target == "All Streams" || self.active_target == "Alliance Broadcasts";
+        if total > self.last_seen_total {
+            let new_count = (total.saturating_sub(self.last_seen_total))
+                .min(xmpp.messages.len() as u64) as usize;
+            for msg in xmpp.messages.iter().take(new_count) {
+                if !msg.is_self
+                    && !viewing_all
+                    && !msg.room_or_peer.eq_ignore_ascii_case(&self.active_target)
+                {
+                    let key = msg.room_or_peer.to_ascii_lowercase();
+                    if let Some(cnt) = self.unread_counts.get_mut(&key) {
+                        *cnt = cnt.saturating_add(1);
+                    } else if self.unread_counts.len() < MAX_UNREAD_MAP_ENTRIES {
+                        self.unread_counts.insert(key, 1);
+                    }
+                }
+            }
+            self.last_seen_total = total;
+        }
+    }
+
+    fn ensure_sidebar_cached(&mut self, xmpp: &XmppService) {
+        let rev = xmpp.revision();
+        if self.cached_sidebar_rev == Some(rev) && self.cached_filter == self.filter_channels {
+            return;
+        }
+        self.cached_sidebar_rev = Some(rev);
+        self.cached_filter.clone_from(&self.filter_channels);
+        let filter_q = self.filter_channels.trim().to_ascii_lowercase();
+
+        self.cached_joined_rooms.clear();
+        for room in &xmpp.joined_rooms {
+            if filter_q.is_empty() || room.to_ascii_lowercase().contains(&filter_q) {
+                self.cached_joined_rooms.push(room.clone());
+            }
+        }
+        self.cached_joined_rooms
+            .sort_by_key(|a| a.to_ascii_lowercase());
+
+        self.cached_bookmarks.clear();
+        for bm in xmpp.bookmarked_rooms.values() {
+            if xmpp
+                .joined_rooms
+                .iter()
+                .any(|r| r.eq_ignore_ascii_case(&bm.jid))
+            {
+                continue;
+            }
+            if !filter_q.is_empty()
+                && !bm.jid.to_ascii_lowercase().contains(&filter_q)
+                && !bm.name.to_ascii_lowercase().contains(&filter_q)
+            {
+                continue;
+            }
+            self.cached_bookmarks
+                .push((bm.jid.clone(), bm.name.clone()));
+        }
+        self.cached_bookmarks.sort_by(|a, b| {
+            a.1.to_ascii_lowercase()
+                .cmp(&b.1.to_ascii_lowercase())
+                .then_with(|| a.0.cmp(&b.0))
+        });
+
+        self.cached_directory.clear();
+        for dir in xmpp.directory_rooms.values() {
+            if !filter_q.is_empty()
+                && !dir.jid.to_ascii_lowercase().contains(&filter_q)
+                && !dir.name.to_ascii_lowercase().contains(&filter_q)
+            {
+                continue;
+            }
+            self.cached_directory
+                .push((dir.jid.clone(), dir.name.clone()));
+        }
+        self.cached_directory.sort_by(|a, b| {
+            a.1.to_ascii_lowercase()
+                .cmp(&b.1.to_ascii_lowercase())
+                .then_with(|| a.0.cmp(&b.0))
+        });
+
+        let mut by_group: BTreeMap<String, Vec<CachedRosterMember>> = BTreeMap::new();
+        self.cached_dm_peers.clear();
+        for contact in xmpp.roster.values() {
+            if contact.is_direct_chat {
+                self.cached_dm_peers
+                    .push((contact.jid.to_ascii_lowercase(), contact.name.clone()));
+            }
+            if !filter_q.is_empty()
+                && !contact.jid.to_ascii_lowercase().contains(&filter_q)
+                && !contact.name.to_ascii_lowercase().contains(&filter_q)
+            {
+                continue;
+            }
+            let grp = if contact.group.trim().is_empty() {
+                "Contacts".to_string()
+            } else {
+                contact.group.clone()
+            };
+            by_group.entry(grp).or_default().push(CachedRosterMember {
+                jid: contact.jid.clone(),
+                jid_lower: contact.jid.to_ascii_lowercase(),
+                name: contact.name.clone(),
+                presence: contact.presence.clone(),
+            });
+        }
+        self.cached_roster_groups.clear();
+        for (grp, mut members) in by_group {
+            members.sort_by(|a, b| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+                    .then_with(|| a.jid.cmp(&b.jid))
+            });
+            self.cached_roster_groups.push((grp, members));
+        }
+    }
+
+    fn ensure_messages_cached(&mut self, xmpp: &XmppService) {
+        let rev = xmpp.revision();
+        if self.cached_msg_rev == Some(rev)
+            && self.cached_msg_target == self.active_target
+            && self.cached_msg_clear == self.visual_clear_total
+        {
+            return;
+        }
+        self.cached_msg_rev = Some(rev);
+        self.cached_msg_target.clone_from(&self.active_target);
+        self.cached_msg_clear = self.visual_clear_total;
+        self.cached_msg_indices.clear();
+
+        let show_all =
+            self.active_target == "All Streams" || self.active_target == "Alliance Broadcasts";
+        let visible_count = (xmpp
+            .total_messages_received
+            .saturating_sub(self.visual_clear_total))
+        .min(xmpp.messages.len() as u64) as usize;
+
+        for (idx, m) in xmpp.messages.iter().take(visible_count).enumerate() {
+            if show_all || m.room_or_peer.eq_ignore_ascii_case(&self.active_target) {
+                self.cached_msg_indices.push(idx);
+            }
         }
     }
 }
@@ -73,24 +273,26 @@ fn presence_dot(p: &str) -> (&'static str, Color32) {
     }
 }
 
-pub fn show(ui: &mut egui::Ui, state: &mut XmppTabState, xmpp: &mut XmppService, bus: &EventBus) {
-    // Track per-room / per-DM unread counts whenever new messages arrive
-    if xmpp.messages.len() > state.last_seen_msg_count {
-        let delta = xmpp.messages.len() - state.last_seen_msg_count;
-        for msg in xmpp.messages.iter().take(delta) {
-            if !msg.is_self && !msg.room_or_peer.eq_ignore_ascii_case(&state.active_target) {
-                *state
-                    .unread_counts
-                    .entry(msg.room_or_peer.to_ascii_lowercase())
-                    .or_insert(0) += 1;
-            }
-        }
-        state.last_seen_msg_count = xmpp.messages.len();
-    } else if xmpp.messages.len() < state.last_seen_msg_count {
-        state.last_seen_msg_count = xmpp.messages.len();
+fn flatten_single_line(s: &str) -> String {
+    if !s.contains(['\n', '\r']) {
+        return s.to_string();
     }
+    let mut out = String::with_capacity(s.len());
+    for (i, line) in s
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .enumerate()
+    {
+        if i > 0 {
+            out.push_str(" · ");
+        }
+        out.push_str(line);
+    }
+    out
+}
 
-    // Top ephemeral session card (credentials held in memory only)
+fn show_session_header(ui: &mut egui::Ui, state: &mut XmppTabState, xmpp: &mut XmppService) {
     theme::card_frame().show(ui, |ui| {
         ui.horizontal(|ui| {
             theme::tab_kicker(ui, "XMPP");
@@ -113,14 +315,26 @@ pub fn show(ui: &mut egui::Ui, state: &mut XmppTabState, xmpp: &mut XmppService,
 
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Pilot JID:").small());
-            ui.add(egui::TextEdit::singleline(&mut state.jid).desired_width(240.0).hint_text("pilot@example.com"));
+            ui.add(
+                egui::TextEdit::singleline(&mut state.jid)
+                    .desired_width(240.0)
+                    .hint_text("pilot@example.com"),
+            );
             ui.label(RichText::new("Password:").small());
-            ui.add(egui::TextEdit::singleline(&mut state.password).password(true).desired_width(220.0));
+            ui.add(
+                egui::TextEdit::singleline(&mut state.password)
+                    .password(true)
+                    .desired_width(220.0),
+            );
         });
 
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Host:").small());
-            ui.add(egui::TextEdit::singleline(&mut state.host_override).desired_width(200.0).hint_text("Optional host"));
+            ui.add(
+                egui::TextEdit::singleline(&mut state.host_override)
+                    .desired_width(200.0)
+                    .hint_text("Optional host"),
+            );
             ui.label(RichText::new("Port:").small());
             ui.add(egui::DragValue::new(&mut state.port).range(1..=65535));
             if ui.checkbox(&mut state.direct_tls, "Direct TLS").changed() {
@@ -142,8 +356,12 @@ pub fn show(ui: &mut egui::Ui, state: &mut XmppTabState, xmpp: &mut XmppService,
                     if ui.add(theme::slate_button("Disconnect")).clicked() {
                         xmpp.disconnect();
                         state.password.clear();
+                        state.unread_counts.clear();
+                        state.was_connected = false;
                     }
-                } else if ui.add(theme::crimson_button("Connect")).clicked() && !state.jid.trim().is_empty() {
+                } else if ui.add(theme::crimson_button("Connect")).clicked()
+                    && !state.jid.trim().is_empty()
+                {
                     let pw = std::mem::take(&mut state.password);
                     xmpp.connect(crate::subsystems::xmpp_chat::XmppConnectParams {
                         jid: state.jid.clone(),
@@ -158,16 +376,20 @@ pub fn show(ui: &mut egui::Ui, state: &mut XmppTabState, xmpp: &mut XmppService,
             });
         });
     });
+}
 
-    // Main 2-column split: Left Channels Sidebar (30%) + Right Stream (70%)
-    let left_w = (ui.available_width() * 0.30).clamp(220.0, 320.0);
-    let filter_q = state.filter_channels.trim().to_ascii_lowercase();
+fn show_sidebar(ui: &mut egui::Ui, state: &mut XmppTabState, xmpp: &mut XmppService, left_w: f32) {
     let nick_default = state.jid.split('@').next().unwrap_or("Pilot").to_string();
 
     egui::SidePanel::left("xmpp_left_sidebar")
         .resizable(true)
         .default_width(left_w)
-        .frame(egui::Frame::NONE.inner_margin(egui::Margin { left: 0, right: 8, top: 0, bottom: 0 }))
+        .frame(egui::Frame::NONE.inner_margin(egui::Margin {
+            left: 0,
+            right: 8,
+            top: 0,
+            bottom: 0,
+        }))
         .show_inside(ui, |ui| {
             theme::card_frame().show(ui, |ui| {
                 ui.set_min_height(ui.available_height());
@@ -177,159 +399,194 @@ pub fn show(ui: &mut egui::Ui, state: &mut XmppTabState, xmpp: &mut XmppService,
                         .hint_text("Filter channels or pilots..."),
                 );
 
+                state.ensure_sidebar_cached(xmpp);
+
                 let list_h = (ui.available_height() - 88.0).max(140.0);
                 let mut leave_room_target: Option<String> = None;
                 let mut join_room_target: Option<String> = None;
+                let mut select_dm: Option<(String, String)> = None;
 
                 theme::well_frame().show(ui, |ui| {
                     ui.set_min_size(egui::vec2(ui.available_width(), list_h));
-                    ScrollArea::vertical().id_salt("xmpp_rooms_tree").max_height(list_h).show(ui, |ui| {
-                        if ui
-                            .selectable_label(state.active_target == "All Streams", "📡 All Streams")
-                            .clicked()
-                        {
-                            state.active_target = "All Streams".to_string();
-                            state.is_muc_target = true;
-                        }
-                        ui.separator();
-
-                        egui::CollapsingHeader::new(
-                            RichText::new("Alliance Channels & Bookmarks").color(theme::CARTEL_VERMILION).small(),
-                        )
-                        .default_open(true)
+                    ScrollArea::vertical()
+                        .id_salt("xmpp_rooms_tree")
+                        .max_height(list_h)
                         .show(ui, |ui| {
-                            for room in &xmpp.joined_rooms {
-                                if !filter_q.is_empty() && !room.to_ascii_lowercase().contains(&filter_q) {
-                                    continue;
-                                }
-                                let unread = *state.unread_counts.get(&room.to_ascii_lowercase()).unwrap_or(&0);
-                                let lbl = if unread > 0 {
-                                    format!("{} ({})", room, unread)
-                                } else {
-                                    room.clone()
-                                };
-                                ui.horizontal(|ui| {
-                                    if ui.selectable_label(state.active_target == *room, lbl).clicked() {
-                                        state.active_target = room.clone();
-                                        state.is_muc_target = true;
-                                        state.unread_counts.remove(&room.to_ascii_lowercase());
-                                    }
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if ui.small_button("×").on_hover_text("Leave room").clicked() {
-                                            leave_room_target = Some(room.clone());
-                                        }
-                                    });
-                                });
+                            if ui
+                                .selectable_label(
+                                    state.active_target == "All Streams",
+                                    "📡 All Streams",
+                                )
+                                .clicked()
+                            {
+                                state.active_target = "All Streams".to_string();
+                                state.is_muc_target = true;
+                                state.unread_counts.clear();
                             }
-                            for bm in xmpp.bookmarked_rooms.values() {
-                                if xmpp.joined_rooms.iter().any(|r| r.eq_ignore_ascii_case(&bm.jid)) {
-                                    continue;
-                                }
-                                if !filter_q.is_empty()
-                                    && !bm.jid.to_ascii_lowercase().contains(&filter_q)
-                                    && !bm.name.to_ascii_lowercase().contains(&filter_q)
-                                {
-                                    continue;
-                                }
-                                if ui
-                                    .selectable_label(false, format!("★ {} (join)", bm.name))
-                                    .clicked()
-                                {
-                                    join_room_target = Some(bm.jid.clone());
-                                }
-                            }
-                        });
+                            ui.separator();
 
-                        egui::CollapsingHeader::new(
-                            RichText::new(format!("Server Room Directory ({})", xmpp.directory_rooms.len()))
+                            egui::CollapsingHeader::new(
+                                RichText::new("Alliance Channels & Bookmarks")
+                                    .color(theme::CARTEL_VERMILION)
+                                    .small(),
+                            )
+                            .default_open(true)
+                            .show(ui, |ui| {
+                                for room in &state.cached_joined_rooms {
+                                    let room_lower = room.to_ascii_lowercase();
+                                    let unread = state
+                                        .unread_counts
+                                        .get(&room_lower)
+                                        .copied()
+                                        .unwrap_or(0);
+                                    let lbl = if unread > 0 {
+                                        format!("{} ({})", room, unread)
+                                    } else {
+                                        room.clone()
+                                    };
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .selectable_label(state.active_target == *room, lbl)
+                                            .clicked()
+                                        {
+                                            state.active_target = room.clone();
+                                            state.is_muc_target = true;
+                                            state.unread_counts.remove(&room_lower);
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .small_button("×")
+                                                    .on_hover_text("Leave room")
+                                                    .clicked()
+                                                {
+                                                    leave_room_target = Some(room.clone());
+                                                }
+                                            },
+                                        );
+                                    });
+                                }
+                                for (bm_jid, bm_name) in &state.cached_bookmarks {
+                                    if ui
+                                        .selectable_label(false, format!("★ {} (join)", bm_name))
+                                        .clicked()
+                                    {
+                                        join_room_target = Some(bm_jid.clone());
+                                    }
+                                }
+                            });
+
+                            egui::CollapsingHeader::new(
+                                RichText::new(format!(
+                                    "Server Room Directory ({})",
+                                    xmpp.directory_rooms.len()
+                                ))
                                 .color(theme::HUD_AMBER)
                                 .small(),
-                        )
-                        .default_open(false)
-                        .show(ui, |ui| {
-                            for dir in xmpp.directory_rooms.values() {
-                                if !filter_q.is_empty()
-                                    && !dir.jid.to_ascii_lowercase().contains(&filter_q)
-                                    && !dir.name.to_ascii_lowercase().contains(&filter_q)
-                                {
-                                    continue;
-                                }
-                                if ui
-                                    .selectable_label(state.active_target == dir.jid, format!("# {}", dir.name))
-                                    .on_hover_text(&dir.jid)
-                                    .clicked()
-                                {
-                                    join_room_target = Some(dir.jid.clone());
-                                }
-                            }
-                        });
+                            )
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                ScrollArea::vertical()
+                                    .id_salt("xmpp_dir_scroll")
+                                    .max_height(180.0)
+                                    .show_rows(
+                                        ui,
+                                        20.0,
+                                        state.cached_directory.len(),
+                                        |ui, range| {
+                                            for idx in range {
+                                                let Some((dir_jid, dir_name)) =
+                                                    state.cached_directory.get(idx)
+                                                else {
+                                                    continue;
+                                                };
+                                                if ui
+                                                    .selectable_label(
+                                                        state.active_target == *dir_jid,
+                                                        format!("# {}", dir_name),
+                                                    )
+                                                    .on_hover_text(dir_jid)
+                                                    .clicked()
+                                                {
+                                                    join_room_target = Some(dir_jid.clone());
+                                                }
+                                            }
+                                        },
+                                    );
+                            });
 
-                        egui::CollapsingHeader::new(
-                            RichText::new(format!("Direct Chats & Contacts ({})", xmpp.roster.len()))
+                            egui::CollapsingHeader::new(
+                                RichText::new(format!(
+                                    "Direct Chats & Contacts ({})",
+                                    xmpp.roster.len()
+                                ))
                                 .color(theme::HUD_CYAN)
                                 .small(),
-                        )
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            // Group roster contacts into collapsible folders by group name
-                            let mut by_group: BTreeMap<String, Vec<&crate::subsystems::xmpp_chat::XmppRosterContact>> = BTreeMap::new();
-                            for contact in xmpp.roster.values() {
-                                if !filter_q.is_empty()
-                                    && !contact.jid.to_ascii_lowercase().contains(&filter_q)
-                                    && !contact.name.to_ascii_lowercase().contains(&filter_q)
-                                {
-                                    continue;
+                            )
+                            .default_open(true)
+                            .show(ui, |ui| {
+                                for (grp, members) in &state.cached_roster_groups {
+                                    egui::CollapsingHeader::new(
+                                        RichText::new(format!("📁 {} ({})", grp, members.len()))
+                                            .color(theme::BONE_IVORY)
+                                            .small(),
+                                    )
+                                    .default_open(true)
+                                    .show(ui, |ui| {
+                                        for contact in members {
+                                            let (dot, col) = presence_dot(&contact.presence);
+                                            let unread = state
+                                                .unread_counts
+                                                .get(&contact.jid_lower)
+                                                .copied()
+                                                .unwrap_or(0);
+                                            let lbl = if unread > 0 {
+                                                format!("{} ({})", contact.name, unread)
+                                            } else {
+                                                contact.name.clone()
+                                            };
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(dot).color(col).small(),
+                                                );
+                                                if ui
+                                                    .selectable_label(
+                                                        state.active_target == contact.jid,
+                                                        lbl,
+                                                    )
+                                                    .on_hover_text(&contact.jid)
+                                                    .clicked()
+                                                {
+                                                    select_dm = Some((
+                                                        contact.jid.clone(),
+                                                        contact.jid_lower.clone(),
+                                                    ));
+                                                }
+                                            });
+                                        }
+                                    });
                                 }
-                                let grp = if contact.group.trim().is_empty() {
-                                    "Contacts".to_string()
-                                } else {
-                                    contact.group.clone()
-                                };
-                                by_group.entry(grp).or_default().push(contact);
-                            }
-                            for (grp, members) in by_group {
-                                egui::CollapsingHeader::new(
-                                    RichText::new(format!("📁 {} ({})", grp, members.len()))
-                                        .color(theme::BONE_IVORY)
-                                        .small(),
-                                )
-                                .default_open(true)
-                                .show(ui, |ui| {
-                                    for contact in members {
-                                        let (dot, col) = presence_dot(&contact.presence);
-                                        let unread = *state.unread_counts.get(&contact.jid.to_ascii_lowercase()).unwrap_or(&0);
-                                        let lbl = if unread > 0 {
-                                            format!("{} ({})", contact.name, unread)
-                                        } else {
-                                            contact.name.clone()
-                                        };
-                                        ui.horizontal(|ui| {
-                                            ui.label(RichText::new(dot).color(col).small());
-                                            if ui
-                                                .selectable_label(state.active_target == contact.jid, lbl)
-                                                .on_hover_text(&contact.jid)
-                                                .clicked()
-                                            {
-                                                state.active_target = contact.jid.clone();
-                                                state.is_muc_target = false;
-                                                state.unread_counts.remove(&contact.jid.to_ascii_lowercase());
-                                            }
-                                        });
-                                    }
-                                });
-                            }
+                            });
                         });
-                    });
                 });
 
+                if let Some((jid, jid_lower)) = select_dm {
+                    state.active_target = jid;
+                    state.is_muc_target = false;
+                    state.unread_counts.remove(&jid_lower);
+                }
                 if let Some(r) = leave_room_target {
                     xmpp.leave_room(&r, &nick_default);
-                    if state.active_target == r {
+                    state.unread_counts.remove(&r.to_ascii_lowercase());
+                    if state.active_target.eq_ignore_ascii_case(&r) {
                         state.active_target = "All Streams".to_string();
+                        state.is_muc_target = true;
                     }
                 }
                 if let Some(r) = join_room_target {
                     xmpp.join_room(&r, &nick_default);
+                    state.unread_counts.remove(&r.to_ascii_lowercase());
                     state.active_target = r;
                     state.is_muc_target = true;
                 }
@@ -340,7 +597,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut XmppTabState, xmpp: &mut XmppService,
                             .desired_width((ui.available_width() - 56.0).max(100.0))
                             .hint_text("room@conference.domain"),
                     );
-                    if ui.add(theme::slate_button("Join")).clicked() && !state.room_input.trim().is_empty() {
+                    if ui.add(theme::slate_button("Join")).clicked()
+                        && !state.room_input.trim().is_empty()
+                    {
                         let raw_room = state.room_input.trim();
                         let room = if raw_room.contains('@') {
                             raw_room.to_string()
@@ -350,6 +609,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut XmppTabState, xmpp: &mut XmppService,
                             raw_room.to_string()
                         };
                         xmpp.join_room(&room, &nick_default);
+                        state.unread_counts.remove(&room.to_ascii_lowercase());
                         state.active_target = room;
                         state.is_muc_target = true;
                         state.room_input.clear();
@@ -363,8 +623,8 @@ pub fn show(ui: &mut egui::Ui, state: &mut XmppTabState, xmpp: &mut XmppService,
                         .clicked()
                     {
                         let body = "*** ALLIANCE BROADCAST ***\nSTRATOP: Hostile Fortizar Timer in 1DQ1-A\nFC Name: FC_Director\nStaging: 1DQ1-A\nDoctrine: Cynabal / Muninn\nComms: Fleet 1 (Mumble)\nPAP: https://auth.alliance.net/pap/12345".to_string();
-                        let broadcast = parse_broadcast_ping(&body);
-                        xmpp.messages.push_front(XmppMessage {
+                        let (_, broadcast) = classify_and_parse_ping(&body);
+                        xmpp.push_message(XmppMessage {
                             timestamp: chrono::Utc::now().format("%H:%M:%S").to_string(),
                             room_or_peer: "broadcasts@conference.alliance.org".to_string(),
                             sender: "FC_Director".to_string(),
@@ -384,7 +644,108 @@ pub fn show(ui: &mut egui::Ui, state: &mut XmppTabState, xmpp: &mut XmppService,
                 });
             });
         });
+}
 
+fn show_message_row(ui: &mut egui::Ui, msg: &XmppMessage, bus: &EventBus, row_h: f32) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), row_h),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("[{}]", msg.timestamp))
+                        .color(theme::BONE_MUTED)
+                        .small(),
+                );
+                ui.label(
+                    RichText::new(format!("[{}]", msg.urgency.as_str()))
+                        .color(urgency_color(msg.urgency))
+                        .strong()
+                        .small(),
+                );
+                let sender_col = if msg.is_self {
+                    theme::HUD_AMBER
+                } else {
+                    theme::HUD_CYAN
+                };
+                ui.label(
+                    RichText::new(format!("{}:", msg.sender))
+                        .color(sender_col)
+                        .small(),
+                );
+                let flat_body = flatten_single_line(&msg.body);
+                let lbl = ui.add(
+                    egui::Label::new(RichText::new(flat_body).color(theme::BONE_WHITE).small())
+                        .truncate(),
+                );
+                if msg.body.contains('\n') {
+                    lbl.on_hover_text(&msg.body);
+                }
+            });
+            if let Some(ref b) = msg.broadcast {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("   ▸").color(theme::HUD_AMBER).small());
+                    if !b.fc_name.is_empty() {
+                        ui.label(
+                            RichText::new(format!("FC: {}", b.fc_name))
+                                .color(theme::HUD_AMBER)
+                                .small(),
+                        );
+                    }
+                    if !b.staging_system.is_empty()
+                        && ui
+                            .small_button(format!("📍 Staging: {}", b.staging_system))
+                            .on_hover_text("Focus system on Stargate Map")
+                            .clicked()
+                    {
+                        bus.publish(AppEvent::FocusSystemOnMap {
+                            system_name: b.staging_system.clone(),
+                        });
+                    }
+                    if !b.doctrine.is_empty() {
+                        ui.label(
+                            RichText::new(format!("Doctrine: {}", b.doctrine))
+                                .color(theme::BONE_IVORY)
+                                .small(),
+                        );
+                    }
+                    if !b.mumble_channel.is_empty()
+                        && ui
+                            .small_button(format!("🎙 Comms: {}", b.mumble_channel))
+                            .on_hover_text("Join Mumble channel")
+                            .clicked()
+                    {
+                        bus.publish(AppEvent::JoinMumbleChannel {
+                            channel_path: b.mumble_channel.clone(),
+                        });
+                    }
+                    if !b.pap_link.is_empty() {
+                        let low_pap = b.pap_link.to_ascii_lowercase();
+                        if low_pap.starts_with("https://") || low_pap.starts_with("http://") {
+                            ui.hyperlink_to(
+                                RichText::new("🔗 PAP Link").color(theme::HUD_CYAN).small(),
+                                &b.pap_link,
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new(format!("PAP: {}", b.pap_link))
+                                    .color(theme::BONE_MUTED)
+                                    .small(),
+                            );
+                        }
+                    }
+                });
+            }
+        },
+    );
+}
+
+fn show_stream_panel(
+    ui: &mut egui::Ui,
+    state: &mut XmppTabState,
+    xmpp: &mut XmppService,
+    bus: &EventBus,
+) {
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE)
         .show_inside(ui, |ui| {
@@ -399,132 +760,113 @@ pub fn show(ui: &mut egui::Ui, state: &mut XmppTabState, xmpp: &mut XmppService,
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add(theme::slate_button("Clear View")).clicked() {
-                            // Non-destructive visual clear (preserves in-memory history)
-                            state.visual_clear_watermark = xmpp.messages.len();
+                            // Non-destructive visual clear using monotonic counter (works past 500 cap)
+                            state.visual_clear_total = xmpp.total_messages_received;
                         }
                     });
                 });
 
-                let feed_h = (ui.available_height() - 36.0).max(160.0);
-                let mut open_dm_peer: Option<String> = None;
-                theme::well_frame().show(ui, |ui| {
-                    ui.set_min_size(egui::vec2(ui.available_width(), feed_h));
-                    ScrollArea::vertical().id_salt("xmpp_stream_well").max_height(feed_h).show(ui, |ui| {
-                        let show_all = state.active_target == "All Streams"
-                            || state.active_target == "Alliance Broadcasts";
-                        let visible_count = xmpp.messages.len().saturating_sub(state.visual_clear_watermark);
-                        let filtered: Vec<&XmppMessage> = xmpp
-                            .messages
-                            .iter()
-                            .take(visible_count)
-                            .filter(|m| {
-                                show_all
-                                    || m.room_or_peer.eq_ignore_ascii_case(&state.active_target)
-                                    || (!m.is_muc && !m.is_self)
-                            })
-                            .collect();
+                state.ensure_messages_cached(xmpp);
 
-                        if filtered.is_empty() && xmpp.logs.is_empty() {
-                            ui.label(
-                                RichText::new("XMPP client ready. Enter alliance JID and password to establish TLS connection.")
-                                    .color(theme::BONE_MUTED)
-                                    .italics()
-                                    .small(),
-                            );
-                        }
-                        for msg in filtered {
-                            // Cross-channel DM notification card when viewing another room
-                            if !show_all
-                                && !msg.is_muc
-                                && !msg.is_self
-                                && !msg.room_or_peer.eq_ignore_ascii_case(&state.active_target)
-                            {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        RichText::new(format!("✉ DM from {}: {}", msg.sender, msg.body))
-                                            .color(theme::HUD_CYAN)
-                                            .small(),
-                                    );
-                                    if ui.small_button("Open Direct Chat").clicked() {
-                                        open_dm_peer = Some(msg.room_or_peer.clone());
-                                    }
-                                });
-                                ui.separator();
-                                continue;
-                            }
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new(format!("[{}]", msg.timestamp)).color(theme::BONE_MUTED).small());
+                // Non-leaking unread DM notice when viewing a MUC room
+                if state.is_muc_target
+                    && state.active_target != "All Streams"
+                    && state.active_target != "Alliance Broadcasts"
+                {
+                    let mut open_dm: Option<(String, String)> = None;
+                    for (jid_low, name) in &state.cached_dm_peers {
+                        let cnt = state.unread_counts.get(jid_low).copied().unwrap_or(0);
+                        if cnt > 0 {
+                            ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new(format!("[{}]", msg.urgency.as_str()))
-                                        .color(urgency_color(msg.urgency))
-                                        .strong()
+                                    RichText::new(format!("✉ {} unread DM(s) from {}", cnt, name))
+                                        .color(theme::HUD_CYAN)
                                         .small(),
                                 );
-                                let sender_col = if msg.is_self { theme::HUD_AMBER } else { theme::HUD_CYAN };
-                                ui.label(RichText::new(format!("{}:", msg.sender)).color(sender_col).small());
-                                ui.label(RichText::new(&msg.body).color(theme::BONE_WHITE).small());
+                                if ui.small_button("Open Direct Chat").clicked() {
+                                    open_dm = Some((jid_low.clone(), name.clone()));
+                                }
                             });
-                            if let Some(ref b) = msg.broadcast {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(RichText::new("   ▸").color(theme::HUD_AMBER).small());
-                                    if !b.fc_name.is_empty() {
-                                        ui.label(RichText::new(format!("FC: {}", b.fc_name)).color(theme::HUD_AMBER).small());
-                                    }
-                                    if !b.staging_system.is_empty()
-                                        && ui
-                                            .small_button(format!("📍 Staging: {}", b.staging_system))
-                                            .on_hover_text("Focus system on Stargate Map")
-                                            .clicked()
-                                        {
-                                            bus.publish(AppEvent::FocusSystemOnMap {
-                                                system_name: b.staging_system.clone(),
-                                            });
-                                        }
-                                    if !b.doctrine.is_empty() {
-                                        ui.label(RichText::new(format!("Doctrine: {}", b.doctrine)).color(theme::BONE_IVORY).small());
-                                    }
-                                    if !b.mumble_channel.is_empty()
-                                        && ui
-                                            .small_button(format!("🎙 Comms: {}", b.mumble_channel))
-                                            .on_hover_text("Join Mumble channel")
-                                            .clicked()
-                                        {
-                                            bus.publish(AppEvent::JoinMumbleChannel {
-                                                channel_path: b.mumble_channel.clone(),
-                                            });
-                                        }
-                                    if !b.pap_link.is_empty() {
-                                        let low_pap = b.pap_link.to_ascii_lowercase();
-                                        if low_pap.starts_with("https://") || low_pap.starts_with("http://") {
-                                            ui.hyperlink_to(
-                                                RichText::new("🔗 PAP Link").color(theme::HUD_CYAN).small(),
-                                                &b.pap_link,
-                                            );
-                                        } else {
-                                            ui.label(RichText::new(format!("PAP: {}", b.pap_link)).color(theme::BONE_MUTED).small());
-                                        }
-                                    }
-                                });
-                            }
-                            ui.separator();
+                            break;
                         }
-                        for l in xmpp.logs.iter().take(6) {
-                            ui.label(RichText::new(l).monospace().color(theme::BONE_MUTED).small());
+                    }
+                    if let Some((jid_low, _)) = open_dm {
+                        if let Some(c) = xmpp
+                            .roster
+                            .values()
+                            .find(|c| c.jid.eq_ignore_ascii_case(&jid_low))
+                        {
+                            state.active_target = c.jid.clone();
+                        } else {
+                            state.active_target = jid_low.clone();
                         }
-                    });
-                });
-                if let Some(peer) = open_dm_peer {
-                    state.active_target = peer.clone();
-                    state.is_muc_target = false;
-                    state.unread_counts.remove(&peer.to_ascii_lowercase());
+                        state.is_muc_target = false;
+                        state.unread_counts.remove(&jid_low);
+                        state.ensure_messages_cached(xmpp);
+                    }
                 }
+
+                let feed_h = (ui.available_height() - 36.0).max(160.0);
+                theme::well_frame().show(ui, |ui| {
+                    ui.set_min_size(egui::vec2(ui.available_width(), feed_h));
+                    if state.cached_msg_indices.is_empty() && xmpp.logs.is_empty() {
+                        ui.label(
+                            RichText::new("XMPP client ready. Enter alliance JID and password to establish TLS connection.")
+                                .color(theme::BONE_MUTED)
+                                .italics()
+                                .small(),
+                        );
+                    }
+                    let row_h = 44.0;
+                    let msg_count = state.cached_msg_indices.len();
+                    let log_count = xmpp.logs.len().min(6);
+                    let total_rows = msg_count + log_count;
+                    ScrollArea::vertical()
+                        .id_salt("xmpp_stream_well")
+                        .max_height(feed_h)
+                        .show_rows(ui, row_h, total_rows, |ui, range| {
+                            for row_idx in range {
+                                if row_idx < msg_count {
+                                    let Some(&msg_idx) = state.cached_msg_indices.get(row_idx)
+                                    else {
+                                        continue;
+                                    };
+                                    let Some(msg) = xmpp.messages.get(msg_idx) else {
+                                        continue;
+                                    };
+                                    show_message_row(ui, msg, bus, row_h);
+                                } else {
+                                    let log_idx = row_idx - msg_count;
+                                    if let Some(l) = xmpp.logs.get(log_idx) {
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(ui.available_width(), row_h),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(l)
+                                                            .monospace()
+                                                            .color(theme::BONE_MUTED)
+                                                            .small(),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        });
+                });
 
                 ui.horizontal(|ui| {
                     let w = (ui.available_width() - 72.0).max(120.0);
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut state.compose_msg)
                             .desired_width(w)
-                            .hint_text("Compose message to active channel or pilot... (Enter to send)"),
+                            .hint_text(
+                                "Compose message to active channel or pilot... (Enter to send)",
+                            ),
                     );
                     if (ui.add(theme::crimson_button("Send")).clicked()
                         || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))))
@@ -543,4 +885,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut XmppTabState, xmpp: &mut XmppService,
                 });
             });
         });
+}
+
+pub fn show(ui: &mut egui::Ui, state: &mut XmppTabState, xmpp: &mut XmppService, bus: &EventBus) {
+    state.update_unread_counts(xmpp);
+    show_session_header(ui, state, xmpp);
+
+    let left_w = (ui.available_width() * 0.30).clamp(220.0, 320.0);
+    show_sidebar(ui, state, xmpp, left_w);
+    show_stream_panel(ui, state, xmpp, bus);
 }

@@ -21,8 +21,8 @@ use regex::Regex;
 use std::backtrace::Backtrace;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, Once, OnceLock, TryLockError};
 
 /// Maximum crash log size before rotating to `crash.log.1` (5 MiB).
 pub const MAX_CRASH_LOG_BYTES: u64 = 5 * 1024 * 1024;
@@ -103,29 +103,36 @@ fn log_mutex() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
-/// Redact sensitive operational security tokens (JIDs, emails, password/token fields)
-/// before writing any diagnostic string to disk.
+/// Redact sensitive operational security tokens (JIDs, emails, password/token fields,
+/// quoted secrets, and Bearer tokens) before writing any diagnostic string to disk.
 pub fn redact_sensitive(input: &str) -> String {
     static RE_JID: OnceLock<Regex> = OnceLock::new();
     static RE_SECRET: OnceLock<Regex> = OnceLock::new();
+    static RE_BEARER: OnceLock<Regex> = OnceLock::new();
 
     let re_jid = RE_JID.get_or_init(|| {
         Regex::new(r"(?i)\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}(?:/[^\s,;'\x22<>]+)?")
             .expect("valid static regex")
     });
     let re_secret = RE_SECRET.get_or_init(|| {
-        Regex::new(r"(?i)\b(password|passwd|pwd|token|secret)\s*[:=]\s*[^\s,;]+")
-            .expect("valid static regex")
+        Regex::new(
+            r#"(?i)\b(password|passwd|pwd|token|secret)\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)"#,
+        )
+        .expect("valid static regex")
+    });
+    let re_bearer = RE_BEARER.get_or_init(|| {
+        Regex::new(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+").expect("valid static regex")
     });
 
     let step1 = re_jid.replace_all(input, "[REDACTED-JID]");
-    re_secret.replace_all(&step1, "$1=[REDACTED]").into_owned()
+    let step2 = re_bearer.replace_all(&step1, "Bearer [REDACTED]");
+    re_secret.replace_all(&step2, "$1=[REDACTED]").into_owned()
 }
 
 /// Write a redacted diagnostic entry to `<logs_dir>/crash.log`, rotating at 5 MiB.
 pub fn log_diagnostic_error(code: AuraErrorCode, context: &str, detail: &str) {
     let path = paths::crash_log_path();
-    let _ = write_diagnostic_entry(&path, MAX_CRASH_LOG_BYTES, code, context, detail);
+    let _ = write_diagnostic_entry_inner(&path, MAX_CRASH_LOG_BYTES, code, context, detail, false);
 }
 
 /// Internal testable writer allowing callers/tests to target a custom log path and rotation cap.
@@ -136,17 +143,41 @@ pub fn write_diagnostic_entry(
     context: &str,
     detail: &str,
 ) -> std::io::Result<()> {
-    let _guard = log_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    write_diagnostic_entry_inner(log_path, max_bytes, code, context, detail, false)
+}
 
-    if let Some(parent) = log_path.parent() {
+fn write_diagnostic_entry_inner(
+    log_path: &Path,
+    max_bytes: u64,
+    code: AuraErrorCode,
+    context: &str,
+    detail: &str,
+    nonblocking: bool,
+) -> std::io::Result<()> {
+    let guard = if nonblocking {
+        match log_mutex().try_lock() {
+            Ok(g) => Some(g),
+            Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        }
+    } else {
+        Some(log_mutex().lock().unwrap_or_else(|e| e.into_inner()))
+    };
+
+    if let Some(parent) = log_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         let _ = fs::create_dir_all(parent);
     }
 
-    // Rotate if active log meets or exceeds max_bytes
-    if let Ok(meta) = fs::metadata(log_path)
+    // Rotate if active log meets or exceeds max_bytes (only while mutex is held)
+    if guard.is_some()
+        && let Ok(meta) = fs::metadata(log_path)
         && meta.len() >= max_bytes
     {
-        let rotated = log_path.with_extension("log.1");
+        let mut rotated_os = log_path.as_os_str().to_os_string();
+        rotated_os.push(".1");
+        let rotated = PathBuf::from(rotated_os);
         let _ = fs::remove_file(&rotated);
         let _ = fs::rename(log_path, &rotated);
     }
@@ -171,26 +202,34 @@ pub fn write_diagnostic_entry(
 }
 
 /// Install a global panic hook that records panics and backtraces to `crash.log`.
+/// Guarded with `std::sync::Once` so repeated calls never nest hooks.
 pub fn install_panic_hook() {
-    let prev = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let location = info
-            .location()
-            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
-            .unwrap_or_else(|| "unknown".to_string());
-        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
-            (*s).to_string()
-        } else if let Some(s) = info.payload().downcast_ref::<String>() {
-            s.clone()
-        } else {
-            "non-string panic payload".to_string()
-        };
-        let bt = Backtrace::capture();
-        log_diagnostic_error(
-            AuraErrorCode::UnhandledPanic,
-            &location,
-            &format!("{}\nBacktrace:\n{}", payload, bt),
-        );
-        prev(info);
-    }));
+    static PANIC_HOOK_ONCE: Once = Once::new();
+    PANIC_HOOK_ONCE.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let location = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_else(|| "unknown".to_string());
+            let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "non-string panic payload".to_string()
+            };
+            let bt = Backtrace::capture();
+            let path = paths::crash_log_path();
+            let _ = write_diagnostic_entry_inner(
+                &path,
+                MAX_CRASH_LOG_BYTES,
+                AuraErrorCode::UnhandledPanic,
+                &location,
+                &format!("{}\nBacktrace:\n{}", payload, bt),
+                true,
+            );
+            prev(info);
+        }));
+    });
 }

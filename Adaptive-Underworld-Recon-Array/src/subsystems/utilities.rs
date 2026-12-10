@@ -18,11 +18,55 @@
 
 //! Offline EVE industrial utilities: cargo valuation, ore reprocessing, survey scan / mining ledger, killmail-to-EFT extraction, and PI supply-chain trees.
 
-use crate::core::eve_data::{EveData, eve_data};
+use crate::core::eve_data::{EveData, PiDataset, eve_data, market_data, modules_data, pi_data};
 use crate::core::input_safety::{parse_float_safe, parse_u64_safe};
 use regex::Regex;
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
+
+const MAX_UTIL_INPUT_BYTES: usize = 2 * 1024 * 1024;
+
+#[inline]
+fn cap_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(n.len())
+        .any(|w| w.eq_ignore_ascii_case(n))
+}
+
+#[inline]
+fn starts_with_ascii_ci(haystack: &str, prefix_lower: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let pb = prefix_lower.as_bytes();
+    hb.len() >= pb.len() && hb[..pb.len()].eq_ignore_ascii_case(pb)
+}
+
+#[inline]
+fn strip_volume_suffix(s: &str) -> &str {
+    let t = s.trim();
+    t.strip_suffix("m3")
+        .or_else(|| t.strip_suffix("M3"))
+        .or_else(|| t.strip_suffix("m³"))
+        .or_else(|| t.strip_suffix("M³"))
+        .unwrap_or(t)
+        .trim()
+}
 
 // ============================================================================
 // 1. Cargo & Loot Valuation
@@ -53,10 +97,31 @@ fn is_valuation_header(cols: &[&str], trimmed: &str) -> bool {
     if trimmed.starts_with('#') {
         return true;
     }
-    let c0 = cols.first().copied().unwrap_or("").to_ascii_lowercase();
-    let c1 = cols.get(1).copied().unwrap_or("").to_ascii_lowercase();
-    matches!(c0.as_str(), "name" | "item" | "type" | "total" | "subtotal")
-        || matches!(c1.as_str(), "quantity" | "qty" | "count")
+    let c0 = cols.first().copied().unwrap_or("");
+    let c1 = cols.get(1).copied().unwrap_or("");
+    c0.eq_ignore_ascii_case("name")
+        || c0.eq_ignore_ascii_case("item")
+        || c0.eq_ignore_ascii_case("type")
+        || c0.eq_ignore_ascii_case("total")
+        || c0.eq_ignore_ascii_case("subtotal")
+        || c1.eq_ignore_ascii_case("quantity")
+        || c1.eq_ignore_ascii_case("qty")
+        || c1.eq_ignore_ascii_case("count")
+}
+
+fn sorted_haulers() -> &'static [(String, f64)] {
+    static HAULERS: OnceLock<Vec<(String, f64)>> = OnceLock::new();
+    HAULERS.get_or_init(|| {
+        let mut haulers: Vec<(String, f64)> = market_data()
+            .dataset
+            .hauler_capacities
+            .iter()
+            .filter(|(n, _)| !contains_ascii_ci(n, "bowhead"))
+            .map(|(n, c)| (n.clone(), *c))
+            .collect();
+        haulers.sort_by(|a, b| a.1.total_cmp(&b.1));
+        haulers
+    })
 }
 
 pub fn appraise_cargo(raw_text: &str) -> ValuationReport {
@@ -76,15 +141,23 @@ pub fn appraise_cargo_with_options(raw_text: &str, use_tier_fallback: bool) -> V
         Regex::new(r"(?i)^(?:mm|mn|gj|km|m3|w|kw|mw)\b").expect("valid static regex")
     });
 
+    let raw_text = cap_utf8(raw_text, MAX_UTIL_INPUT_BYTES);
     let data = eve_data();
+    let market = market_data();
     let mut report = ValuationReport::default();
+    let mut cols: Vec<&str> = Vec::with_capacity(8);
 
     for line in raw_text.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let cols: Vec<&str> = trimmed.split('\t').map(|s| s.trim()).collect();
+        cols.clear();
+        if trimmed.contains('\t') {
+            cols.extend(trimmed.split('\t').map(str::trim));
+        } else {
+            cols.push(trimmed);
+        }
         if is_valuation_header(&cols, trimmed) {
             continue;
         }
@@ -94,12 +167,17 @@ pub fn appraise_cargo_with_options(raw_text: &str, use_tier_fallback: bool) -> V
             let q = parse_u64_safe(cols[1]).unwrap_or(1).max(1);
             let mut cat = String::new();
             let mut m3 = None;
-            for (idx, c) in cols.iter().enumerate().skip(2) {
-                let low = c.to_lowercase();
-                if low.contains("m3") || low.contains("m³") {
-                    m3 = parse_float_safe(&low.replace("m3", "").replace("m³", ""));
-                } else if idx == 2 && !c.is_empty() && !c.to_ascii_lowercase().contains("isk") {
-                    cat = (*c).to_string();
+            for (idx, &c) in cols.iter().enumerate().skip(2) {
+                if contains_ascii_ci(c, "m3") || c.contains("m³") {
+                    let stripped = strip_volume_suffix(c);
+                    if let Some(v) = parse_float_safe(stripped)
+                        && v.is_finite()
+                        && v >= 0.0
+                    {
+                        m3 = Some(v);
+                    }
+                } else if idx == 2 && !c.is_empty() && !contains_ascii_ci(c, "isk") {
+                    cat = c.to_string();
                 }
             }
             (n, q, m3, cat)
@@ -132,17 +210,21 @@ pub fn appraise_cargo_with_options(raw_text: &str, use_tier_fallback: bool) -> V
         } else {
             Some(category.as_str())
         };
-        let heuristic_m3 = data.estimate_item_volume_m3(&name, cat_hint);
 
-        if let Some((canon, price, indexed_m3)) = data.lookup_item_price(&name) {
-            // Prefer heuristic volume over placeholder 1.0 m³ from flat JSON prices
-            let unit_m3 = if (indexed_m3 - 1.0).abs() < 1e-6 {
-                heuristic_m3
-            } else {
-                indexed_m3
-            };
+        if let Some((canon, price, indexed_m3)) = market.lookup_item_price(&name) {
             let total_isk = price * qty as f64;
-            let total_m3 = explicit_m3.unwrap_or(unit_m3 * qty as f64);
+            let total_m3 = match explicit_m3 {
+                Some(v) => v,
+                None => {
+                    // Prefer heuristic volume over placeholder 1.0 m³ from flat JSON prices
+                    let unit_m3 = if (indexed_m3 - 1.0).abs() < 1e-6 {
+                        data.estimate_item_volume_m3(&name, cat_hint)
+                    } else {
+                        indexed_m3
+                    };
+                    unit_m3 * qty as f64
+                }
+            };
             report.total_isk += total_isk;
             report.total_m3 += total_m3;
             report.items.push(AppraisedItem {
@@ -160,7 +242,8 @@ pub fn appraise_cargo_with_options(raw_text: &str, use_tier_fallback: bool) -> V
                 estimated_tier: false,
             });
         } else {
-            let total_m3 = explicit_m3.unwrap_or(heuristic_m3 * qty as f64);
+            let total_m3 = explicit_m3
+                .unwrap_or_else(|| data.estimate_item_volume_m3(&name, cat_hint) * qty as f64);
             report.total_m3 += total_m3;
             if use_tier_fallback {
                 let est_price = EveData::estimate_tier_fallback_price(&name);
@@ -200,15 +283,8 @@ pub fn appraise_cargo_with_options(raw_text: &str, use_tier_fallback: bool) -> V
         }
     }
 
-    // Recommend smallest bulk-cargo hauler (explicitly excluding Bowhead Ship Maintenance Array)
-    let mut haulers: Vec<(&String, f64)> = data
-        .market
-        .hauler_capacities
-        .iter()
-        .filter(|(n, _)| !n.to_ascii_lowercase().contains("bowhead"))
-        .map(|(n, c)| (n, *c))
-        .collect();
-    haulers.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    // Recommend smallest bulk-cargo hauler (cached, Bowhead Ship Maintenance Array excluded)
+    let haulers = sorted_haulers();
     report.recommended_hauler = haulers
         .iter()
         .find(|(_, cap)| *cap >= report.total_m3)
@@ -258,14 +334,20 @@ pub fn calculate_reprocessing(
     yield_pct: f64,
     tax_pct: f64,
 ) -> Option<ReprocessingReport> {
-    let data = eve_data();
-    let (canon, table, is_compressed) = data.lookup_ore(ore_name)?;
+    let market = market_data();
+    let (canon, table, is_compressed) = market.lookup_ore(ore_name)?;
     let batch_size: u64 = if is_compressed { 1 } else { 100 };
     let batches = units / batch_size;
-    let eff = (yield_pct / 100.0).clamp(0.0, 1.0);
-    let tax_frac = (tax_pct / 100.0).clamp(0.0, 1.0);
+    let clean_yield = if yield_pct.is_finite() {
+        yield_pct
+    } else {
+        0.0
+    };
+    let clean_tax = if tax_pct.is_finite() { tax_pct } else { 0.0 };
+    let eff = (clean_yield / 100.0).clamp(0.0, 1.0);
+    let tax_frac = (clean_tax / 100.0).clamp(0.0, 1.0);
 
-    let mut minerals = Vec::new();
+    let mut minerals = Vec::with_capacity(table.len());
     let mut mineral_unit_prices = BTreeMap::new();
     let mut gross_isk = 0.0;
     let mut net_isk = 0.0;
@@ -273,21 +355,33 @@ pub fn calculate_reprocessing(
     for (mineral, &per_batch) in table {
         let gross_qty = (batches as f64 * per_batch * eff).floor() as u64;
         let net_qty = (batches as f64 * per_batch * eff * (1.0 - tax_frac)).floor() as u64;
-        let price = *data.market.mineral_prices.get(mineral).unwrap_or(&0.0);
+        let price = *market.dataset.mineral_prices.get(mineral).unwrap_or(&0.0);
         gross_isk += gross_qty as f64 * price;
         let isk = net_qty as f64 * price;
         net_isk += isk;
         mineral_unit_prices.insert(mineral.clone(), price);
         minerals.push((mineral.clone(), net_qty, isk));
     }
-    minerals.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+    minerals.sort_by(|a, b| b.2.total_cmp(&a.2));
 
     let tax_isk = (gross_isk - net_isk).max(0.0);
-    let raw_unit_price = data
-        .lookup_item_price(ore_name)
-        .or_else(|| data.lookup_item_price(canon))
-        .map(|(_, p, _)| if is_compressed { p * 100.0 } else { p })
-        .unwrap_or(0.0);
+    // Apply 100x scaling ONLY when falling back to uncompressed `canon` price (or non-compressed match),
+    // never double-multiplying if `lookup_item_price(ore_name)` already matched a compressed entry.
+    let raw_unit_price = if let Some((matched, p, _)) = market.lookup_item_price(ore_name) {
+        let trimmed_m = matched.trim_start();
+        if is_compressed
+            && !starts_with_ascii_ci(trimmed_m, "compressed ")
+            && !starts_with_ascii_ci(trimmed_m, "batch compressed ")
+        {
+            p * 100.0
+        } else {
+            p
+        }
+    } else if let Some((_, p, _)) = market.lookup_item_price(canon) {
+        if is_compressed { p * 100.0 } else { p }
+    } else {
+        0.0
+    };
     let raw_ore_value_isk = raw_unit_price * units as f64;
     let net_gain_isk = net_isk - raw_ore_value_isk;
     let profit_margin_pct = if raw_ore_value_isk > 0.0 {
@@ -304,8 +398,8 @@ pub fn calculate_reprocessing(
         },
         units,
         batches,
-        yield_pct,
-        tax_pct,
+        yield_pct: clean_yield,
+        tax_pct: clean_tax,
         minerals,
         mineral_unit_prices,
         gross_isk,
@@ -354,14 +448,26 @@ fn clean_asteroid_name(raw: &str) -> String {
 
 fn normalize_survey_distance(raw: &str) -> String {
     let t = raw.trim();
-    let low = t.to_ascii_lowercase();
-    if low.ends_with(" m")
-        && !low.ends_with(" km")
-        && let Some(m) = parse_float_safe(low.trim_end_matches(" m"))
+    let tb = t.as_bytes();
+    if tb.len() >= 2
+        && tb[tb.len() - 2..].eq_ignore_ascii_case(b" m")
+        && !(tb.len() >= 3 && tb[tb.len() - 3..].eq_ignore_ascii_case(b" km"))
+        && let Some(m) = parse_float_safe(&t[..t.len() - 2])
+        && m.is_finite()
+        && m >= 0.0
     {
         return format!("{:.2} km", m / 1000.0);
     }
     t.to_string()
+}
+
+fn strip_units_suffix(raw: &str) -> &str {
+    let t = raw.trim();
+    if t.len() >= 5 && t.as_bytes()[t.len() - 5..].eq_ignore_ascii_case(b"units") {
+        t[..t.len() - 5].trim()
+    } else {
+        t
+    }
 }
 
 pub fn parse_survey_scan(
@@ -376,45 +482,81 @@ pub fn parse_survey_scan(
             .expect("valid static regex")
     });
 
+    let raw_text = cap_utf8(raw_text, MAX_UTIL_INPUT_BYTES);
     let mut report = SurveyScanReport::default();
-    let throughput_per_cycle = (laser_m3_per_cycle * laser_count.max(1) as f64).max(1.0);
-    let cycle_sec = cycle_seconds.max(1.0);
+    let clean_laser_m3 = if laser_m3_per_cycle.is_finite() {
+        laser_m3_per_cycle
+    } else {
+        0.0
+    };
+    let clean_cycle_sec = if cycle_seconds.is_finite() {
+        cycle_seconds
+    } else {
+        1.0
+    };
+    let throughput_per_cycle = (clean_laser_m3 * laser_count.max(1) as f64).max(1.0);
+    let cycle_sec = clean_cycle_sec.max(1.0);
     report.m3_per_hour = throughput_per_cycle * (3600.0 / cycle_sec);
 
+    let mut cols: Vec<&str> = Vec::with_capacity(6);
     for line in raw_text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let low = trimmed.to_ascii_lowercase();
-        if low.starts_with("ore\t") || low.starts_with("name\t") || low.starts_with("type\t") {
+        if starts_with_ascii_ci(trimmed, "ore\t")
+            || starts_with_ascii_ci(trimmed, "name\t")
+            || starts_with_ascii_ci(trimmed, "type\t")
+        {
             continue;
         }
 
         let parsed = if trimmed.contains('\t') {
-            let cols: Vec<&str> = trimmed.split('\t').map(|s| s.trim()).collect();
+            cols.clear();
+            cols.extend(trimmed.split('\t').map(str::trim));
             if cols.len() >= 3 {
                 let ore_name = clean_asteroid_name(cols[0]);
-                let units =
-                    parse_u64_safe(&cols[1].to_ascii_lowercase().replace("units", "")).unwrap_or(0);
-                let vol_str = cols[2].replace("m3", "").replace("m³", "");
-                let volume_m3 = parse_float_safe(&vol_str).unwrap_or(units as f64 * 0.1);
-                let distance = normalize_survey_distance(cols.get(3).copied().unwrap_or(""));
-                Some((ore_name, units, volume_m3, distance))
+                let units = parse_u64_safe(strip_units_suffix(cols[1])).unwrap_or(0);
+                let vol_str = strip_volume_suffix(cols[2]);
+                let volume_opt = match parse_float_safe(vol_str) {
+                    Some(v) if v.is_finite() && v >= 0.0 => Some(v),
+                    Some(_) => None,
+                    None => {
+                        if vol_str.is_empty() || vol_str == "-" {
+                            Some(units as f64 * 0.1)
+                        } else {
+                            None
+                        }
+                    }
+                };
+                volume_opt.map(|volume_m3| {
+                    let distance = normalize_survey_distance(cols.get(3).copied().unwrap_or(""));
+                    (ore_name, units, volume_m3, distance)
+                })
             } else {
                 None
             }
         } else if let Some(cap) = re_ws.captures(trimmed) {
             let ore_name = clean_asteroid_name(&cap[1]);
             let units = parse_u64_safe(&cap[2]).unwrap_or(0);
-            let volume_m3 = parse_float_safe(&cap[3]).unwrap_or(units as f64 * 0.1);
-            let distance = normalize_survey_distance(cap.get(4).map(|m| m.as_str()).unwrap_or(""));
-            Some((ore_name, units, volume_m3, distance))
+            let volume_opt = match parse_float_safe(&cap[3]) {
+                Some(v) if v.is_finite() && v >= 0.0 => Some(v),
+                Some(_) => None,
+                None => Some(units as f64 * 0.1),
+            };
+            volume_opt.map(|volume_m3| {
+                let distance =
+                    normalize_survey_distance(cap.get(4).map(|m| m.as_str()).unwrap_or(""));
+                (ore_name, units, volume_m3, distance)
+            })
         } else {
             None
         };
 
         if let Some((ore_name, units, volume_m3, distance)) = parsed {
+            if !volume_m3.is_finite() || volume_m3 < 0.0 {
+                continue;
+            }
             let cycles_needed = volume_m3 / throughput_per_cycle;
             let cycles_ceil = cycles_needed.ceil().max(1.0) as u64;
             report.total_m3 += volume_m3;
@@ -434,9 +576,15 @@ pub fn parse_survey_scan(
     } else {
         0.0
     };
-    report.estimated_minutes = total_secs / 60.0;
-    let mins = (total_secs / 60.0).floor() as u64;
-    let secs = (total_secs % 60.0).round() as u64;
+    let clean_secs = if total_secs.is_finite() && total_secs >= 0.0 {
+        total_secs
+    } else {
+        0.0
+    };
+    report.estimated_minutes = clean_secs / 60.0;
+    let total_rounded = clean_secs.round() as u64;
+    let mins = total_rounded / 60;
+    let secs = total_rounded % 60;
     report.clear_time_formatted = format!("{}m {}s", mins, secs);
     report
 }
@@ -476,7 +624,8 @@ enum KmSection {
 }
 
 pub fn parse_killmail(raw_text: &str) -> KillmailReport {
-    let data = eve_data();
+    let raw_text = cap_utf8(raw_text, MAX_UTIL_INPUT_BYTES);
+    let mods = modules_data();
     let mut km = KillmailReport::default();
     let mut section = KmSection::None;
 
@@ -485,7 +634,6 @@ pub fn parse_killmail(raw_text: &str) -> KillmailReport {
         if t.is_empty() {
             continue;
         }
-        let low = t.to_ascii_lowercase();
 
         if let Some(rest) = t
             .strip_prefix("Victim:")
@@ -518,35 +666,53 @@ pub fn parse_killmail(raw_text: &str) -> KillmailReport {
         }
 
         // Standard EVE Killmail headers AND zKillboard section headers
-        if low.starts_with("destroyed items:") || low.starts_with("dropped items:") {
+        if starts_with_ascii_ci(t, "destroyed items:") || starts_with_ascii_ci(t, "dropped items:")
+        {
             section = KmSection::Auto;
             continue;
         }
-        if low.starts_with("high power") || low.starts_with("[high") || low == "high slots" {
+        if starts_with_ascii_ci(t, "high power")
+            || starts_with_ascii_ci(t, "[high")
+            || t.eq_ignore_ascii_case("high slots")
+        {
             section = KmSection::High;
             continue;
         }
-        if low.starts_with("medium power") || low.starts_with("[med") || low == "medium slots" {
+        if starts_with_ascii_ci(t, "medium power")
+            || starts_with_ascii_ci(t, "[med")
+            || t.eq_ignore_ascii_case("medium slots")
+        {
             section = KmSection::Med;
             continue;
         }
-        if low.starts_with("low power") || low.starts_with("[low") || low == "low slots" {
+        if starts_with_ascii_ci(t, "low power")
+            || starts_with_ascii_ci(t, "[low")
+            || t.eq_ignore_ascii_case("low slots")
+        {
             section = KmSection::Low;
             continue;
         }
-        if low.starts_with("rig slot") || low.starts_with("[rig") || low == "rigs" {
+        if starts_with_ascii_ci(t, "rig slot")
+            || starts_with_ascii_ci(t, "[rig")
+            || t.eq_ignore_ascii_case("rigs")
+        {
             section = KmSection::Rig;
             continue;
         }
-        if low.starts_with("subsystem") || low.starts_with("[subsystem") {
+        if starts_with_ascii_ci(t, "subsystem") || starts_with_ascii_ci(t, "[subsystem") {
             section = KmSection::Subsystem;
             continue;
         }
-        if low.starts_with("drone bay") || low.starts_with("[drone") || low == "drones" {
+        if starts_with_ascii_ci(t, "drone bay")
+            || starts_with_ascii_ci(t, "[drone")
+            || t.eq_ignore_ascii_case("drones")
+        {
             section = KmSection::Drone;
             continue;
         }
-        if low.starts_with("cargo") || low.starts_with("[cargo") || low.starts_with("fleet hangar")
+        if starts_with_ascii_ci(t, "cargo")
+            || starts_with_ascii_ci(t, "[cargo")
+            || starts_with_ascii_ci(t, "fleet hangar")
         {
             section = KmSection::Cargo;
             continue;
@@ -558,17 +724,21 @@ pub fn parse_killmail(raw_text: &str) -> KillmailReport {
 
         let is_cargo = t.contains("(Cargo)");
         let is_drone = t.contains("(Drone Bay)");
-        let clean = t
+        let base = t
             .split(", Qty:")
             .next()
             .unwrap_or(t)
             .split('\t')
             .next()
-            .unwrap_or(t)
-            .replace("(Cargo)", "")
-            .replace("(Drone Bay)", "")
-            .trim()
-            .to_string();
+            .unwrap_or(t);
+        let clean = if is_cargo || is_drone {
+            base.replace("(Cargo)", "")
+                .replace("(Drone Bay)", "")
+                .trim()
+                .to_string()
+        } else {
+            base.trim().to_string()
+        };
 
         if clean.is_empty() {
             continue;
@@ -589,14 +759,22 @@ pub fn parse_killmail(raw_text: &str) -> KillmailReport {
             KmSection::Rig => km.rig_slots.push(clean),
             KmSection::Subsystem => km.subsystems.push(clean),
             KmSection::Auto => {
-                if let Some((canon, mod_info)) = data.lookup_module(&clean) {
-                    match mod_info.slot.to_lowercase().as_str() {
-                        "high" => km.high_slots.push(canon.to_string()),
-                        "med" | "medium" | "mid" => km.med_slots.push(canon.to_string()),
-                        "low" => km.low_slots.push(canon.to_string()),
-                        "rig" => km.rig_slots.push(canon.to_string()),
-                        "subsystem" => km.subsystems.push(canon.to_string()),
-                        _ => km.cargo.push(canon.to_string()),
+                if let Some((canon, mod_info)) = mods.lookup_module_exact(&clean) {
+                    if mod_info.slot.eq_ignore_ascii_case("high") {
+                        km.high_slots.push(canon.to_string());
+                    } else if mod_info.slot.eq_ignore_ascii_case("med")
+                        || mod_info.slot.eq_ignore_ascii_case("medium")
+                        || mod_info.slot.eq_ignore_ascii_case("mid")
+                    {
+                        km.med_slots.push(canon.to_string());
+                    } else if mod_info.slot.eq_ignore_ascii_case("low") {
+                        km.low_slots.push(canon.to_string());
+                    } else if mod_info.slot.eq_ignore_ascii_case("rig") {
+                        km.rig_slots.push(canon.to_string());
+                    } else if mod_info.slot.eq_ignore_ascii_case("subsystem") {
+                        km.subsystems.push(canon.to_string());
+                    } else {
+                        km.cargo.push(canon.to_string());
                     }
                 } else {
                     km.cargo.push(clean);
@@ -690,27 +868,37 @@ pub struct PiCalculation {
     pub raw_p0_demands: Vec<PiDemandRow>,
 }
 
+pub fn list_pi_commodities_slice() -> &'static [(String, String)] {
+    static PI_COMMODITIES: OnceLock<Vec<(String, String)>> = OnceLock::new();
+    PI_COMMODITIES.get_or_init(|| {
+        let pi = pi_data();
+        let mut out = Vec::with_capacity(
+            pi.p4_recipes.len() + pi.p3_recipes.len() + pi.p2_recipes.len() + pi.p1_to_p0_map.len(),
+        );
+        for k in pi.p4_recipes.keys() {
+            out.push((k.clone(), "P4".to_string()));
+        }
+        for k in pi.p3_recipes.keys() {
+            out.push((k.clone(), "P3".to_string()));
+        }
+        for k in pi.p2_recipes.keys() {
+            out.push((k.clone(), "P2".to_string()));
+        }
+        for k in pi.p1_to_p0_map.keys() {
+            out.push((k.clone(), "P1".to_string()));
+        }
+        out.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        out.shrink_to_fit();
+        out
+    })
+}
+
 pub fn list_pi_commodities() -> Vec<(String, String)> {
-    let pi = &eve_data().pi;
-    let mut out = Vec::new();
-    for k in pi.p4_recipes.keys() {
-        out.push((k.clone(), "P4".to_string()));
-    }
-    for k in pi.p3_recipes.keys() {
-        out.push((k.clone(), "P3".to_string()));
-    }
-    for k in pi.p2_recipes.keys() {
-        out.push((k.clone(), "P2".to_string()));
-    }
-    for k in pi.p1_to_p0_map.keys() {
-        out.push((k.clone(), "P1".to_string()));
-    }
-    out.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-    out
+    list_pi_commodities_slice().to_vec()
 }
 
 pub fn calculate_pi(commodity: &str, units: u64, poco_tax_pct: f64) -> PiCalculation {
-    let pi = &eve_data().pi;
+    let pi = pi_data();
     let (tier, direct_inputs) = if let Some(ins) = pi.p4_recipes.get(commodity) {
         ("P4", ins.clone())
     } else if let Some(ins) = pi.p3_recipes.get(commodity) {
@@ -730,13 +918,18 @@ pub fn calculate_pi(commodity: &str, units: u64, poco_tax_pct: f64) -> PiCalcula
     let mut raw_map: BTreeMap<String, f64> = BTreeMap::new();
 
     fn walk_pi(
+        pi: &PiDataset,
         name: &str,
         mult: f64,
-        is_root: bool,
+        depth: usize,
         inter: &mut BTreeMap<(String, String), f64>,
         raw: &mut BTreeMap<String, f64>,
     ) {
-        let pi = &eve_data().pi;
+        if depth > 16 {
+            *raw.entry(name.to_string()).or_insert(0.0) += mult;
+            return;
+        }
+        let is_root = depth == 0;
         if let Some(ins) = pi.p4_recipes.get(name) {
             if !is_root {
                 *inter
@@ -744,7 +937,7 @@ pub fn calculate_pi(commodity: &str, units: u64, poco_tax_pct: f64) -> PiCalcula
                     .or_insert(0.0) += mult;
             }
             for child in ins {
-                walk_pi(child, mult * 2.0, false, inter, raw);
+                walk_pi(pi, child, mult * 2.0, depth + 1, inter, raw);
             }
         } else if let Some(ins) = pi.p3_recipes.get(name) {
             if !is_root {
@@ -753,7 +946,7 @@ pub fn calculate_pi(commodity: &str, units: u64, poco_tax_pct: f64) -> PiCalcula
                     .or_insert(0.0) += mult;
             }
             for child in ins {
-                walk_pi(child, mult * 2.0, false, inter, raw);
+                walk_pi(pi, child, mult * 2.0, depth + 1, inter, raw);
             }
         } else if let Some(ins) = pi.p2_recipes.get(name) {
             if !is_root {
@@ -762,7 +955,7 @@ pub fn calculate_pi(commodity: &str, units: u64, poco_tax_pct: f64) -> PiCalcula
                     .or_insert(0.0) += mult;
             }
             for child in ins {
-                walk_pi(child, mult * 2.0, false, inter, raw);
+                walk_pi(pi, child, mult * 2.0, depth + 1, inter, raw);
             }
         } else if let Some(p0) = pi.p1_to_p0_map.get(name) {
             if !is_root {
@@ -775,12 +968,21 @@ pub fn calculate_pi(commodity: &str, units: u64, poco_tax_pct: f64) -> PiCalcula
             *raw.entry(name.to_string()).or_insert(0.0) += mult;
         }
     }
-    walk_pi(commodity, 1.0, true, &mut inter_map, &mut raw_map);
+    walk_pi(pi, commodity, 1.0, 0, &mut inter_map, &mut raw_map);
+
+    let safe_daily = |per_prod: f64| -> u64 {
+        let v = (per_prod * units as f64).ceil();
+        if v.is_finite() && v >= 0.0 {
+            v as u64
+        } else {
+            0
+        }
+    };
 
     let intermediate_demands: Vec<PiDemandRow> = inter_map
         .into_iter()
         .map(|((name, t), per_prod)| {
-            let daily = (per_prod * units as f64).ceil() as u64;
+            let daily = safe_daily(per_prod);
             let vol = *pi.tier_volumes_m3.get(t.as_str()).unwrap_or(&1.0);
             PiDemandRow {
                 commodity: name,
@@ -797,7 +999,7 @@ pub fn calculate_pi(commodity: &str, units: u64, poco_tax_pct: f64) -> PiCalcula
     let raw_p0_demands: Vec<PiDemandRow> = raw_map
         .into_iter()
         .map(|(name, per_prod)| {
-            let daily = (per_prod * units as f64).ceil() as u64;
+            let daily = safe_daily(per_prod);
             PiDemandRow {
                 commodity: name,
                 tier: "P0".to_string(),
@@ -810,7 +1012,12 @@ pub fn calculate_pi(commodity: &str, units: u64, poco_tax_pct: f64) -> PiCalcula
 
     let unit_vol = *pi.tier_volumes_m3.get(tier).unwrap_or(&1.0);
     let base_price = *pi.export_base_prices.get(tier).unwrap_or(&0.0);
-    let tax_rate = (poco_tax_pct / 100.0).clamp(0.0, 1.0);
+    let clean_tax = if poco_tax_pct.is_finite() {
+        poco_tax_pct
+    } else {
+        0.0
+    };
+    let tax_rate = (clean_tax / 100.0).clamp(0.0, 1.0);
     let export_tax = base_price * units as f64 * tax_rate;
     let import_tax = export_tax * 0.5;
 

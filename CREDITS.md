@@ -63,14 +63,14 @@ A.U.R.A. synthesizes and unifies core concepts from the most trusted tools in th
 | **[native-tls](https://github.com/sfackler/rust-native-tls)** | Steven Fackler & contributors | OS-native TLS (Windows SChannel / macOS Security.framework / OpenSSL) for XMPP and Mumble |
 | **[cpal](https://github.com/RustAudio/cpal)** | RustAudio Contributors | Cross-platform audio device enumeration and live microphone input level monitoring |
 | **[rusty-opus](https://crates.io/crates/rusty-opus)** | rusty-opus Contributors | Pure-Rust Opus encoder and decoder for Mumble voice (VOIP tab) |
-| **[egui_extras](https://crates.io/crates/egui_extras)** | Emil Ernerfeldt & contributors | Image loading support for the egui interface |
 | **[base64](https://crates.io/crates/base64)** | Marshall Pierce & contributors | Encoding support for XMPP SASL PLAIN authentication |
 | **[crossbeam-channel](https://github.com/crossbeam-rs/crossbeam)** | Crossbeam Developers | Lock-free multi-producer channels for background XMPP/Mumble/UI messaging |
 | **[regex](https://github.com/rust-lang/regex)** | BurntSushi & Rust Project | High-speed compiled regex matching for Intel, Combat, D-Scan, and XMPP ping urgency |
 | **[chrono](https://github.com/chronotope/chrono)** | Kang Seonghoon & contributors | UTC timestamp formatting for intel, combat, and comms streams |
 | **[directories](https://github.com/dirs-dev/directories-rs)** | Simon Ochsenreither & contributors | Cross-platform OS config and EVE Online log directory discovery |
 | **[rfd](https://github.com/PolyMeilex/rfd)** | PolyMeilex & contributors | Native OS folder/file dialogs for log directories and wormhole chain JSON save/load |
-| **[image](https://github.com/image-rs/image)** | image-rs Contributors | Decoding embedded application brand icons |
+| **[zeroize](https://crates.io/crates/zeroize)** | RustCrypto Developers | Secure memory wiping for volatile XMPP/Mumble credentials and SASL buffers |
+| **[image](https://github.com/image-rs/image)** | image-rs Contributors | Build-time (`build.rs`) decoding and 64×64 resizing of the embedded application icon |
 
 ---
 

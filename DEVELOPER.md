@@ -17,22 +17,24 @@ AURA-RUST/                          # Repository root
 │   └── test-debug/                 # Standalone test suite and debug CLI (`aura-debug`)
 └── Adaptive-Underworld-Recon-Array/
     ├── Cargo.toml                  # Crate manifest (package: aura-rust, binary: aura)
+    ├── build.rs                    # Compile-time binary SDE compiler & 64×64 RGBA icon generator
     ├── assets/
     │   ├── brand/                  # app_icon.png, app_icon.ico, aura_mark.png
     │   └── fonts/                  # Orbitron-wght.ttf and its OFL license
-    ├── data/                       # Embedded SDE JSON datasets (see below)
+    ├── data/                       # Source SDE JSON datasets compiled at build time (see below)
     ├── src/
     │   ├── main.rs                 # Binary entry point: window setup, app icon, log cleanup
     │   ├── lib.rs                  # Library crate (aura_rust) exposing core, subsystems, ui
     │   ├── core/
     │   │   ├── alerts.rs           # Chimes, desktop notifications, global PTT key polling
-    │   │   ├── config.rs           # AppConfig: settings persistence (no credentials)
+    │   │   ├── config.rs           # AppConfig: atomic settings persistence (no credentials)
     │   │   ├── error_handler.rs    # AURA-ERR-xxxx codes, crash.log rotation, redaction, panic hook
-    │   │   ├── events.rs           # Typed EventBus for communication between tabs
-    │   │   ├── eve_data.rs         # Loads embedded JSON datasets into typed structs
+    │   │   ├── events.rs           # Typed bounded EventBus for communication between tabs
+    │   │   ├── eve_data.rs         # Split lazy SDE loaders (ships, modules, market, PI, wormholes)
+    │   │   ├── fast_hash.rs        # Zero-dependency FxHasher/FxHashMap/FxHashSet for internal tables
     │   │   ├── input_safety.rs     # Log file checks, incremental UTF-8/UTF-16 decoder
     │   │   ├── paths.rs            # Config, data, and log directories; portable mode
-    │   │   ├── version.rs          # App name, version, and upstream URLs
+    │   │   ├── version.rs          # App name, version (from Cargo.toml), and upstream URLs
     │   │   └── xml_parser.rs       # Streaming XML parser for XMPP (rejects DOCTYPE/ENTITY)
     │   ├── subsystems/
     │   │   ├── combat.rs           # Gamelog tailer, DPS windows, damage profile, EWAR
@@ -56,24 +58,25 @@ AURA-RUST/                          # Repository root
 
 ## Embedded Data
 
-These datasets are compiled into the binary with `include_str!`. The binary needs no data files at runtime.
+The larger datasets (`eve_map.json`, `eve_dogma.json`, `ships.json`, `modules.json`) are compiled at build time by `build.rs` into compact binary tables in `OUT_DIR` and embedded via `include_bytes!`, while the small datasets (`market.json`, `pi.json`, `wormhole.json`) are embedded via `include_str!`. The binary needs no data files at runtime, and all source `data/*.json` files remain untouched in the repository.
 
 | File | Size of contents | Loaded by | Source |
 | :--- | :--- | :--- | :--- |
-| `eve_map.json` | 8,490 systems, 6,989 jumps | `core/eve_data.rs` | Fuzzwork conversion of CCP SDE |
-| `ships.json` | 436 ship entries (`ship_database`), 428 exact profiles (`exact_ship_profiles`), 7 role doctrines | `core/eve_data.rs` | Project data (see CREDITS.md) |
-| `modules.json` | 4,065 canonical modules, rigs, and subsystems | `core/eve_data.rs` | Project data, CCP descriptions |
+| `eve_map.json` | 8,490 systems, 6,989 jumps (CSR binary table) | `subsystems/map.rs` | Fuzzwork conversion of CCP SDE |
+| `ships.json` | 436 ship entries (`ship_database`) | `core/eve_data.rs` | Project data (see CREDITS.md) |
+| `modules.json` | 4,065 canonical modules, rigs, and subsystems (descriptions split for lazy hover load) | `core/eve_data.rs` | Project data, CCP descriptions |
 | `market.json` | 48 ore reprocessing entries, 113 baseline prices | `core/eve_data.rs` | Project baseline values |
 | `pi.json` | P0 to P4 recipes and tier volumes | `core/eve_data.rs` | Project data (see CREDITS.md) |
 | `wormhole.json` | 19 wormhole types, 6 weather types, 8 canonical systems | `core/eve_data.rs` | Project data (see CREDITS.md) |
-| `eve_dogma.json` | 7,585 types, 391 groups, 2,929 attributes, 2,899 effects | `subsystems/dogma_engine.rs` | CCP SDE, Tranquility |
+| `eve_dogma.json` | 7,585 types, 391 groups, 2,929 attributes, 2,899 effects (flat arena binary table) | `subsystems/dogma_engine.rs` | CCP SDE, Tranquility |
 
-`eve_dogma.json` is parsed only when the Fitting tab is opened or a fit is imported. Startup does not parse it.
+Every dataset is lazily initialized on first use via independent `OnceLock`s—cold startup on the default Intel tab does not load Dogma, modules, ships, market, PI, or wormhole tables until a tab or parser needs them.
 
 Other deferred work:
 
-- Audio device enumeration runs when the VOIP tab is opened or `connect()` is called.
-- The Map subgraph is built on demand, including when the Map tab is opened or a detected location update centers it on a system.
+- Audio device enumeration runs off the UI thread when the VOIP tab is opened or `connect()` is called.
+- The Map subgraph is built on demand when the Map tab is opened (pilot jumps while on another tab record a pending focus instead of computing layout eagerly).
+- Full module descriptions (`module_descriptions.bin`) load lazily on first Fitting tab hover tooltip.
 
 ---
 
@@ -165,6 +168,7 @@ Test coverage in `tools/test-debug/tests/`:
 - D-Scan threat objects
 - Fleet composition parsing
 - Dogma calculations against known values
+- Security, stability, and boundary regressions (`regression_tests.rs`: XML/Mumble/protobuf fuzzing, >64 KiB log bursts, atomic config, NaN/overflow safety, and >500-message XMPP sequence tracking)
 
 ---
 

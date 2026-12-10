@@ -14,7 +14,7 @@
 use crate::core::alerts::{
     AlertManager, AlertRequest, AlertTone, PTT_KEY_OPTIONS, is_global_ptt_key_pressed,
 };
-use crate::core::config::{AppConfig, ChannelFilterMode};
+use crate::core::config::{AppConfig, ChannelFilterMode, VoipTxMode};
 use crate::core::events::{AppEvent, EventBus};
 use crate::core::version;
 use crate::subsystems::combat::{CombatLogTailer, CombatPollBatch, CombatService};
@@ -38,11 +38,13 @@ use crate::ui::tabs::{
     xmpp_tab::{self, XmppTabState},
 };
 use crate::ui::theme;
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
-use egui::{CornerRadius, FontFamily, RichText, Stroke};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError, bounded};
+use egui::{CornerRadius, RichText, Stroke};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Reference window dimensions (in OS logical points) that the UI layout is designed around.
 pub const BASE_WINDOW_WIDTH: f32 = 1360.0;
@@ -97,6 +99,64 @@ struct LogWorkerConfig {
     pilot_system: String,
 }
 
+struct LogWorkerSourceKey {
+    intel_active: bool,
+    combat_active: bool,
+    eve_logs_dir: String,
+    channel_filter_mode: ChannelFilterMode,
+    custom_intel_channels: String,
+    intel_channels: Vec<String>,
+    monitored_character: String,
+    pilot_name: String,
+    max_multibox_clients: usize,
+    pilot_system: String,
+}
+
+impl LogWorkerSourceKey {
+    fn from_state(config: &AppConfig, intel: &IntelService, combat: &CombatService) -> Self {
+        Self {
+            intel_active: intel.monitoring_active,
+            combat_active: combat.monitoring_active,
+            eve_logs_dir: config.eve_logs_dir.clone(),
+            channel_filter_mode: config.channel_filter_mode,
+            custom_intel_channels: config.custom_intel_channels.clone(),
+            intel_channels: config.intel_channels.clone(),
+            monitored_character: config.monitored_character.clone(),
+            pilot_name: config.pilot_name.clone(),
+            max_multibox_clients: config.max_multibox_clients,
+            pilot_system: intel.pilot_system.clone(),
+        }
+    }
+
+    fn matches(&self, config: &AppConfig, intel: &IntelService, combat: &CombatService) -> bool {
+        self.intel_active == intel.monitoring_active
+            && self.combat_active == combat.monitoring_active
+            && self.channel_filter_mode == config.channel_filter_mode
+            && self.max_multibox_clients == config.max_multibox_clients
+            && self.eve_logs_dir == config.eve_logs_dir
+            && self.custom_intel_channels == config.custom_intel_channels
+            && self.monitored_character == config.monitored_character
+            && self.pilot_name == config.pilot_name
+            && self.pilot_system == intel.pilot_system
+            && self.intel_channels == config.intel_channels
+    }
+
+    fn update_from(&mut self, config: &AppConfig, intel: &IntelService, combat: &CombatService) {
+        self.intel_active = intel.monitoring_active;
+        self.combat_active = combat.monitoring_active;
+        self.eve_logs_dir.clone_from(&config.eve_logs_dir);
+        self.channel_filter_mode = config.channel_filter_mode;
+        self.custom_intel_channels
+            .clone_from(&config.custom_intel_channels);
+        self.intel_channels.clone_from(&config.intel_channels);
+        self.monitored_character
+            .clone_from(&config.monitored_character);
+        self.pilot_name.clone_from(&config.pilot_name);
+        self.max_multibox_clients = config.max_multibox_clients;
+        self.pilot_system.clone_from(&intel.pilot_system);
+    }
+}
+
 enum LogWorkerCmd {
     UpdateConfig(LogWorkerConfig),
     Shutdown,
@@ -107,61 +167,267 @@ enum LogWorkerMsg {
     Combat(CombatPollBatch),
 }
 
-fn spawn_log_monitor_worker(
-    initial_cfg: LogWorkerConfig,
-) -> (Sender<LogWorkerCmd>, Receiver<LogWorkerMsg>) {
-    let (cmd_tx, cmd_rx) = unbounded::<LogWorkerCmd>();
-    let (ev_tx, ev_rx) = unbounded::<LogWorkerMsg>();
+struct WorkerDoneGuard(Arc<(Mutex<bool>, Condvar)>);
 
-    thread::spawn(move || {
-        let mut cfg = initial_cfg;
-        let mut intel_tailer = IntelLogTailer::new();
-        let mut combat_tailer = CombatLogTailer::new();
+impl Drop for WorkerDoneGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = true;
+        cvar.notify_all();
+    }
+}
 
-        loop {
-            match cmd_rx.recv_timeout(Duration::from_millis(250)) {
-                Ok(LogWorkerCmd::UpdateConfig(new_cfg)) => {
-                    cfg = new_cfg;
-                    while let Ok(cmd) = cmd_rx.try_recv() {
-                        match cmd {
-                            LogWorkerCmd::UpdateConfig(c) => cfg = c,
-                            LogWorkerCmd::Shutdown => return,
+fn wait_and_join_bounded(done: Arc<(Mutex<bool>, Condvar)>, join: Option<thread::JoinHandle<()>>) {
+    let (lock, cvar) = &*done;
+    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let (guard, _) = cvar
+        .wait_timeout_while(guard, Duration::from_millis(150), |finished| !*finished)
+        .unwrap_or_else(|e| e.into_inner());
+    let finished = *guard;
+    drop(guard);
+
+    if finished && let Some(jh) = join {
+        let _ = jh.join();
+    }
+}
+
+struct LogWorkerHandle {
+    cmd_tx: Sender<LogWorkerCmd>,
+    ev_rx: Receiver<LogWorkerMsg>,
+    stop_flag: Arc<AtomicBool>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+    join_handle: Option<thread::JoinHandle<()>>,
+}
+
+impl LogWorkerHandle {
+    fn shutdown_and_join(mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        let _ = self.cmd_tx.try_send(LogWorkerCmd::Shutdown);
+        let done = Arc::clone(&self.done);
+        let join = self.join_handle.take();
+        // Drop cmd_tx & ev_rx before waiting so blocked recv/send wakes immediately.
+        drop(self);
+        wait_and_join_bounded(done, join);
+    }
+}
+
+fn drain_log_cmds(cmd_rx: &Receiver<LogWorkerCmd>, cfg: &mut LogWorkerConfig) -> bool {
+    while let Ok(cmd) = cmd_rx.try_recv() {
+        match cmd {
+            LogWorkerCmd::UpdateConfig(c) => *cfg = c,
+            LogWorkerCmd::Shutdown => return false,
+        }
+    }
+    true
+}
+
+struct CachedGamelogsScan {
+    scanned_at: Instant,
+    dir: PathBuf,
+    entries: Vec<(SystemTime, PathBuf)>,
+}
+
+fn spawn_log_monitor_worker(initial_cfg: LogWorkerConfig, ctx: egui::Context) -> LogWorkerHandle {
+    let (cmd_tx, cmd_rx) = bounded::<LogWorkerCmd>(64);
+    let (ev_tx, ev_rx) = bounded::<LogWorkerMsg>(64);
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+    let stop_clone = Arc::clone(&stop_flag);
+    let done_clone = Arc::clone(&done);
+
+    let join_handle = thread::Builder::new()
+        .name("aura-log-worker".to_string())
+        .spawn(move || {
+            let _done_guard = WorkerDoneGuard(done_clone);
+            let mut cfg = initial_cfg;
+            let mut intel_tailer = IntelLogTailer::new();
+            let mut combat_tailer = CombatLogTailer::new();
+            let mut cached_gamelogs: Option<CachedGamelogsScan> = None;
+
+            loop {
+                if stop_clone.load(Ordering::Acquire) {
+                    return;
+                }
+
+                if !cfg.intel_active && !cfg.combat_active {
+                    cached_gamelogs = None;
+                    // Zero idle CPU wakeups: block indefinitely until re-enabled or Shutdown.
+                    match cmd_rx.recv() {
+                        Ok(LogWorkerCmd::UpdateConfig(new_cfg)) => {
+                            cfg = new_cfg;
+                            if !drain_log_cmds(&cmd_rx, &mut cfg) {
+                                return;
+                            }
+                            if !cfg.intel_active && !cfg.combat_active {
+                                continue;
+                            }
                         }
+                        Ok(LogWorkerCmd::Shutdown) | Err(_) => return,
+                    }
+                } else {
+                    match cmd_rx.recv_timeout(Duration::from_millis(250)) {
+                        Ok(LogWorkerCmd::UpdateConfig(new_cfg)) => {
+                            cfg = new_cfg;
+                            if !drain_log_cmds(&cmd_rx, &mut cfg) {
+                                return;
+                            }
+                            if !cfg.intel_active && !cfg.combat_active {
+                                continue;
+                            }
+                        }
+                        Ok(LogWorkerCmd::Shutdown) | Err(RecvTimeoutError::Disconnected) => return,
+                        Err(RecvTimeoutError::Timeout) => {}
                     }
                 }
-                Ok(LogWorkerCmd::Shutdown) | Err(RecvTimeoutError::Disconnected) => return,
-                Err(RecvTimeoutError::Timeout) => {}
-            }
 
-            if cfg.intel_active {
-                let batch = intel_tailer.poll(IntelPollParams {
-                    chatlogs_dir: &cfg.chatlogs_dir,
-                    gamelogs_dir: &cfg.gamelogs_dir,
-                    allowed_channels: &cfg.allowed_channels,
-                    allow_local_as_intel: cfg.allow_local_intel,
-                    monitored_character: &cfg.monitored_character,
-                    max_multibox_clients: cfg.max_multibox_clients,
-                    pilot_system: &cfg.pilot_system,
-                });
-                if ev_tx.send(LogWorkerMsg::Intel(batch)).is_err() {
+                if stop_clone.load(Ordering::Acquire) {
                     return;
                 }
-            }
 
-            if cfg.combat_active {
-                let batch = combat_tailer.poll(
-                    &cfg.gamelogs_dir,
-                    &cfg.monitored_character,
-                    cfg.max_multibox_clients,
-                );
-                if ev_tx.send(LogWorkerMsg::Combat(batch)).is_err() {
-                    return;
+                // Shared Gamelogs/ scan on 4s cadence when both intel and combat are active.
+                if cfg.intel_active && cfg.combat_active && cfg.gamelogs_dir.is_dir() {
+                    let refresh = cached_gamelogs.as_ref().is_none_or(|c| {
+                        c.dir != cfg.gamelogs_dir
+                            || c.scanned_at.elapsed() >= Duration::from_secs(4)
+                    });
+                    if refresh {
+                        if let Ok(entries) =
+                            crate::subsystems::intel::scan_txt_logs_by_mtime(&cfg.gamelogs_dir)
+                        {
+                            cached_gamelogs = Some(CachedGamelogsScan {
+                                scanned_at: Instant::now(),
+                                dir: cfg.gamelogs_dir.clone(),
+                                entries,
+                            });
+                        } else {
+                            cached_gamelogs = None;
+                        }
+                    }
+                } else {
+                    cached_gamelogs = None;
+                }
+                let shared_gamelogs = cached_gamelogs.as_ref().map(|c| c.entries.as_slice());
+
+                let mut sent_any = false;
+
+                if cfg.intel_active {
+                    let batch = intel_tailer.poll_with_gamelog_entries(
+                        IntelPollParams {
+                            chatlogs_dir: &cfg.chatlogs_dir,
+                            gamelogs_dir: &cfg.gamelogs_dir,
+                            allowed_channels: &cfg.allowed_channels,
+                            allow_local_as_intel: cfg.allow_local_intel,
+                            monitored_character: &cfg.monitored_character,
+                            max_multibox_clients: cfg.max_multibox_clients,
+                            pilot_system: &cfg.pilot_system,
+                        },
+                        shared_gamelogs,
+                    );
+                    if !batch.is_empty() {
+                        if ev_tx.send(LogWorkerMsg::Intel(batch)).is_err() {
+                            return;
+                        }
+                        sent_any = true;
+                    }
+                }
+
+                if cfg.combat_active {
+                    let batch = combat_tailer.poll_with_entries(
+                        &cfg.gamelogs_dir,
+                        shared_gamelogs,
+                        &cfg.monitored_character,
+                        cfg.max_multibox_clients,
+                    );
+                    if !batch.events.is_empty() || !batch.discovered_characters.is_empty() {
+                        if ev_tx.send(LogWorkerMsg::Combat(batch)).is_err() {
+                            return;
+                        }
+                        sent_any = true;
+                    }
+                }
+
+                if sent_any {
+                    ctx.request_repaint();
                 }
             }
+        })
+        .ok();
+
+    LogWorkerHandle {
+        cmd_tx,
+        ev_rx,
+        stop_flag,
+        done,
+        join_handle,
+    }
+}
+
+struct PttPollerHandle {
+    ptt_key: String,
+    stop_signal: Arc<(Mutex<bool>, Condvar)>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+    ev_rx: Receiver<bool>,
+    join_handle: Option<thread::JoinHandle<()>>,
+}
+
+impl PttPollerHandle {
+    fn stop_and_join(mut self) {
+        {
+            let (lock, cvar) = &*self.stop_signal;
+            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *stopped = true;
+            cvar.notify_all();
         }
-    });
+        let done = Arc::clone(&self.done);
+        let join = self.join_handle.take();
+        drop(self);
+        wait_and_join_bounded(done, join);
+    }
+}
 
-    (cmd_tx, ev_rx)
+fn spawn_ptt_poller(ptt_key: String, ctx: egui::Context) -> PttPollerHandle {
+    let (ev_tx, ev_rx) = bounded::<bool>(8);
+    let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+    let stop_clone = Arc::clone(&stop_signal);
+    let done_clone = Arc::clone(&done);
+    let key_clone = ptt_key.clone();
+
+    let join_handle = thread::Builder::new()
+        .name("aura-ptt-poller".to_string())
+        .spawn(move || {
+            let _done_guard = WorkerDoneGuard(done_clone);
+            let mut last_held = false;
+            loop {
+                let held = is_global_ptt_key_pressed(&key_clone);
+                if held != last_held && ev_tx.try_send(held).is_ok() {
+                    last_held = held;
+                    ctx.request_repaint();
+                }
+
+                let (lock, cvar) = &*stop_clone;
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if *guard {
+                    return;
+                }
+                let (guard, _) = cvar
+                    .wait_timeout_while(guard, Duration::from_millis(20), |stopped| !*stopped)
+                    .unwrap_or_else(|e| e.into_inner());
+                if *guard {
+                    return;
+                }
+            }
+        })
+        .ok();
+
+    PttPollerHandle {
+        ptt_key,
+        stop_signal,
+        done,
+        ev_rx,
+        join_handle,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,12 +465,16 @@ pub struct AuraApp {
     voip_ui: VoipTabState,
     show_settings_modal: bool,
     show_credits_modal: bool,
-    last_poll: Instant,
-    log_cmd_tx: Sender<LogWorkerCmd>,
-    log_ev_rx: Receiver<LogWorkerMsg>,
-    last_log_worker_cfg: LogWorkerConfig,
+    settings_folder_rx: Option<Receiver<Option<PathBuf>>>,
+    last_threat_expiry: Instant,
+    log_worker: Option<LogWorkerHandle>,
+    last_log_source_key: LogWorkerSourceKey,
+    last_log_worker_cfg: Option<LogWorkerConfig>,
+    ptt_poller: Option<PttPollerHandle>,
+    bus_scratch: Vec<AppEvent>,
     cached_header_sys: String,
     cached_header_hull: String,
+    cached_header_fit: String,
     cached_header_text: String,
     zoom_sync_pending: bool,
 }
@@ -249,16 +519,30 @@ impl AuraApp {
         let mut map_ui = MapTabState::default();
         map_ui.hydrate_from_config(&config);
 
+        let repaint_cb: Arc<dyn Fn() + Send + Sync> = Arc::new({
+            let c = cc.egui_ctx.clone();
+            move || c.request_repaint()
+        });
+
         let mut xmpp = XmppService::new();
         xmpp.set_client_identity(&config.xmpp_resource, &config.xmpp_nickname);
+        xmpp.set_repaint_callback(Arc::clone(&repaint_cb));
 
         let mut voip = VoipService::new();
         voip.set_volumes(config.voip_input_gain_pct, config.voip_output_gain_pct);
         voip.set_tx_mode(config.voip_tx_mode, config.voip_vad_threshold);
+        voip.set_repaint_callback(repaint_cb);
 
         let combat = CombatService::new();
-        let initial_log_cfg = Self::build_log_worker_config(&config, &intel, &combat);
-        let (log_cmd_tx, log_ev_rx) = spawn_log_monitor_worker(initial_log_cfg.clone());
+        let last_log_source_key = LogWorkerSourceKey::from_state(&config, &intel, &combat);
+        let (log_worker, last_log_worker_cfg) =
+            if intel.monitoring_active || combat.monitoring_active {
+                let initial_cfg = Self::build_log_worker_config(&config, &intel, &combat);
+                let handle = spawn_log_monitor_worker(initial_cfg.clone(), cc.egui_ctx.clone());
+                (Some(handle), Some(initial_cfg))
+            } else {
+                (None, None)
+            };
 
         Self {
             active_tab: ActiveTab::Intel,
@@ -281,220 +565,322 @@ impl AuraApp {
             voip_ui: VoipTabState::default(),
             show_settings_modal: false,
             show_credits_modal: false,
-            last_poll: Instant::now(),
-            log_cmd_tx,
-            log_ev_rx,
-            last_log_worker_cfg: initial_log_cfg,
+            settings_folder_rx: None,
+            last_threat_expiry: Instant::now(),
+            log_worker,
+            last_log_source_key,
+            last_log_worker_cfg,
+            ptt_poller: None,
+            bus_scratch: Vec::new(),
             cached_header_sys: String::new(),
             cached_header_hull: String::new(),
+            cached_header_fit: String::new(),
             cached_header_text: String::new(),
             zoom_sync_pending: false,
         }
     }
 
-    fn poll_subsystems(&mut self) {
+    fn sync_log_worker(&mut self, ctx: &egui::Context) {
+        let any_active = self.intel.monitoring_active || self.combat.monitoring_active;
+        if self.log_worker.is_none() {
+            if !any_active {
+                return;
+            }
+            let cfg = Self::build_log_worker_config(&self.config, &self.intel, &self.combat);
+            self.last_log_source_key
+                .update_from(&self.config, &self.intel, &self.combat);
+            self.log_worker = Some(spawn_log_monitor_worker(cfg.clone(), ctx.clone()));
+            self.last_log_worker_cfg = Some(cfg);
+            return;
+        }
+        if self
+            .last_log_source_key
+            .matches(&self.config, &self.intel, &self.combat)
+        {
+            return;
+        }
+        let cur_cfg = Self::build_log_worker_config(&self.config, &self.intel, &self.combat);
+        if self.last_log_worker_cfg.as_ref() == Some(&cur_cfg) {
+            self.last_log_source_key
+                .update_from(&self.config, &self.intel, &self.combat);
+            return;
+        }
+        if let Some(ref worker) = self.log_worker {
+            match worker
+                .cmd_tx
+                .try_send(LogWorkerCmd::UpdateConfig(cur_cfg.clone()))
+            {
+                Ok(()) => {
+                    self.last_log_source_key
+                        .update_from(&self.config, &self.intel, &self.combat);
+                    self.last_log_worker_cfg = Some(cur_cfg);
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    self.log_worker = None;
+                }
+                Err(TrySendError::Full(_)) => {}
+            }
+        }
+    }
+
+    fn sync_ptt_poller(&mut self, ctx: &egui::Context) {
+        let want_poller = self.voip.state == VoipConnectionState::Connected
+            && self.config.voip_tx_mode == VoipTxMode::Ptt;
+        if !want_poller {
+            if let Some(ptt) = self.ptt_poller.take() {
+                ptt.stop_and_join();
+            }
+            if self.config.voip_tx_mode != VoipTxMode::Ptt && self.voip.ptt_active {
+                self.voip.set_ptt_active(false);
+            }
+            return;
+        }
+        let key_changed = self
+            .ptt_poller
+            .as_ref()
+            .is_some_and(|p| p.ptt_key != self.config.voip_ptt_key);
+        if key_changed && let Some(ptt) = self.ptt_poller.take() {
+            ptt.stop_and_join();
+        }
+        if self.ptt_poller.is_none() {
+            self.ptt_poller = Some(spawn_ptt_poller(
+                self.config.voip_ptt_key.clone(),
+                ctx.clone(),
+            ));
+        }
+    }
+
+    fn update_map_location(&mut self, system_name: &str) {
+        if self.active_tab == ActiveTab::Map {
+            self.map_ui
+                .focus_system_with_bridges(system_name, &self.config.ansiblex_bridges);
+        } else {
+            self.map_ui.center_system = system_name.to_string();
+            self.map_ui.selected_system = system_name.to_string();
+            self.map_ui.pending_focus = Some(system_name.to_string());
+        }
+    }
+
+    fn handle_log_worker_msg(&mut self, msg: LogWorkerMsg, min_lvl: ThreatLevel) {
+        match msg {
+            LogWorkerMsg::Intel(batch) => {
+                let (new_loc, new_intel) = self.intel.apply_poll_batch(batch);
+                if let Some(loc) = new_loc {
+                    self.config.current_system = loc.clone();
+                    self.update_map_location(&loc);
+                    if self.wh_ui.auto_track_local {
+                        let next_id = self
+                            .wh_ui
+                            .chain
+                            .track_pilot_jump(&loc, self.wh_ui.selected_node_id);
+                        self.wh_ui.selected_node_id = next_id;
+                    }
+                }
+
+                // Trigger Intel audio/desktop alerts respecting alert_min_level & alert_max_hops
+                for rep in new_intel {
+                    if rep.is_clear || rep.threat_level < min_lvl {
+                        continue;
+                    }
+                    if let Some(hops) = rep.hops_from_pilot
+                        && hops <= self.intel.alert_max_hops
+                    {
+                        let tone = if rep.threat_level >= ThreatLevel::High || rep.has_cyno {
+                            AlertTone::IntelCritical
+                        } else {
+                            AlertTone::IntelWarning
+                        };
+                        let msg_prefix: String = rep.raw_message.chars().take(80).collect();
+                        self.alerts.trigger(AlertRequest {
+                            dedup_key: &format!("intel:{}|{}", rep.system_name, msg_prefix),
+                            title: format!(
+                                "[{}] {} ({}j)",
+                                rep.threat_level.as_str(),
+                                rep.system_name,
+                                hops
+                            ),
+                            body: rep.raw_message.clone(),
+                            tone,
+                            debounce_sec: self.config.alert_debounce_sec,
+                            sound_enabled: self.config.alert_sound_enabled,
+                            volume_pct: self.config.alert_volume_pct,
+                            desktop_enabled: self.config.desktop_alerts_enabled,
+                        });
+                    }
+                }
+            }
+            LogWorkerMsg::Combat(batch) => {
+                self.combat.apply_poll_batch(batch);
+            }
+        }
+    }
+
+    fn handle_bus_event(&mut self, ev: AppEvent) {
+        match ev {
+            AppEvent::FocusSystemOnMap { system_name } => {
+                self.map_ui
+                    .focus_system_with_bridges(&system_name, &self.config.ansiblex_bridges);
+                self.active_tab = ActiveTab::Map;
+            }
+            AppEvent::ImportEftToFitting { eft_text } => {
+                self.fit_ui.load_eft(&eft_text);
+                self.active_tab = ActiveTab::Fitting;
+            }
+            AppEvent::JoinMumbleChannel { channel_path } => {
+                let _ = self.voip.join_channel_by_path(&channel_path);
+                self.active_tab = ActiveTab::Voip;
+            }
+            AppEvent::SendDScanToHostileComp { raw_text } => {
+                self.comp_ui.hostile_input = raw_text;
+                self.comp_ui.assessment =
+                    evaluate_matchup(&self.comp_ui.friendly_input, &self.comp_ui.hostile_input);
+                self.comp_ui.refresh_cache();
+                self.active_tab = ActiveTab::Composition;
+            }
+            AppEvent::PilotLocationChanged { system_name, .. } => {
+                self.intel.pilot_system = system_name.clone();
+                self.update_map_location(&system_name);
+            }
+            AppEvent::IntelThreatDetected {
+                system_name,
+                threat_level,
+                hops,
+                summary,
+            } => {
+                let hops_str = hops.map(|h| format!(" ({}j)", h)).unwrap_or_default();
+                self.intel.last_alert_banner = Some(format!(
+                    "[{}] {}{}: {}",
+                    threat_level, system_name, hops_str, summary
+                ));
+            }
+            AppEvent::XmppPingReceived {
+                urgency,
+                sender,
+                body,
+            } => {
+                self.alerts.trigger(AlertRequest {
+                    dedup_key: &format!("ev:xmpp:{}:{}", urgency, sender),
+                    title: format!("XMPP [{}] — {}", urgency, sender),
+                    body,
+                    tone: if urgency.eq_ignore_ascii_case("CTA") {
+                        AlertTone::XmppCta
+                    } else {
+                        AlertTone::XmppStratOp
+                    },
+                    debounce_sec: self.config.alert_debounce_sec,
+                    sound_enabled: self.config.alert_sound_enabled,
+                    volume_pct: self.config.alert_volume_pct,
+                    desktop_enabled: self.config.desktop_alerts_enabled,
+                });
+            }
+            AppEvent::FittingCalculated { ship_name, .. } => {
+                if !ship_name.is_empty() {
+                    self.cached_header_text.clear();
+                }
+            }
+            AppEvent::IntelStaleExpired { system_name } => {
+                self.intel.active_threats.remove(&system_name);
+            }
+            AppEvent::StatusMessage(msg) => {
+                self.alerts
+                    .toasts
+                    .push_front(crate::core::alerts::ToastBanner {
+                        title: "A.U.R.A. Status".to_string(),
+                        body: msg,
+                        is_critical: false,
+                        created_at: Instant::now(),
+                    });
+                while self.alerts.toasts.len() > 4 {
+                    self.alerts.toasts.pop_back();
+                }
+            }
+        }
+    }
+
+    fn poll_subsystems(&mut self, ctx: &egui::Context) {
         self.alerts.prune_expired_toasts();
 
-        // Poll global Push-to-Talk key even when on another tab or while EVE has focus
-        if self.voip.state == VoipConnectionState::Connected
-            && self.active_tab != ActiveTab::Voip
-            && self.config.voip_tx_mode == crate::core::config::VoipTxMode::Ptt
-        {
-            let held = is_global_ptt_key_pressed(&self.config.voip_ptt_key);
-            if held != self.voip.ptt_active {
-                self.voip.set_ptt_active(held);
+        if let Some(ref rx) = self.settings_folder_rx {
+            match rx.try_recv() {
+                Ok(Some(dir)) => {
+                    self.config.eve_logs_dir = dir.to_string_lossy().into_owned();
+                    self.settings_folder_rx = None;
+                }
+                Ok(None) | Err(TryRecvError::Disconnected) => {
+                    self.settings_folder_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
             }
         }
 
-        if self.last_poll.elapsed() >= Duration::from_millis(250) {
-            self.last_poll = Instant::now();
-            let _ = self.intel.expire_old_threats();
+        self.sync_log_worker(ctx);
 
-            // Push any config/monitoring changes to the background log worker thread
-            let cur_log_cfg =
-                Self::build_log_worker_config(&self.config, &self.intel, &self.combat);
-            if cur_log_cfg != self.last_log_worker_cfg {
-                let _ = self
-                    .log_cmd_tx
-                    .send(LogWorkerCmd::UpdateConfig(cur_log_cfg.clone()));
-                self.last_log_worker_cfg = cur_log_cfg;
-            }
-
-            // Drain non-blocking log batches produced on the background I/O thread
+        // Drain non-blocking log batches produced on the background I/O thread
+        if let Some(ref worker) = self.log_worker {
             let min_lvl = match self.config.alert_min_level.to_ascii_uppercase().as_str() {
                 "LOW" => ThreatLevel::Low,
                 "HIGH" => ThreatLevel::High,
                 "CRITICAL" => ThreatLevel::Critical,
                 _ => ThreatLevel::Elevated,
             };
-            while let Ok(msg) = self.log_ev_rx.try_recv() {
-                match msg {
-                    LogWorkerMsg::Intel(batch) => {
-                        let (new_loc, new_intel) = self.intel.apply_poll_batch(batch);
-                        if let Some(loc) = new_loc {
-                            self.config.current_system = loc.clone();
-                            self.map_ui
-                                .focus_system_with_bridges(&loc, &self.config.ansiblex_bridges);
-                            if self.wh_ui.auto_track_local {
-                                let next_id = self
-                                    .wh_ui
-                                    .chain
-                                    .track_pilot_jump(&loc, self.wh_ui.selected_node_id);
-                                self.wh_ui.selected_node_id = next_id;
-                            }
-                        }
-
-                        // Trigger Intel audio/desktop alerts respecting alert_min_level & alert_max_hops
-                        for rep in new_intel {
-                            if rep.is_clear || rep.threat_level < min_lvl {
-                                continue;
-                            }
-                            if let Some(hops) = rep.hops_from_pilot
-                                && hops <= self.intel.alert_max_hops
-                            {
-                                let tone = if rep.threat_level >= ThreatLevel::High || rep.has_cyno
-                                {
-                                    AlertTone::IntelCritical
-                                } else {
-                                    AlertTone::IntelWarning
-                                };
-                                let msg_prefix: String = rep.raw_message.chars().take(80).collect();
-                                self.alerts.trigger(AlertRequest {
-                                    dedup_key: &format!("intel:{}|{}", rep.system_name, msg_prefix),
-                                    title: format!(
-                                        "[{}] {} ({}j)",
-                                        rep.threat_level.as_str(),
-                                        rep.system_name,
-                                        hops
-                                    ),
-                                    body: rep.raw_message.clone(),
-                                    tone,
-                                    debounce_sec: self.config.alert_debounce_sec,
-                                    sound_enabled: self.config.alert_sound_enabled,
-                                    volume_pct: self.config.alert_volume_pct,
-                                    desktop_enabled: self.config.desktop_alerts_enabled,
-                                });
-                            }
-                        }
-                    }
-                    LogWorkerMsg::Combat(batch) => {
-                        self.combat.apply_poll_batch(batch);
-                    }
-                }
+            let mut drained = Vec::new();
+            while let Ok(msg) = worker.ev_rx.try_recv() {
+                drained.push(msg);
             }
-
-            // Trigger XMPP broadcast ping alerts for CTA / StratOp / Formup
-            for msg in self.xmpp.poll() {
-                if matches!(
-                    msg.urgency,
-                    PingUrgency::Cta | PingUrgency::StratOp | PingUrgency::Formup
-                ) {
-                    let tone = if msg.urgency == PingUrgency::Cta {
-                        AlertTone::XmppCta
-                    } else {
-                        AlertTone::XmppStratOp
-                    };
-                    self.alerts.trigger(AlertRequest {
-                        dedup_key: &format!("xmpp:{}:{}", msg.room_or_peer, msg.urgency.as_str()),
-                        title: format!("XMPP [{}] — {}", msg.urgency.as_str(), msg.sender),
-                        body: msg.body.clone(),
-                        tone,
-                        debounce_sec: self.config.alert_debounce_sec,
-                        sound_enabled: self.config.alert_sound_enabled,
-                        volume_pct: self.config.alert_volume_pct,
-                        desktop_enabled: self.config.desktop_alerts_enabled,
-                    });
-                }
+            for msg in drained {
+                self.handle_log_worker_msg(msg, min_lvl);
             }
-
-            self.voip.poll();
         }
 
-        for ev in self.bus.drain() {
-            match ev {
-                AppEvent::FocusSystemOnMap { system_name } => {
-                    self.map_ui
-                        .focus_system_with_bridges(&system_name, &self.config.ansiblex_bridges);
-                    self.active_tab = ActiveTab::Map;
-                }
-                AppEvent::ImportEftToFitting { eft_text } => {
-                    self.fit_ui.load_eft(&eft_text);
-                    self.active_tab = ActiveTab::Fitting;
-                }
-                AppEvent::JoinMumbleChannel { channel_path } => {
-                    let _ = self.voip.join_channel_by_path(&channel_path);
-                    self.active_tab = ActiveTab::Voip;
-                }
-                AppEvent::SendDScanToHostileComp { raw_text } => {
-                    self.comp_ui.hostile_input = raw_text;
-                    self.comp_ui.assessment =
-                        evaluate_matchup(&self.comp_ui.friendly_input, &self.comp_ui.hostile_input);
-                    self.active_tab = ActiveTab::Composition;
-                }
-                AppEvent::PilotLocationChanged { system_name, .. } => {
-                    self.intel.pilot_system = system_name.clone();
-                    self.map_ui
-                        .focus_system_with_bridges(&system_name, &self.config.ansiblex_bridges);
-                }
-                AppEvent::IntelThreatDetected {
-                    system_name,
-                    threat_level,
-                    hops,
-                    summary,
-                } => {
-                    let hops_str = hops.map(|h| format!(" ({}j)", h)).unwrap_or_default();
-                    self.intel.last_alert_banner = Some(format!(
-                        "[{}] {}{}: {}",
-                        threat_level, system_name, hops_str, summary
-                    ));
-                }
-                AppEvent::XmppPingReceived {
-                    urgency,
-                    sender,
-                    body,
-                } => {
-                    self.alerts.trigger(AlertRequest {
-                        dedup_key: &format!("ev:xmpp:{}:{}", urgency, sender),
-                        title: format!("XMPP [{}] — {}", urgency, sender),
-                        body,
-                        tone: if urgency.eq_ignore_ascii_case("CTA") {
-                            AlertTone::XmppCta
-                        } else {
-                            AlertTone::XmppStratOp
-                        },
-                        debounce_sec: self.config.alert_debounce_sec,
-                        sound_enabled: self.config.alert_sound_enabled,
-                        volume_pct: self.config.alert_volume_pct,
-                        desktop_enabled: self.config.desktop_alerts_enabled,
-                    });
-                }
-                AppEvent::FittingCalculated {
-                    ship_name,
-                    fit_name,
-                    ..
-                } => {
-                    if !ship_name.is_empty() {
-                        self.cached_header_hull = format!("{} ({})", ship_name, fit_name);
-                        self.cached_header_text.clear();
-                    }
-                }
-                AppEvent::IntelStaleExpired { system_name } => {
-                    self.intel.active_threats.remove(&system_name);
-                }
-                AppEvent::StatusMessage(msg) => {
-                    self.alerts
-                        .toasts
-                        .push_front(crate::core::alerts::ToastBanner {
-                            title: "A.U.R.A. Status".to_string(),
-                            body: msg,
-                            is_critical: false,
-                            created_at: Instant::now(),
-                        });
-                    while self.alerts.toasts.len() > 4 {
-                        self.alerts.toasts.pop_back();
-                    }
-                }
+        // Trigger XMPP broadcast ping alerts for CTA / StratOp / Formup
+        for msg in self.xmpp.poll() {
+            if matches!(
+                msg.urgency,
+                PingUrgency::Cta | PingUrgency::StratOp | PingUrgency::Formup
+            ) {
+                let tone = if msg.urgency == PingUrgency::Cta {
+                    AlertTone::XmppCta
+                } else {
+                    AlertTone::XmppStratOp
+                };
+                self.alerts.trigger(AlertRequest {
+                    dedup_key: &format!("xmpp:{}:{}", msg.room_or_peer, msg.urgency.as_str()),
+                    title: format!("XMPP [{}] — {}", msg.urgency.as_str(), msg.sender),
+                    body: msg.body.clone(),
+                    tone,
+                    debounce_sec: self.config.alert_debounce_sec,
+                    sound_enabled: self.config.alert_sound_enabled,
+                    volume_pct: self.config.alert_volume_pct,
+                    desktop_enabled: self.config.desktop_alerts_enabled,
+                });
             }
+        }
+
+        self.voip.poll();
+        self.sync_ptt_poller(ctx);
+        if let Some(ref ptt) = self.ptt_poller {
+            let mut latest_ptt = None;
+            while let Ok(held) = ptt.ev_rx.try_recv() {
+                latest_ptt = Some(held);
+            }
+            if let Some(held) = latest_ptt
+                && held != self.voip.ptt_active
+            {
+                self.voip.set_ptt_active(held);
+            }
+        }
+
+        let mut events = std::mem::take(&mut self.bus_scratch);
+        events.clear();
+        self.bus.drain_into(&mut events);
+        for ev in events.drain(..) {
+            self.handle_bus_event(ev);
+        }
+        self.bus_scratch = events;
+
+        if self.last_threat_expiry.elapsed() >= Duration::from_secs(2) {
+            self.last_threat_expiry = Instant::now();
+            let _ = self.intel.expire_old_threats();
         }
     }
 
@@ -504,20 +890,30 @@ impl AuraApp {
         } else {
             &self.fit_ui.fit.hull
         };
+        let fit_name = self.fit_ui.fit.fit_name.as_str();
         if self.cached_header_text.is_empty()
             || self.cached_header_sys != self.intel.pilot_system
             || self.cached_header_hull != hull
+            || self.cached_header_fit != fit_name
         {
-            self.cached_header_sys = self.intel.pilot_system.clone();
-            self.cached_header_hull = hull.to_string();
+            self.cached_header_sys.clone_from(&self.intel.pilot_system);
+            self.cached_header_hull.clear();
+            self.cached_header_hull.push_str(hull);
+            self.cached_header_fit.clear();
+            self.cached_header_fit.push_str(fit_name);
             let sys_info = eve_map()
-                .lookup_system(&self.intel.pilot_system)
+                .lookup_system_view(&self.intel.pilot_system)
                 .map(|(_, s)| format!("{} {:.1} · {}", s.name, s.security, s.region))
                 .unwrap_or_else(|| self.intel.pilot_system.clone());
+            let hull_display = if fit_name.is_empty() {
+                hull.to_string()
+            } else {
+                format!("{} ({})", hull, fit_name)
+            };
             self.cached_header_text = format!(
                 "System: {}  ·  Hull: {}  ·  Standard Edition v{} (Offline-First · No ESI · No AI)",
                 sys_info,
-                hull,
+                hull_display,
                 version::APP_VERSION
             );
         }
@@ -557,7 +953,7 @@ impl AuraApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let credits_btn = egui::Button::new(
                             RichText::new("Credits")
-                                .family(FontFamily::Name("Orbitron".into()))
+                                .family(theme::orbitron_family().clone())
                                 .size(11.5)
                                 .color(theme::BONE_WHITE)
                                 .strong(),
@@ -571,7 +967,7 @@ impl AuraApp {
 
                         let settings_btn = egui::Button::new(
                             RichText::new("Settings")
-                                .family(FontFamily::Name("Orbitron".into()))
+                                .family(theme::orbitron_family().clone())
                                 .size(11.5)
                                 .color(theme::BONE_WHITE)
                                 .strong(),
@@ -622,7 +1018,7 @@ impl AuraApp {
                     );
                     ui.label(
                         RichText::new("Adaptive Underworld Recon Array (A.U.R.A.)")
-                            .family(FontFamily::Name("Orbitron".into()))
+                            .family(theme::orbitron_family().clone())
                             .size(13.5)
                             .color(theme::BONE_WHITE)
                             .strong(),
@@ -849,136 +1245,162 @@ impl AuraApp {
             .open(&mut open)
             .resizable(false)
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("EVE Logs Directory:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.config.eve_logs_dir)
-                            .desired_width(280.0),
-                    );
-                    if ui.add(theme::slate_button("Browse...")).clicked()
-                        && let Some(dir) = rfd::FileDialog::new().pick_folder()
-                    {
-                        self.config.eve_logs_dir = dir.to_string_lossy().into_owned();
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Intel TTL (minutes):");
-                    ui.add(egui::DragValue::new(&mut self.config.intel_ttl_minutes).range(1..=120));
-                    ui.label("Alert Hops:");
-                    ui.add(egui::DragValue::new(&mut self.config.alert_max_hops).range(1..=15));
-                    ui.label("Multibox Clients:");
-                    ui.add(
-                        egui::DragValue::new(&mut self.config.max_multibox_clients).range(1..=32),
-                    );
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Channel Filter:");
-                    egui::ComboBox::from_id_salt("settings_ch_filter")
-                        .selected_text(self.config.channel_filter_mode.label())
-                        .width(230.0)
-                        .show_ui(ui, |ui| {
-                            for m in ChannelFilterMode::ALL {
-                                ui.selectable_value(
-                                    &mut self.config.channel_filter_mode,
-                                    m,
-                                    m.label(),
+                egui::ScrollArea::vertical()
+                    .id_salt("aura_settings_modal_scroll")
+                    .max_height(520.0)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("EVE Logs Directory:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.config.eve_logs_dir)
+                                    .desired_width(280.0),
+                            );
+                            let picking = self.settings_folder_rx.is_some();
+                            let browse_lbl = if picking { "Picking..." } else { "Browse..." };
+                            if ui
+                                .add_enabled(!picking, theme::slate_button(browse_lbl))
+                                .clicked()
+                            {
+                                let (tx, rx) = bounded(1);
+                                let repaint_ctx = ctx.clone();
+                                self.settings_folder_rx = Some(rx);
+                                thread::spawn(move || {
+                                    let picked = rfd::FileDialog::new().pick_folder();
+                                    let _ = tx.send(picked);
+                                    repaint_ctx.request_repaint();
+                                });
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Intel TTL (minutes):");
+                            ui.add(
+                                egui::DragValue::new(&mut self.config.intel_ttl_minutes)
+                                    .range(1..=120),
+                            );
+                            ui.label("Alert Hops:");
+                            ui.add(
+                                egui::DragValue::new(&mut self.config.alert_max_hops).range(0..=20),
+                            );
+                            ui.label("Multibox Clients:");
+                            ui.add(
+                                egui::DragValue::new(&mut self.config.max_multibox_clients)
+                                    .range(1..=32),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Channel Filter:");
+                            egui::ComboBox::from_id_salt("settings_ch_filter")
+                                .selected_text(self.config.channel_filter_mode.label())
+                                .width(230.0)
+                                .show_ui(ui, |ui| {
+                                    for m in ChannelFilterMode::ALL {
+                                        ui.selectable_value(
+                                            &mut self.config.channel_filter_mode,
+                                            m,
+                                            m.label(),
+                                        );
+                                    }
+                                });
+                            ui.label("Character:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.config.monitored_character)
+                                    .desired_width(110.0),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Custom Keywords:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.config.custom_intel_channels)
+                                    .desired_width(340.0),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Alert Min Level:");
+                            egui::ComboBox::from_id_salt("settings_alert_min")
+                                .selected_text(&self.config.alert_min_level)
+                                .width(100.0)
+                                .show_ui(ui, |ui| {
+                                    for lvl in ["LOW", "ELEVATED", "HIGH", "CRITICAL"] {
+                                        ui.selectable_value(
+                                            &mut self.config.alert_min_level,
+                                            lvl.to_string(),
+                                            lvl,
+                                        );
+                                    }
+                                });
+                            ui.label("Debounce (s):");
+                            ui.add(
+                                egui::DragValue::new(&mut self.config.alert_debounce_sec)
+                                    .range(0..=120),
+                            );
+                            ui.checkbox(&mut self.config.feed_in_range_only, "In-Range Only");
+                            ui.checkbox(&mut self.config.feed_hide_system_clears, "Hide CLR");
+                        });
+                        ui.horizontal(|ui| {
+                            ui.checkbox(
+                                &mut self.config.alert_sound_enabled,
+                                "Audio Alert Chimes",
+                            );
+                            ui.checkbox(
+                                &mut self.config.desktop_alerts_enabled,
+                                "Desktop Notifications",
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut self.config.auto_ui_scale, "Auto-Scale to Window")
+                                .on_hover_text(
+                                    "Automatically scale the UI proportionally to the window dimensions",
+                                );
+                            ui.label("UI Scale:");
+                            ui.add(
+                                egui::Slider::new(&mut self.config.ui_scale, 0.75..=1.75)
+                                    .step_by(0.05)
+                                    .suffix("x"),
+                            );
+                            ui.label(
+                                RichText::new(format!("({:.0}%)", ctx.zoom_factor() * 100.0))
+                                    .color(theme::BONE_MUTED)
+                                    .small(),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Alert Volume:");
+                            ui.add(
+                                egui::Slider::new(&mut self.config.alert_volume_pct, 0..=100)
+                                    .suffix("%"),
+                            );
+                            if ui.add(theme::slate_button("Test Chime")).clicked() {
+                                crate::core::alerts::play_alert_tone(
+                                    AlertTone::IntelWarning,
+                                    self.config.alert_volume_pct,
                                 );
                             }
                         });
-                    ui.label("Character:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.config.monitored_character)
-                            .desired_width(110.0),
-                    );
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Custom Keywords:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.config.custom_intel_channels)
-                            .desired_width(340.0),
-                    );
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Alert Min Level:");
-                    egui::ComboBox::from_id_salt("settings_alert_min")
-                        .selected_text(&self.config.alert_min_level)
-                        .width(100.0)
-                        .show_ui(ui, |ui| {
-                            for lvl in ["LOW", "ELEVATED", "HIGH", "CRITICAL"] {
-                                ui.selectable_value(
-                                    &mut self.config.alert_min_level,
-                                    lvl.to_string(),
-                                    lvl,
-                                );
-                            }
+                        ui.horizontal(|ui| {
+                            ui.label("Global VOIP PTT Key:");
+                            egui::ComboBox::from_id_salt("settings_ptt_key")
+                                .selected_text(&self.config.voip_ptt_key)
+                                .width(160.0)
+                                .show_ui(ui, |ui| {
+                                    for &k in PTT_KEY_OPTIONS {
+                                        ui.selectable_value(
+                                            &mut self.config.voip_ptt_key,
+                                            k.to_string(),
+                                            k,
+                                        );
+                                    }
+                                });
                         });
-                    ui.label("Debounce (s):");
-                    ui.add(
-                        egui::DragValue::new(&mut self.config.alert_debounce_sec).range(0..=120),
-                    );
-                    ui.checkbox(&mut self.config.feed_in_range_only, "In-Range Only");
-                    ui.checkbox(&mut self.config.feed_hide_system_clears, "Hide CLR");
-                });
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.config.alert_sound_enabled, "Audio Alert Chimes");
-                    ui.checkbox(
-                        &mut self.config.desktop_alerts_enabled,
-                        "Desktop Notifications",
-                    );
-                });
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.config.auto_ui_scale, "Auto-Scale to Window")
-                        .on_hover_text(
-                            "Automatically scale the UI proportionally to the window dimensions",
-                        );
-                    ui.label("UI Scale:");
-                    ui.add(
-                        egui::Slider::new(&mut self.config.ui_scale, 0.75..=1.75)
-                            .step_by(0.05)
-                            .suffix("x"),
-                    );
-                    ui.label(
-                        RichText::new(format!("({:.0}%)", ctx.zoom_factor() * 100.0))
-                            .color(theme::BONE_MUTED)
-                            .small(),
-                    );
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Alert Volume:");
-                    ui.add(
-                        egui::Slider::new(&mut self.config.alert_volume_pct, 0..=100).suffix("%"),
-                    );
-                    if ui.add(theme::slate_button("Test Chime")).clicked() {
-                        crate::core::alerts::play_alert_tone(
-                            AlertTone::IntelWarning,
-                            self.config.alert_volume_pct,
-                        );
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Global VOIP PTT Key:");
-                    egui::ComboBox::from_id_salt("settings_ptt_key")
-                        .selected_text(&self.config.voip_ptt_key)
-                        .width(160.0)
-                        .show_ui(ui, |ui| {
-                            for &k in PTT_KEY_OPTIONS {
-                                ui.selectable_value(
-                                    &mut self.config.voip_ptt_key,
-                                    k.to_string(),
-                                    k,
-                                );
-                            }
-                        });
-                });
-                ui.add_space(6.0);
-                if ui.add(theme::crimson_button("Save Settings")).clicked() {
-                    self.intel.ttl_minutes = self.config.intel_ttl_minutes;
-                    self.intel.alert_max_hops = self.config.alert_max_hops;
-                    let _ = self.config.save();
-                    close_after_save = true;
-                }
+                        ui.add_space(6.0);
+                        if ui.add(theme::crimson_button("Save Settings")).clicked() {
+                            let _ = self.config.save();
+                            close_after_save = true;
+                        }
+                    });
             });
         if !open || close_after_save {
+            self.intel.ttl_minutes = self.config.intel_ttl_minutes;
+            self.intel.alert_max_hops = self.config.alert_max_hops;
             self.show_settings_modal = false;
         }
     }
@@ -996,7 +1418,7 @@ impl AuraApp {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.label(
                         RichText::new(version::APP_FULL_NAME)
-                            .family(FontFamily::Name("Orbitron".into()))
+                            .family(theme::orbitron_family().clone())
                             .color(theme::HUD_AMBER)
                             .strong()
                             .size(16.0),
@@ -1016,8 +1438,8 @@ impl AuraApp {
                     ui.label("• Typography: Orbitron Display Font (SIL Open Font License 1.1)");
                     ui.add_space(8.0);
                     ui.label(RichText::new("Rust Ecosystem Crates").color(theme::HUD_AMBER).strong());
-                    ui.label("• GUI & Rendering: eframe / egui / egui_extras / image / rfd");
-                    ui.label("• Serialization & Data: serde / serde_json / regex / chrono / directories");
+                    ui.label("• GUI & Rendering: eframe / egui / rfd");
+                    ui.label("• Serialization & Data: pure-Rust binary SDE / serde / serde_json / regex / chrono / directories");
                     ui.label("• Concurrency & Networking: crossbeam-channel / native-tls / zeroize");
                     ui.label("• Audio & Voice: cpal / rusty-opus (pure-Rust Opus VoIP codec)");
                     ui.add_space(8.0);
@@ -1033,9 +1455,16 @@ impl AuraApp {
 
 impl eframe::App for AuraApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        // Clean teardown: stop background log worker, disconnect live comms sessions
-        // (wiping volatile credentials), stop audio capture/playback streams, and flush settings.
-        let _ = self.log_cmd_tx.send(LogWorkerCmd::Shutdown);
+        // Clean teardown: stop PTT poller & background log worker with bounded joins,
+        // delete any active OS tray icon, disconnect live comms sessions (wiping
+        // volatile credentials), and flush settings.
+        if let Some(ptt) = self.ptt_poller.take() {
+            ptt.stop_and_join();
+        }
+        if let Some(worker) = self.log_worker.take() {
+            worker.shutdown_and_join();
+        }
+        crate::core::alerts::shutdown();
         self.xmpp.disconnect();
         self.voip.disconnect();
         let _ = self.config.save();
@@ -1066,15 +1495,7 @@ impl eframe::App for AuraApp {
                 ctx.request_repaint();
             }
         }
-        self.poll_subsystems();
-
-        if self.intel.monitoring_active
-            || self.combat.monitoring_active
-            || self.xmpp.state != crate::subsystems::xmpp_chat::XmppConnectionState::Disconnected
-            || self.voip.state != crate::subsystems::voip_mumble::VoipConnectionState::Disconnected
-        {
-            ctx.request_repaint_after(Duration::from_millis(250));
-        }
+        self.poll_subsystems(ctx);
 
         self.show_header_bar(ctx);
         Self::show_footer_bar(ctx);
@@ -1082,5 +1503,27 @@ impl eframe::App for AuraApp {
         self.show_toast_overlay(ctx);
         self.show_settings_modal(ctx);
         self.show_credits_modal(ctx);
+
+        // React immediately to UI actions that enabled monitoring or changed PTT config this frame.
+        self.sync_log_worker(ctx);
+        self.sync_ptt_poller(ctx);
+
+        if !self.intel.active_threats.is_empty() || !self.intel.reports.is_empty() {
+            ctx.request_repaint_after(Duration::from_secs(2));
+        }
+        if self.voip.state == VoipConnectionState::Connected && self.active_tab == ActiveTab::Voip {
+            ctx.request_repaint_after(Duration::from_millis(80));
+        }
+        if !self.alerts.toasts.is_empty() {
+            let ttl = Duration::from_secs(8);
+            let min_remaining = self
+                .alerts
+                .toasts
+                .iter()
+                .map(|t| ttl.saturating_sub(t.created_at.elapsed()))
+                .min()
+                .unwrap_or(Duration::from_millis(50));
+            ctx.request_repaint_after(min_remaining.max(Duration::from_millis(50)));
+        }
     }
 }

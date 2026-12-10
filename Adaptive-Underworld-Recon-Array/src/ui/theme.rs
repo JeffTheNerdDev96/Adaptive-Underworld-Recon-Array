@@ -10,7 +10,7 @@
 use egui::{
     Color32, CornerRadius, FontData, FontDefinitions, FontFamily, RichText, Stroke, Visuals,
 };
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 // --- Angel Cartel tactical design tokens ---
 pub const VOID_OBSIDIAN: Color32 = Color32::from_rgb(0x0D, 0x0E, 0x12);
@@ -45,6 +45,11 @@ pub const ARMOR_ORANGE: Color32 = Color32::from_rgb(0xF5, 0x9E, 0x0B);
 pub const HULL_GRAY: Color32 = Color32::from_rgb(0x9C, 0xA3, 0xAF);
 pub const ROUTE_PURPLE: Color32 = Color32::from_rgb(0xA8, 0x55, 0xF7);
 
+pub fn orbitron_family() -> &'static FontFamily {
+    static ORBITRON: OnceLock<FontFamily> = OnceLock::new();
+    ORBITRON.get_or_init(|| FontFamily::Name("Orbitron".into()))
+}
+
 pub fn apply_angel_cartel_theme(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     fonts.font_data.insert(
@@ -53,10 +58,13 @@ pub fn apply_angel_cartel_theme(ctx: &egui::Context) {
             "../../assets/fonts/Orbitron-wght.ttf"
         ))),
     );
-    fonts.families.insert(
-        FontFamily::Name("Orbitron".into()),
-        vec!["Orbitron".to_owned()],
-    );
+    let mut orbitron_fonts = vec!["Orbitron".to_owned()];
+    if let Some(proportional) = fonts.families.get(&FontFamily::Proportional) {
+        orbitron_fonts.extend(proportional.iter().cloned());
+    }
+    fonts
+        .families
+        .insert(orbitron_family().clone(), orbitron_fonts);
     ctx.set_fonts(fonts);
 
     let mut visuals = Visuals::dark();
@@ -99,7 +107,7 @@ pub fn apply_angel_cartel_theme(ctx: &egui::Context) {
 pub fn tab_kicker(ui: &mut egui::Ui, text: &str) {
     ui.label(
         RichText::new(text)
-            .family(FontFamily::Name("Orbitron".into()))
+            .family(orbitron_family().clone())
             .size(12.0)
             .color(CARTEL_VERMILION)
             .strong(),
@@ -107,16 +115,20 @@ pub fn tab_kicker(ui: &mut egui::Ui, text: &str) {
 }
 
 /// Primary Angel Cartel crimson action button.
-pub fn crimson_button(label: impl Into<String>) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(label.into()).color(BONE_WHITE).strong())
+pub fn crimson_button(label: impl Into<egui::WidgetText>) -> egui::Button<'static> {
+    let text = match label.into() {
+        egui::WidgetText::RichText(rt) => egui::WidgetText::RichText(rt.color(BONE_WHITE).strong()),
+        other => other,
+    };
+    egui::Button::new(text)
         .fill(CARTEL_CRIMSON)
         .stroke(Stroke::new(1.0_f32, CARTEL_VERMILION))
         .corner_radius(CornerRadius::same(4))
 }
 
 /// Secondary dark slate button.
-pub fn slate_button(label: impl Into<String>) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(label.into()).color(BONE_WHITE))
+pub fn slate_button(label: impl Into<egui::WidgetText>) -> egui::Button<'static> {
+    egui::Button::new(label.into())
         .fill(VOID_PANEL)
         .stroke(Stroke::new(1.0_f32, GRAPHITE_LIGHT))
         .corner_radius(CornerRadius::same(4))
@@ -167,6 +179,9 @@ pub fn security_color(sec: f64) -> Color32 {
 }
 
 pub fn format_isk(val: f64) -> String {
+    if !val.is_finite() {
+        return "0 ISK".to_string();
+    }
     if val.abs() >= 1_000_000_000.0 {
         format!("{:.2}B ISK", val / 1_000_000_000.0)
     } else if val.abs() >= 1_000_000.0 {

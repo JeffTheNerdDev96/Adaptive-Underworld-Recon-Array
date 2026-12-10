@@ -5,26 +5,111 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // ==============================================================================
 //
-// Offline Static Data Export (SDE) loader for the 6 core bundled JSON datasets:
-//   - data/eve_map.json
-//   - data/ships.json
-//   - data/modules.json
-//   - data/market.json
-//   - data/pi.json
-//   - data/wormhole.json
-//
-// Embedded at compile time via `include_str!` so the compiled binary is 100%
-// self-contained and works from any working directory without external files.
+// Offline Static Data Export (SDE) loader backed by build-time compiled binary
+// datasets (`ships.bin`, `modules.bin`, `module_descriptions.bin`) and compact
+// JSON tables (`market.json`, `pi.json`, `wormhole.json`) in independent lazy
+// `OnceLock` registries.
 
 //! Embedded offline EVE Online static data (ships, modules, wormholes, market baselines, and PI schemas) with fast case-insensitive lookup indexes.
 
+use crate::core::error_handler::{AuraErrorCode, log_diagnostic_error};
+use crate::core::fast_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
 // ============================================================================
-// Map Dataset
+// Binary Reader Helper
+// ============================================================================
+
+struct BinReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> BinReader<'a> {
+    fn new(data: &'a [u8], magic: &[u8; 8]) -> Result<Self, &'static str> {
+        if data.len() < 8 || &data[..8] != magic {
+            return Err("invalid binary magic header");
+        }
+        Ok(Self { data, pos: 8 })
+    }
+
+    fn read_exact(&mut self, len: usize) -> Result<&'a [u8], &'static str> {
+        let end = self.pos.checked_add(len).ok_or("binary offset overflow")?;
+        if end > self.data.len() {
+            return Err("unexpected end of binary dataset");
+        }
+        let slice = &self.data[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_u16(&mut self) -> Result<u16, &'static str> {
+        let b = self.read_exact(2)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+
+    fn read_u32(&mut self) -> Result<u32, &'static str> {
+        let b = self.read_exact(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_f64(&mut self) -> Result<f64, &'static str> {
+        let b = self.read_exact(8)?;
+        Ok(f64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    fn read_str_u16(&mut self) -> Result<String, &'static str> {
+        let len = usize::from(self.read_u16()?);
+        let bytes = self.read_exact(len)?;
+        std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|_| "invalid UTF-8 string in binary dataset")
+    }
+
+    fn read_str_u32(&mut self) -> Result<String, &'static str> {
+        let len = usize::try_from(self.read_u32()?).map_err(|_| "string length overflow")?;
+        let bytes = self.read_exact(len)?;
+        std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|_| "invalid UTF-8 string in binary dataset")
+    }
+}
+
+#[inline]
+fn with_lower_ascii<R>(s: &str, f: impl FnOnce(&str) -> R) -> R {
+    let bytes = s.as_bytes();
+    if bytes.len() <= 128 && bytes.is_ascii() {
+        let mut buf = [0u8; 128];
+        for (dst, &src) in buf[..bytes.len()].iter_mut().zip(bytes) {
+            *dst = src.to_ascii_lowercase();
+        }
+        if let Ok(lower) = std::str::from_utf8(&buf[..bytes.len()]) {
+            return f(lower);
+        }
+    }
+    let lower = s.to_lowercase();
+    f(&lower)
+}
+
+fn parse_json_sde<T: serde::de::DeserializeOwned>(name: &str, raw: &str) -> T {
+    serde_json::from_str(raw).unwrap_or_else(|e| {
+        log_diagnostic_error(AuraErrorCode::SdeIntegrityError, name, &e.to_string());
+        panic!("Failed to parse embedded {}: {}", name, e);
+    })
+}
+
+fn sde_bin_panic(name: &str, err: &str) -> ! {
+    log_diagnostic_error(AuraErrorCode::SdeIntegrityError, name, err);
+    panic!("Failed to decode embedded {}: {}", name, err);
+}
+
+// ============================================================================
+// Map Dataset (kept for EveMapRaw compatibility in aura-bench)
 // ============================================================================
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -131,13 +216,118 @@ pub struct ExactShipProfile {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ShipsDataset {
     pub ship_database: HashMap<String, ShipInfo>,
+    #[serde(default)]
     pub exact_ship_profiles: HashMap<String, ExactShipProfile>,
     #[serde(default)]
     pub role_doctrines: Value,
 }
 
+pub struct ShipsIndex {
+    pub dataset: ShipsDataset,
+    ship_lower_index: FxHashMap<String, String>,
+    sorted_ship_names_desc: Vec<String>,
+}
+
+static SHIPS_DATA: OnceLock<ShipsIndex> = OnceLock::new();
+
+pub fn ships_data() -> &'static ShipsIndex {
+    SHIPS_DATA.get_or_init(ShipsIndex::load_embedded)
+}
+
+impl ShipsIndex {
+    fn load_embedded() -> Self {
+        let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/ships.bin"));
+        let mut r =
+            BinReader::new(bytes, b"AURASHP1").unwrap_or_else(|e| sde_bin_panic("ships.bin", e));
+        let count = usize::try_from(
+            r.read_u32()
+                .unwrap_or_else(|e| sde_bin_panic("ships.bin", e)),
+        )
+        .unwrap_or_else(|_| sde_bin_panic("ships.bin", "ship count overflow"));
+
+        let mut ship_database = HashMap::with_capacity(count);
+        let mut ship_lower_index = FxHashMap::with_capacity_and_hasher(count, Default::default());
+        let mut sorted_ship_names_desc = Vec::with_capacity(count);
+
+        for _ in 0..count {
+            let name = r
+                .read_str_u16()
+                .unwrap_or_else(|e| sde_bin_panic("ships.bin", e));
+            let info = ShipInfo {
+                ship_class: r
+                    .read_str_u16()
+                    .unwrap_or_else(|e| sde_bin_panic("ships.bin", e)),
+                faction: r
+                    .read_str_u16()
+                    .unwrap_or_else(|e| sde_bin_panic("ships.bin", e)),
+                role: r
+                    .read_str_u16()
+                    .unwrap_or_else(|e| sde_bin_panic("ships.bin", e)),
+                threat: r
+                    .read_str_u16()
+                    .unwrap_or_else(|e| sde_bin_panic("ships.bin", e)),
+                tank: r
+                    .read_str_u16()
+                    .unwrap_or_else(|e| sde_bin_panic("ships.bin", e)),
+                speed: r
+                    .read_str_u16()
+                    .unwrap_or_else(|e| sde_bin_panic("ships.bin", e)),
+                notes: r
+                    .read_str_u16()
+                    .unwrap_or_else(|e| sde_bin_panic("ships.bin", e)),
+                dps_profile: r
+                    .read_str_u16()
+                    .unwrap_or_else(|e| sde_bin_panic("ships.bin", e)),
+                ewar: r
+                    .read_str_u16()
+                    .unwrap_or_else(|e| sde_bin_panic("ships.bin", e)),
+            };
+            ship_lower_index.insert(name.to_lowercase(), name.clone());
+            sorted_ship_names_desc.push(name.clone());
+            ship_database.insert(name, info);
+        }
+
+        sorted_ship_names_desc.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        ship_database.shrink_to_fit();
+        ship_lower_index.shrink_to_fit();
+        sorted_ship_names_desc.shrink_to_fit();
+
+        Self {
+            dataset: ShipsDataset {
+                ship_database,
+                exact_ship_profiles: HashMap::new(),
+                role_doctrines: Value::Null,
+            },
+            ship_lower_index,
+            sorted_ship_names_desc,
+        }
+    }
+
+    pub fn ship_count(&self) -> usize {
+        self.dataset.ship_database.len()
+    }
+
+    pub fn lookup_ship(&self, query: &str) -> Option<(&str, &ShipInfo)> {
+        let q = query.trim();
+        if q.is_empty() {
+            return None;
+        }
+        with_lower_ascii(q, |lower| {
+            let canon = self.ship_lower_index.get(lower)?;
+            self.dataset
+                .ship_database
+                .get(canon)
+                .map(|info| (canon.as_str(), info))
+        })
+    }
+
+    pub fn sorted_ship_names_desc(&self) -> &[String] {
+        &self.sorted_ship_names_desc
+    }
+}
+
 // ============================================================================
-// Modules Dataset
+// Modules Dataset & Lazy Descriptions
 // ============================================================================
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -193,6 +383,246 @@ pub struct ModulesDataset {
     pub module_database: HashMap<String, Value>,
 }
 
+pub struct ModulesIndex {
+    pub dataset: ModulesDataset,
+    mod_names_sorted: Vec<String>,
+    mod_lower_sorted: Vec<(String, usize)>,
+    module_lower_index: FxHashMap<String, usize>,
+}
+
+pub struct ModuleDescriptionsIndex {
+    descriptions: Vec<String>,
+}
+
+static MODULES_DATA: OnceLock<ModulesIndex> = OnceLock::new();
+static MODULE_DESCRIPTIONS: OnceLock<ModuleDescriptionsIndex> = OnceLock::new();
+
+pub fn modules_data() -> &'static ModulesIndex {
+    MODULES_DATA.get_or_init(ModulesIndex::load_embedded)
+}
+
+pub fn module_descriptions() -> &'static ModuleDescriptionsIndex {
+    MODULE_DESCRIPTIONS.get_or_init(ModuleDescriptionsIndex::load_embedded)
+}
+
+pub fn module_description(name: &str) -> &'static str {
+    let Some(idx) = modules_data().index_of(name) else {
+        return "";
+    };
+    module_descriptions().get_by_index(idx)
+}
+
+impl ModulesIndex {
+    fn load_embedded() -> Self {
+        let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/modules.bin"));
+        let mut r =
+            BinReader::new(bytes, b"AURAMOD1").unwrap_or_else(|e| sde_bin_panic("modules.bin", e));
+        let count = usize::try_from(
+            r.read_u32()
+                .unwrap_or_else(|e| sde_bin_panic("modules.bin", e)),
+        )
+        .unwrap_or_else(|_| sde_bin_panic("modules.bin", "module count overflow"));
+
+        let mut canonical_modules = HashMap::with_capacity(count);
+        let mut mod_names_sorted = Vec::with_capacity(count);
+        let mut mod_lower_sorted = Vec::with_capacity(count);
+        let mut module_lower_index = FxHashMap::with_capacity_and_hasher(count, Default::default());
+
+        for idx in 0..count {
+            let name = r
+                .read_str_u16()
+                .unwrap_or_else(|e| sde_bin_panic("modules.bin", e));
+            let slot = r
+                .read_str_u16()
+                .unwrap_or_else(|e| sde_bin_panic("modules.bin", e));
+            let category = r
+                .read_str_u16()
+                .unwrap_or_else(|e| sde_bin_panic("modules.bin", e));
+            let size = r
+                .read_str_u16()
+                .unwrap_or_else(|e| sde_bin_panic("modules.bin", e));
+            let cpu = r
+                .read_f64()
+                .unwrap_or_else(|e| sde_bin_panic("modules.bin", e));
+            let powergrid = r
+                .read_f64()
+                .unwrap_or_else(|e| sde_bin_panic("modules.bin", e));
+            let cap_need = r
+                .read_f64()
+                .unwrap_or_else(|e| sde_bin_panic("modules.bin", e));
+            let duration = r
+                .read_f64()
+                .unwrap_or_else(|e| sde_bin_panic("modules.bin", e));
+            let calibration = r
+                .read_f64()
+                .unwrap_or_else(|e| sde_bin_panic("modules.bin", e));
+            let hp_bonus = r
+                .read_f64()
+                .unwrap_or_else(|e| sde_bin_panic("modules.bin", e));
+            let hp_mult = r
+                .read_f64()
+                .unwrap_or_else(|e| sde_bin_panic("modules.bin", e));
+            let shield_hp_pct = r
+                .read_f64()
+                .unwrap_or_else(|e| sde_bin_panic("modules.bin", e));
+            let armor_hp_pct = r
+                .read_f64()
+                .unwrap_or_else(|e| sde_bin_panic("modules.bin", e));
+            let cpu_bonus_pct = r
+                .read_f64()
+                .unwrap_or_else(|e| sde_bin_panic("modules.bin", e));
+            let pg_bonus_pct = r
+                .read_f64()
+                .unwrap_or_else(|e| sde_bin_panic("modules.bin", e));
+            let dps = r
+                .read_f64()
+                .unwrap_or_else(|e| sde_bin_panic("modules.bin", e));
+            let volley = r
+                .read_f64()
+                .unwrap_or_else(|e| sde_bin_panic("modules.bin", e));
+            let rep_amount = r
+                .read_f64()
+                .unwrap_or_else(|e| sde_bin_panic("modules.bin", e));
+
+            let lower = name.to_lowercase();
+            module_lower_index.insert(lower.clone(), idx);
+            mod_lower_sorted.push((lower, idx));
+            mod_names_sorted.push(name.clone());
+            canonical_modules.insert(
+                name,
+                CanonicalModule {
+                    name: String::new(),
+                    slot,
+                    category,
+                    size,
+                    cpu,
+                    powergrid,
+                    cap_need,
+                    duration,
+                    calibration,
+                    hp_bonus,
+                    hp_mult,
+                    shield_hp_pct,
+                    armor_hp_pct,
+                    cpu_bonus_pct,
+                    pg_bonus_pct,
+                    dps,
+                    volley,
+                    rep_amount,
+                    resist_bonus: HashMap::new(),
+                    bonuses: HashMap::new(),
+                    description: String::new(),
+                },
+            );
+        }
+
+        canonical_modules.shrink_to_fit();
+        mod_names_sorted.shrink_to_fit();
+        mod_lower_sorted.shrink_to_fit();
+        module_lower_index.shrink_to_fit();
+
+        Self {
+            dataset: ModulesDataset {
+                canonical_modules,
+                module_database: HashMap::new(),
+            },
+            mod_names_sorted,
+            mod_lower_sorted,
+            module_lower_index,
+        }
+    }
+
+    pub fn module_count(&self) -> usize {
+        self.dataset.canonical_modules.len()
+    }
+
+    #[inline]
+    pub fn index_of(&self, query: &str) -> Option<usize> {
+        let q = query.trim();
+        if q.is_empty() {
+            return None;
+        }
+        with_lower_ascii(q, |lower| self.module_lower_index.get(lower).copied())
+    }
+
+    pub fn lookup_module_exact(&self, query: &str) -> Option<(&str, &CanonicalModule)> {
+        let idx = self.index_of(query)?;
+        let canon = self.mod_names_sorted.get(idx)?;
+        self.dataset
+            .canonical_modules
+            .get(canon)
+            .map(|m| (canon.as_str(), m))
+    }
+
+    /// Exact-first module lookup, falling back to deterministic sorted substring match for queries >= 3 chars.
+    pub fn lookup_module(&self, query: &str) -> Option<(&str, &CanonicalModule)> {
+        let q = query.trim();
+        if q.is_empty() {
+            return None;
+        }
+        with_lower_ascii(q, |lower| {
+            if let Some(&idx) = self.module_lower_index.get(lower)
+                && let Some(canon) = self.mod_names_sorted.get(idx)
+            {
+                return self
+                    .dataset
+                    .canonical_modules
+                    .get(canon)
+                    .map(|m| (canon.as_str(), m));
+            }
+            if lower.len() >= 3 {
+                for (k_low, idx) in &self.mod_lower_sorted {
+                    if k_low.contains(lower)
+                        && let Some(canon) = self.mod_names_sorted.get(*idx)
+                    {
+                        return self
+                            .dataset
+                            .canonical_modules
+                            .get(canon)
+                            .map(|m| (canon.as_str(), m));
+                    }
+                }
+            }
+            None
+        })
+    }
+}
+
+impl ModuleDescriptionsIndex {
+    fn load_embedded() -> Self {
+        let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/module_descriptions.bin"));
+        let mut r = BinReader::new(bytes, b"AURAMDS1")
+            .unwrap_or_else(|e| sde_bin_panic("module_descriptions.bin", e));
+        let count = usize::try_from(
+            r.read_u32()
+                .unwrap_or_else(|e| sde_bin_panic("module_descriptions.bin", e)),
+        )
+        .unwrap_or_else(|_| sde_bin_panic("module_descriptions.bin", "count overflow"));
+
+        let mut descriptions = Vec::with_capacity(count);
+        for _ in 0..count {
+            descriptions.push(
+                r.read_str_u32()
+                    .unwrap_or_else(|e| sde_bin_panic("module_descriptions.bin", e)),
+            );
+        }
+        descriptions.shrink_to_fit();
+        Self { descriptions }
+    }
+
+    pub fn get_by_index(&self, idx: usize) -> &str {
+        self.descriptions.get(idx).map(String::as_str).unwrap_or("")
+    }
+
+    pub fn len(&self) -> usize {
+        self.descriptions.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.descriptions.is_empty()
+    }
+}
+
 // ============================================================================
 // Market Dataset
 // ============================================================================
@@ -204,9 +634,145 @@ pub struct MarketDataset {
     #[serde(rename = "ORE_REPROCESSING_TABLE")]
     pub ore_reprocessing_table: HashMap<String, HashMap<String, f64>>,
     #[serde(rename = "BASELINE_ITEM_PRICES")]
-    pub baseline_item_prices: HashMap<String, Value>,
+    pub baseline_item_prices: HashMap<String, f64>,
     #[serde(rename = "HAULER_CAPACITIES")]
     pub hauler_capacities: Vec<(String, f64)>,
+}
+
+pub struct MarketIndex {
+    pub dataset: MarketDataset,
+    ore_lower_index: FxHashMap<String, String>,
+    ore_names_sorted: Vec<String>,
+    ore_names_desc: Vec<(String, String)>, // (lower, canonical), sorted by len desc then canonical asc
+    item_price_lower_index: FxHashMap<String, (String, f64, f64)>,
+    item_price_sorted: Vec<(String, String, f64, f64)>, // (lower, canonical, price, vol), sorted by canonical asc
+}
+
+static MARKET_DATA: OnceLock<MarketIndex> = OnceLock::new();
+
+pub fn market_data() -> &'static MarketIndex {
+    MARKET_DATA.get_or_init(MarketIndex::load_embedded)
+}
+
+impl MarketIndex {
+    fn load_embedded() -> Self {
+        let mut market: MarketDataset =
+            parse_json_sde("data/market.json", include_str!("../../data/market.json"));
+        market.mineral_prices.shrink_to_fit();
+        market.ore_reprocessing_table.shrink_to_fit();
+        market.baseline_item_prices.shrink_to_fit();
+        market.hauler_capacities.shrink_to_fit();
+
+        let ore_count = market.ore_reprocessing_table.len();
+        let mut ore_lower_index =
+            FxHashMap::with_capacity_and_hasher(ore_count, Default::default());
+        let mut ore_names_sorted = Vec::with_capacity(ore_count);
+        let mut ore_names_desc = Vec::with_capacity(ore_count);
+        for name in market.ore_reprocessing_table.keys() {
+            let lower = name.to_lowercase();
+            ore_lower_index.insert(lower.clone(), name.clone());
+            ore_names_sorted.push(name.clone());
+            ore_names_desc.push((lower, name.clone()));
+        }
+        ore_names_sorted.sort();
+        ore_names_desc.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.1.cmp(&b.1)));
+
+        let price_cap = market.baseline_item_prices.len() + market.mineral_prices.len();
+        let mut item_price_lower_index =
+            FxHashMap::with_capacity_and_hasher(price_cap, Default::default());
+        for (name, &price) in &market.baseline_item_prices {
+            item_price_lower_index.insert(name.to_lowercase(), (name.clone(), price, 1.0));
+        }
+        for (name, &price) in &market.mineral_prices {
+            item_price_lower_index
+                .entry(name.to_lowercase())
+                .or_insert_with(|| (name.clone(), price, 0.01));
+        }
+        let mut item_price_sorted: Vec<(String, String, f64, f64)> = item_price_lower_index
+            .iter()
+            .map(|(k_low, (canon, price, vol))| (k_low.clone(), canon.clone(), *price, *vol))
+            .collect();
+        item_price_sorted.sort_by(|a, b| a.1.cmp(&b.1));
+
+        ore_lower_index.shrink_to_fit();
+        ore_names_sorted.shrink_to_fit();
+        ore_names_desc.shrink_to_fit();
+        item_price_lower_index.shrink_to_fit();
+        item_price_sorted.shrink_to_fit();
+
+        Self {
+            dataset: market,
+            ore_lower_index,
+            ore_names_sorted,
+            ore_names_desc,
+            item_price_lower_index,
+            item_price_sorted,
+        }
+    }
+
+    pub fn lookup_ore(&self, query: &str) -> Option<(&str, &HashMap<String, f64>, bool)> {
+        let q = query.trim();
+        if q.is_empty() {
+            return None;
+        }
+        with_lower_ascii(q, |lower| {
+            let (is_compressed, base_query) =
+                if let Some(rest) = lower.strip_prefix("batch compressed ") {
+                    (true, rest.trim())
+                } else if let Some(rest) = lower.strip_prefix("compressed ") {
+                    (true, rest.trim())
+                } else {
+                    (false, lower)
+                };
+
+            if let Some(canon) = self.ore_lower_index.get(lower)
+                && let Some(yields) = self.dataset.ore_reprocessing_table.get(canon)
+            {
+                return Some((canon.as_str(), yields, is_compressed));
+            }
+            if let Some(canon) = self.ore_lower_index.get(base_query)
+                && let Some(yields) = self.dataset.ore_reprocessing_table.get(canon)
+            {
+                return Some((canon.as_str(), yields, is_compressed));
+            }
+            for (k_low, canon) in &self.ore_names_desc {
+                if (base_query.contains(k_low.as_str()) || k_low.contains(base_query))
+                    && let Some(yields) = self.dataset.ore_reprocessing_table.get(canon)
+                {
+                    return Some((canon.as_str(), yields, is_compressed));
+                }
+            }
+            None
+        })
+    }
+
+    pub fn lookup_item_price(&self, query: &str) -> Option<(&str, f64, f64)> {
+        let q = query.trim();
+        if q.is_empty() {
+            return None;
+        }
+        with_lower_ascii(q, |lower| {
+            if let Some((canon, price, vol)) = self.item_price_lower_index.get(lower) {
+                return Some((canon.as_str(), *price, *vol));
+            }
+            if lower.len() >= 4 {
+                for (k_low, canon, price, vol) in &self.item_price_sorted {
+                    if k_low == lower || (k_low.contains(lower) && lower.len() * 2 >= k_low.len()) {
+                        return Some((canon.as_str(), *price, *vol));
+                    }
+                }
+            }
+            None
+        })
+    }
+
+    pub fn all_ore_names_sorted(&self) -> Vec<String> {
+        self.ore_names_sorted.clone()
+    }
+
+    pub fn all_ore_names_sorted_slice(&self) -> &[String] {
+        &self.ore_names_sorted
+    }
 }
 
 // ============================================================================
@@ -231,6 +797,22 @@ pub struct PiDataset {
     pub p4_recipes: HashMap<String, Vec<String>>,
 }
 
+static PI_DATA: OnceLock<PiDataset> = OnceLock::new();
+
+pub fn pi_data() -> &'static PiDataset {
+    PI_DATA.get_or_init(|| {
+        let mut pi: PiDataset = parse_json_sde("data/pi.json", include_str!("../../data/pi.json"));
+        pi.tier_volumes_m3.shrink_to_fit();
+        pi.export_base_prices.shrink_to_fit();
+        pi.p0_to_p1_map.shrink_to_fit();
+        pi.p1_to_p0_map.shrink_to_fit();
+        pi.p2_recipes.shrink_to_fit();
+        pi.p3_recipes.shrink_to_fit();
+        pi.p4_recipes.shrink_to_fit();
+        pi
+    })
+}
+
 // ============================================================================
 // Wormhole Dataset
 // ============================================================================
@@ -250,10 +832,65 @@ pub struct WeatherPhenomenon {
     pub effects: HashMap<String, HashMap<String, f64>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WhClass {
+    Numeric(u8),
+    Label(String),
+}
+
+impl Serialize for WhClass {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Numeric(n) => serializer.serialize_u8(*n),
+            Self::Label(s) => serializer.serialize_str(s),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for WhClass {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct WhClassVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for WhClassVisitor {
+            type Value = WhClass;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a wormhole class integer or string")
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                if let Ok(n) = u8::try_from(v) {
+                    Ok(WhClass::Numeric(n))
+                } else {
+                    Ok(WhClass::Label(v.to_string()))
+                }
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                if let Ok(n) = u8::try_from(v) {
+                    Ok(WhClass::Numeric(n))
+                } else {
+                    Ok(WhClass::Label(v.to_string()))
+                }
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(WhClass::Label(v.to_owned()))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(WhClass::Label(v))
+            }
+        }
+
+        deserializer.deserialize_any(WhClassVisitor)
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct CanonicalWhSystem {
     #[serde(rename = "class")]
-    pub wh_class: Value,
+    pub wh_class: WhClass,
     #[serde(default)]
     pub statics: Vec<String>,
     #[serde(alias = "weather", default)]
@@ -265,9 +902,8 @@ pub struct CanonicalWhSystem {
 impl CanonicalWhSystem {
     pub fn class_label(&self) -> String {
         match &self.wh_class {
-            Value::Number(n) => format!("C{}", n),
-            Value::String(s) => s.clone(),
-            _ => "J-Space".to_string(),
+            WhClass::Numeric(n) => format!("C{}", n),
+            WhClass::Label(s) => s.clone(),
         }
     }
 }
@@ -282,269 +918,93 @@ pub struct WormholeDataset {
     pub canonical_wh_systems: HashMap<String, CanonicalWhSystem>,
 }
 
+static WORMHOLE_DATA: OnceLock<WormholeDataset> = OnceLock::new();
+
+pub fn wormhole_data() -> &'static WormholeDataset {
+    WORMHOLE_DATA.get_or_init(|| {
+        let mut wh: WormholeDataset = parse_json_sde(
+            "data/wormhole.json",
+            include_str!("../../data/wormhole.json"),
+        );
+        wh.wormhole_types.shrink_to_fit();
+        wh.weather_phenomena.shrink_to_fit();
+        wh.canonical_wh_systems.shrink_to_fit();
+        wh
+    })
+}
+
 // ============================================================================
-// Unified Offline SDE Registry
+// Backward-Compatible Unified Offline SDE Facade
 // ============================================================================
 
 pub struct EveData {
-    pub ships: ShipsDataset,
-    pub modules: ModulesDataset,
-    pub market: MarketDataset,
-    pub pi: PiDataset,
-    pub wormhole: WormholeDataset,
-    pub map_raw: EveMapRaw,
-    // Fast lowercase indices
-    ship_lower_index: HashMap<String, String>,
-    ship_profile_lower_index: HashMap<String, String>,
-    module_lower_index: HashMap<String, String>,
-    ore_lower_index: HashMap<String, String>,
-    item_price_lower_index: HashMap<String, (String, f64, f64)>, // (canonical_name, price_isk, volume_m3)
-    sorted_ship_names_desc: Vec<String>,
+    pub ships: &'static ShipsDataset,
+    pub modules: &'static ModulesDataset,
+    pub market: &'static MarketDataset,
+    pub pi: &'static PiDataset,
+    pub wormhole: &'static WormholeDataset,
 }
 
 static EVE_DATA: OnceLock<EveData> = OnceLock::new();
 
 pub fn eve_data() -> &'static EveData {
-    EVE_DATA.get_or_init(EveData::load_embedded)
+    EVE_DATA.get_or_init(|| EveData {
+        ships: &ships_data().dataset,
+        modules: &modules_data().dataset,
+        market: &market_data().dataset,
+        pi: pi_data(),
+        wormhole: wormhole_data(),
+    })
 }
 
 impl EveData {
-    fn load_embedded() -> Self {
-        fn parse<T: serde::de::DeserializeOwned>(name: &str, raw: &str) -> T {
-            serde_json::from_str(raw).unwrap_or_else(|e| {
-                crate::core::error_handler::log_diagnostic_error(
-                    crate::core::error_handler::AuraErrorCode::SdeIntegrityError,
-                    name,
-                    &e.to_string(),
-                );
-                panic!("Failed to parse embedded {}: {}", name, e);
-            })
-        }
-        let ships: ShipsDataset = parse("data/ships.json", include_str!("../../data/ships.json"));
-        let modules: ModulesDataset =
-            parse("data/modules.json", include_str!("../../data/modules.json"));
-        let market: MarketDataset =
-            parse("data/market.json", include_str!("../../data/market.json"));
-        let pi: PiDataset = parse("data/pi.json", include_str!("../../data/pi.json"));
-        let wormhole: WormholeDataset = parse(
-            "data/wormhole.json",
-            include_str!("../../data/wormhole.json"),
-        );
-        let map_raw: EveMapRaw =
-            parse("data/eve_map.json", include_str!("../../data/eve_map.json"));
-
-        let mut ship_lower_index = HashMap::with_capacity(ships.ship_database.len());
-        let mut sorted_ship_names_desc: Vec<String> = Vec::with_capacity(ships.ship_database.len());
-        for name in ships.ship_database.keys() {
-            ship_lower_index.insert(name.to_lowercase(), name.clone());
-            sorted_ship_names_desc.push(name.clone());
-        }
-        sorted_ship_names_desc.sort_by_key(|a| std::cmp::Reverse(a.len()));
-
-        let mut ship_profile_lower_index = HashMap::with_capacity(ships.exact_ship_profiles.len());
-        for name in ships.exact_ship_profiles.keys() {
-            ship_profile_lower_index.insert(name.to_lowercase(), name.clone());
-        }
-
-        let mut module_lower_index = HashMap::with_capacity(modules.canonical_modules.len());
-        for name in modules.canonical_modules.keys() {
-            module_lower_index.insert(name.to_lowercase(), name.clone());
-        }
-
-        let mut ore_lower_index = HashMap::with_capacity(market.ore_reprocessing_table.len());
-        for name in market.ore_reprocessing_table.keys() {
-            ore_lower_index.insert(name.to_lowercase(), name.clone());
-        }
-
-        let mut item_price_lower_index = HashMap::with_capacity(market.baseline_item_prices.len());
-        for (name, val) in &market.baseline_item_prices {
-            let (price, vol) = match val {
-                Value::Number(n) => (n.as_f64().unwrap_or(0.0), 1.0),
-                Value::Object(obj) => {
-                    let p = obj
-                        .get("price")
-                        .or_else(|| obj.get("isk"))
-                        .and_then(|v| v.as_f64())
-                        .unwrap_or(0.0);
-                    let v = obj
-                        .get("volume")
-                        .or_else(|| obj.get("m3"))
-                        .and_then(|v| v.as_f64())
-                        .unwrap_or(1.0);
-                    (p, v)
-                }
-                Value::Array(arr) if arr.len() >= 2 => (
-                    arr[0].as_f64().unwrap_or(0.0),
-                    arr[1].as_f64().unwrap_or(1.0),
-                ),
-                _ => (0.0, 1.0),
-            };
-            item_price_lower_index.insert(name.to_lowercase(), (name.clone(), price, vol));
-        }
-        // Also index mineral prices so appraisals value minerals
-        for (name, &price) in &market.mineral_prices {
-            item_price_lower_index
-                .entry(name.to_lowercase())
-                .or_insert_with(|| (name.clone(), price, 0.01));
-        }
-
-        Self {
-            ships,
-            modules,
-            market,
-            pi,
-            wormhole,
-            map_raw,
-            ship_lower_index,
-            ship_profile_lower_index,
-            module_lower_index,
-            ore_lower_index,
-            item_price_lower_index,
-            sorted_ship_names_desc,
-        }
-    }
-
     pub fn lookup_ship(&self, query: &str) -> Option<(&str, &ShipInfo)> {
-        let q = query.trim();
-        if q.is_empty() {
-            return None;
-        }
-        let lower = q.to_lowercase();
-        if let Some(canon) = self.ship_lower_index.get(&lower) {
-            return self
-                .ships
-                .ship_database
-                .get(canon)
-                .map(|info| (canon.as_str(), info));
-        }
+        ships_data().lookup_ship(query)
+    }
+
+    pub fn lookup_ship_profile(&self, _query: &str) -> Option<(&str, &ExactShipProfile)> {
         None
     }
 
-    pub fn lookup_ship_profile(&self, query: &str) -> Option<(&str, &ExactShipProfile)> {
-        let q = query.trim();
-        if q.is_empty() {
-            return None;
-        }
-        let lower = q.to_lowercase();
-        if let Some(canon) = self.ship_profile_lower_index.get(&lower) {
-            return self
-                .ships
-                .exact_ship_profiles
-                .get(canon)
-                .map(|p| (canon.as_str(), p));
-        }
-        None
-    }
-
-    /// Exact-first module lookup, falling back to substring match for queries >= 3 chars.
+    /// Exact-first module lookup, falling back to deterministic sorted substring match for queries >= 3 chars.
     pub fn lookup_module(&self, query: &str) -> Option<(&str, &CanonicalModule)> {
-        let q = query.trim();
-        if q.is_empty() {
-            return None;
-        }
-        let lower = q.to_lowercase();
-        if let Some(canon) = self.module_lower_index.get(&lower) {
-            return self
-                .modules
-                .canonical_modules
-                .get(canon)
-                .map(|m| (canon.as_str(), m));
-        }
-        // Fallback: substring match on non-empty query of length >= 3
-        if lower.len() >= 3 {
-            for (k_low, canon) in &self.module_lower_index {
-                if k_low.contains(&lower) {
-                    return self
-                        .modules
-                        .canonical_modules
-                        .get(canon)
-                        .map(|m| (canon.as_str(), m));
-                }
-            }
-        }
-        None
+        modules_data().lookup_module(query)
+    }
+
+    /// Exact case-insensitive module lookup without substring fallback.
+    pub fn lookup_module_exact(&self, query: &str) -> Option<(&str, &CanonicalModule)> {
+        modules_data().lookup_module_exact(query)
     }
 
     /// Exact-before-substring ore lookup so variants (e.g. Compressed Concentrated
     /// Veldspar or Batch Compressed Veldspar) are never shadowed by base ore names.
     pub fn lookup_ore(&self, query: &str) -> Option<(&str, &HashMap<String, f64>, bool)> {
-        let q = query.trim();
-        if q.is_empty() {
-            return None;
-        }
-        let lower = q.to_lowercase();
-        let (is_compressed, base_query) =
-            if let Some(rest) = lower.strip_prefix("batch compressed ") {
-                (true, rest.trim())
-            } else if let Some(rest) = lower.strip_prefix("compressed ") {
-                (true, rest.trim())
-            } else {
-                (false, lower.as_str())
-            };
-
-        // 1. Exact match on full name (e.g. if compressed variant is explicitly in table)
-        if let Some(canon) = self.ore_lower_index.get(&lower)
-            && let Some(yields) = self.market.ore_reprocessing_table.get(canon)
-        {
-            return Some((canon.as_str(), yields, is_compressed));
-        }
-        // 2. Exact match on stripped base name (e.g. "Concentrated Veldspar")
-        if let Some(canon) = self.ore_lower_index.get(base_query)
-            && let Some(yields) = self.market.ore_reprocessing_table.get(canon)
-        {
-            return Some((canon.as_str(), yields, is_compressed));
-        }
-        // 3. Longest substring match (longest ore name first so variants beat base ore)
-        let mut candidates: Vec<&String> = self
-            .ore_lower_index
-            .iter()
-            .filter(|(k, _)| base_query.contains(k.as_str()) || k.contains(base_query))
-            .map(|(_, canon)| canon)
-            .collect();
-        candidates.sort_by_key(|a| std::cmp::Reverse(a.len()));
-        if let Some(canon) = candidates.first()
-            && let Some(yields) = self.market.ore_reprocessing_table.get(*canon)
-        {
-            return Some((canon.as_str(), yields, is_compressed));
-        }
-        None
+        market_data().lookup_ore(query)
     }
 
     pub fn lookup_item_price(&self, query: &str) -> Option<(&str, f64, f64)> {
-        let q = query.trim();
-        if q.is_empty() {
-            return None;
-        }
-        let lower = q.to_lowercase();
-        if let Some((canon, price, vol)) = self.item_price_lower_index.get(&lower) {
-            return Some((canon.as_str(), *price, *vol));
-        }
-        // Substring fallback requiring >= 4 chars and at least half the canonical name length
-        if lower.len() >= 4 {
-            for (k_low, (canon, price, vol)) in &self.item_price_lower_index {
-                if k_low == &lower || (k_low.contains(&lower) && lower.len() * 2 >= k_low.len()) {
-                    return Some((canon.as_str(), *price, *vol));
-                }
-            }
-        }
-        None
+        market_data().lookup_item_price(query)
     }
 
     pub fn sorted_ship_names_desc(&self) -> &[String] {
-        &self.sorted_ship_names_desc
+        ships_data().sorted_ship_names_desc()
     }
 
     /// Return all 51 offline SDE ore names sorted alphabetically (for Reprocessing selector).
     pub fn all_ore_names_sorted(&self) -> Vec<String> {
-        let mut names: Vec<String> = self.market.ore_reprocessing_table.keys().cloned().collect();
-        names.sort();
-        names
+        market_data().all_ore_names_sorted()
+    }
+
+    /// Return cached sorted slice of all offline SDE ore names without cloning.
+    pub fn all_ore_names_sorted_slice(&self) -> &[String] {
+        market_data().all_ore_names_sorted_slice()
     }
 
     /// Estimate per-unit packaged/unpacked volume (m³) using ore tables, ship hull classes,
     /// and EVE category heuristics (replaces flat `1.0 m³` fallback).
     pub fn estimate_item_volume_m3(&self, name: &str, category_hint: Option<&str>) -> f64 {
-        let low = name.trim().to_ascii_lowercase();
+        let trimmed = name.trim();
+        let low = trimmed.to_ascii_lowercase();
         let cat = category_hint.unwrap_or("").to_ascii_lowercase();
 
         // 1. Minerals (0.01 m³)
@@ -552,7 +1012,7 @@ impl EveData {
             .market
             .mineral_prices
             .keys()
-            .any(|m| m.eq_ignore_ascii_case(name.trim()))
+            .any(|m| m.eq_ignore_ascii_case(trimmed))
             || cat.contains("mineral")
         {
             return 0.01;
@@ -619,17 +1079,37 @@ impl EveData {
             };
         }
 
-        // 4. Planetary Industry commodities
-        if self.pi.p4_recipes.contains_key(name.trim()) {
+        // 4. Planetary Industry commodities (case-insensitive)
+        if self
+            .pi
+            .p4_recipes
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case(trimmed))
+        {
             return *self.pi.tier_volumes_m3.get("P4").unwrap_or(&100.0);
         }
-        if self.pi.p3_recipes.contains_key(name.trim()) {
+        if self
+            .pi
+            .p3_recipes
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case(trimmed))
+        {
             return *self.pi.tier_volumes_m3.get("P3").unwrap_or(&6.0);
         }
-        if self.pi.p2_recipes.contains_key(name.trim()) {
+        if self
+            .pi
+            .p2_recipes
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case(trimmed))
+        {
             return *self.pi.tier_volumes_m3.get("P2").unwrap_or(&1.5);
         }
-        if self.pi.p1_to_p0_map.contains_key(name.trim()) {
+        if self
+            .pi
+            .p1_to_p0_map
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case(trimmed))
+        {
             return *self.pi.tier_volumes_m3.get("P1").unwrap_or(&0.38);
         }
 
@@ -659,9 +1139,11 @@ impl EveData {
             return 0.05;
         }
         if cat.contains("drone")
-            || self.lookup_module(name).is_some()
-            || low.contains(" ii")
-            || low.contains(" i")
+            || self.lookup_module_exact(name).is_some()
+            || low.ends_with(" ii")
+            || low.contains(" ii ")
+            || low.ends_with(" i")
+            || low.contains(" i ")
         {
             return 5.0;
         }

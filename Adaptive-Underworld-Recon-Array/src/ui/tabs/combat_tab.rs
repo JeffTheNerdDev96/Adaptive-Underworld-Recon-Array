@@ -10,15 +10,28 @@
 
 use crate::subsystems::combat::CombatService;
 use crate::ui::theme;
+use crossbeam_channel::{Receiver, TryRecvError, bounded};
 use egui::{Color32, CornerRadius, Pos2, ProgressBar, RichText, ScrollArea, Sense, Stroke, Vec2};
+use std::thread;
+
+const STREAM_ROW_HEIGHT: f32 = 20.0;
 
 #[derive(Default)]
 pub struct CombatTabState {
     pub paste_log_input: String,
     pub export_status: String,
+    export_is_error: bool,
+    spark_in_pts: Vec<Pos2>,
+    spark_out_pts: Vec<Pos2>,
+    csv_export_rx: Option<Receiver<Result<Option<String>, String>>>,
 }
 
 fn damage_bar_row(ui: &mut egui::Ui, label: &str, pct: f32, col: Color32) {
+    let pct_clean = if pct.is_finite() {
+        pct.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     ui.horizontal(|ui| {
         egui::Frame::NONE
             .fill(theme::VOID_PANEL)
@@ -30,18 +43,43 @@ fn damage_bar_row(ui: &mut egui::Ui, label: &str, pct: f32, col: Color32) {
             });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(
-                RichText::new(format!("{:.1}%", pct * 100.0))
+                RichText::new(format!("{:.1}%", pct_clean * 100.0))
                     .color(theme::BONE_WHITE)
                     .small(),
             );
         });
     });
-    ui.add(ProgressBar::new(pct).desired_height(5.0).fill(col));
+    ui.add(ProgressBar::new(pct_clean).desired_height(5.0).fill(col));
     ui.add_space(2.0);
 }
 
-fn draw_dps_sparkline(ui: &mut egui::Ui, in_series: &[f32], out_series: &[f32]) {
+fn fill_sparkline_pts(series: &[f32], rect: egui::Rect, max_val: f32, out: &mut Vec<Pos2>) {
+    out.clear();
+    if series.len() < 2 || rect.width() < 8.0 || !max_val.is_finite() || max_val <= 0.0 {
+        return;
+    }
+    let step_x = (rect.width() - 8.0) / (series.len() - 1) as f32;
+    let plot_h = (rect.height() - 10.0).max(1.0);
+    for (i, &v) in series.iter().enumerate() {
+        let x = rect.min.x + 4.0 + i as f32 * step_x;
+        let clean = if v.is_finite() { v } else { 0.0 };
+        let norm = (clean / max_val).clamp(0.0, 1.0);
+        let y = rect.max.y - 4.0 - norm * plot_h;
+        out.push(Pos2::new(x, y));
+    }
+}
+
+fn draw_dps_sparkline(
+    ui: &mut egui::Ui,
+    in_series: &[f32],
+    out_series: &[f32],
+    in_buf: &mut Vec<Pos2>,
+    out_buf: &mut Vec<Pos2>,
+) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 72.0), Sense::hover());
+    if rect.width() < 8.0 || rect.height() < 12.0 {
+        return;
+    }
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, CornerRadius::same(4), theme::BLACKENED_METAL);
     painter.rect_stroke(
@@ -54,28 +92,22 @@ fn draw_dps_sparkline(ui: &mut egui::Ui, in_series: &[f32], out_series: &[f32]) 
     let max_val = in_series
         .iter()
         .chain(out_series.iter())
-        .fold(10.0f32, |acc, &v| acc.max(v));
+        .fold(
+            10.0f32,
+            |acc, &v| if v.is_finite() { acc.max(v) } else { acc },
+        );
 
-    let plot = |series: &[f32], color: Color32| {
-        if series.len() < 2 {
-            return;
-        }
-        let step_x = (rect.width() - 8.0) / (series.len() - 1) as f32;
-        let pts: Vec<Pos2> = series
-            .iter()
-            .enumerate()
-            .map(|(i, &v)| {
-                let x = rect.min.x + 4.0 + i as f32 * step_x;
-                let norm = (v / max_val).clamp(0.0, 1.0);
-                let y = rect.max.y - 4.0 - norm * (rect.height() - 10.0);
-                Pos2::new(x, y)
-            })
-            .collect();
-        painter.add(egui::Shape::line(pts, Stroke::new(1.8_f32, color)));
-    };
+    fill_sparkline_pts(in_series, rect, max_val, in_buf);
+    let in_stroke = Stroke::new(1.8_f32, theme::CARTEL_ALERT);
+    for w in in_buf.windows(2) {
+        painter.line_segment([w[0], w[1]], in_stroke);
+    }
 
-    plot(in_series, theme::CARTEL_ALERT);
-    plot(out_series, theme::STATUS_ONLINE);
+    fill_sparkline_pts(out_series, rect, max_val, out_buf);
+    let out_stroke = Stroke::new(1.8_f32, theme::STATUS_ONLINE);
+    for w in out_buf.windows(2) {
+        painter.line_segment([w[0], w[1]], out_stroke);
+    }
 
     painter.text(
         Pos2::new(rect.min.x + 6.0, rect.min.y + 8.0),
@@ -90,13 +122,37 @@ fn draw_dps_sparkline(ui: &mut egui::Ui, in_series: &[f32], out_series: &[f32]) 
 }
 
 pub fn show(ui: &mut egui::Ui, state: &mut CombatTabState, combat: &mut CombatService) {
+    // Poll async CSV export worker if running
+    if let Some(ref rx) = state.csv_export_rx {
+        match rx.try_recv() {
+            Ok(Ok(Some(msg))) => {
+                state.export_status = msg;
+                state.export_is_error = false;
+                state.csv_export_rx = None;
+            }
+            Ok(Ok(None)) | Err(TryRecvError::Disconnected) => {
+                state.csv_export_rx = None;
+            }
+            Ok(Err(err)) => {
+                state.export_status = err;
+                state.export_is_error = true;
+                state.csv_export_rx = None;
+            }
+            Err(TryRecvError::Empty) => {}
+        }
+    }
+
     let m = combat.metrics();
 
     // Top telemetry bar: engagement badge, monitor toggle, rolling/peak DPS, totals, rep/cap
     theme::card_frame().show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             let (eng_txt, eng_fg, eng_bg) = if m.is_engaged {
-                ("STATUS: HOSTILE ENGAGEMENT", theme::CARTEL_ALERT, Color32::from_rgb(0x2E, 0x10, 0x10))
+                (
+                    "STATUS: HOSTILE ENGAGEMENT",
+                    theme::CARTEL_ALERT,
+                    Color32::from_rgb(0x2E, 0x10, 0x10),
+                )
             } else {
                 ("STATUS: STANDBY", theme::STATUS_ONLINE, theme::STATUS_ONLINE_BG)
             };
@@ -154,18 +210,38 @@ pub fn show(ui: &mut egui::Ui, state: &mut CombatTabState, combat: &mut CombatSe
                 if ui.add(theme::slate_button("RESET")).clicked() {
                     combat.clear();
                     state.export_status.clear();
+                    state.export_is_error = false;
                 }
-                if ui.add(theme::slate_button("Export CSV")).clicked()
-                    && let Some(path) = rfd::FileDialog::new()
-                        .add_filter("CSV", &["csv"])
-                        .set_file_name("aura_combat_session.csv")
-                        .save_file()
-                    {
-                        let csv = combat.export_session_csv();
-                        if std::fs::write(&path, csv).is_ok() {
-                            state.export_status = format!("Saved {}", path.display());
-                        }
-                    }
+                let exporting = state.csv_export_rx.is_some();
+                let export_lbl = if exporting {
+                    "Exporting..."
+                } else {
+                    "Export CSV"
+                };
+                if ui
+                    .add_enabled(!exporting, theme::slate_button(export_lbl))
+                    .clicked()
+                {
+                    let csv = combat.export_session_csv();
+                    let (tx, rx) = bounded(1);
+                    let repaint_ctx = ui.ctx().clone();
+                    state.csv_export_rx = Some(rx);
+                    thread::spawn(move || {
+                        let res = match rfd::FileDialog::new()
+                            .add_filter("CSV", &["csv"])
+                            .set_file_name("aura_combat_session.csv")
+                            .save_file()
+                        {
+                            Some(path) => match std::fs::write(&path, csv) {
+                                Ok(()) => Ok(Some(format!("Saved {}", path.display()))),
+                                Err(err) => Err(format!("CSV export failed: {}", err)),
+                            },
+                            None => Ok(None),
+                        };
+                        let _ = tx.send(res);
+                        repaint_ctx.request_repaint();
+                    });
+                }
                 if ui.add(theme::slate_button("SIMULATE")).clicked() {
                     let demo = "[ 2026.11.30 12:00:01 ] (combat) 412 from HostilePilot [Sabre] - 200mm AutoCannon II - Hits\n\
                                 [ 2026.11.30 12:00:02 ] (combat) 285 to You - AngelScout [Dramiel] - Heavy Pulse Laser II - EM - Penetrates\n\
@@ -179,9 +255,20 @@ pub fn show(ui: &mut egui::Ui, state: &mut CombatTabState, combat: &mut CombatSe
         });
 
         ui.add_space(4.0);
-        draw_dps_sparkline(ui, &m.dps_series_in, &m.dps_series_out);
+        draw_dps_sparkline(
+            ui,
+            &m.dps_series_in,
+            &m.dps_series_out,
+            &mut state.spark_in_pts,
+            &mut state.spark_out_pts,
+        );
         if !state.export_status.is_empty() {
-            ui.label(RichText::new(&state.export_status).color(theme::HUD_CYAN).small());
+            let status_col = if state.export_is_error {
+                theme::CARTEL_ALERT
+            } else {
+                theme::HUD_CYAN
+            };
+            ui.label(RichText::new(&state.export_status).color(status_col).small());
         }
     });
 
@@ -213,7 +300,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut CombatTabState, combat: &mut CombatSe
             ui.separator();
             theme::well_frame().show(ui, |ui| {
                 ui.set_min_size(egui::vec2(ui.available_width(), 125.0));
-                ScrollArea::vertical()
+                ScrollArea::both()
                     .id_salt("combat_attackers")
                     .max_height(125.0)
                     .show(ui, |ui| {
@@ -258,7 +345,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut CombatTabState, combat: &mut CombatSe
             ui.separator();
             theme::well_frame().show(ui, |ui| {
                 ui.set_min_size(egui::vec2(ui.available_width(), 125.0));
-                ScrollArea::vertical()
+                ScrollArea::both()
                     .id_salt("combat_ewar_table")
                     .max_height(125.0)
                     .show(ui, |ui| {
@@ -297,7 +384,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut CombatTabState, combat: &mut CombatSe
         });
     });
 
-    // Bottom full-width card: 7-column color-coded LIVE COMBAT & GAMELOG EVENT STREAM
+    // Bottom full-width card: 7-column color-coded LIVE COMBAT & GAMELOG EVENT STREAM (virtualized)
     theme::card_frame().show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(
@@ -325,31 +412,66 @@ pub fn show(ui: &mut egui::Ui, state: &mut CombatTabState, combat: &mut CombatSe
         let stream_h = (ui.available_height() - 12.0).max(110.0);
         theme::well_frame().show(ui, |ui| {
             ui.set_min_size(egui::vec2(ui.available_width(), stream_h));
-            ScrollArea::vertical()
-                .id_salt("combat_stream_grid")
-                .max_height(stream_h)
-                .show(ui, |ui| {
-                    if combat.structured_feed.is_empty() {
-                        ui.label(
-                            RichText::new("Waiting for EVE Gamelog events. Click WATCHING GAMELOGS or SIMULATE to test.")
-                                .color(theme::BONE_MUTED)
-                                .italics()
-                                .small(),
-                        );
-                    } else {
-                        egui::Grid::new("combat_feed_7col")
-                            .striped(true)
-                            .min_col_width(56.0)
-                            .show(ui, |ui| {
-                                ui.label(RichText::new("Time").strong().small());
-                                ui.label(RichText::new("Dir").strong().small());
-                                ui.label(RichText::new("Amount").strong().small());
-                                ui.label(RichText::new("Source / Target").strong().small());
-                                ui.label(RichText::new("Weapon / Info").strong().small());
-                                ui.label(RichText::new("Type").strong().small());
-                                ui.label(RichText::new("Quality").strong().small());
-                                ui.end_row();
-                                for r in combat.structured_feed.iter().take(120) {
+            if combat.structured_feed.is_empty() {
+                ui.label(
+                    RichText::new("Waiting for EVE Gamelog events. Click WATCHING GAMELOGS or SIMULATE to test.")
+                        .color(theme::BONE_MUTED)
+                        .italics()
+                        .small(),
+                );
+            } else {
+                let avail_w = ui.available_width();
+                let base_cols = [72.0_f32, 46.0, 80.0, 210.0, 200.0, 74.0, 108.0];
+                let min_total: f32 = base_cols.iter().sum::<f32>() + 24.0;
+                let extra = (avail_w - min_total).max(0.0);
+                let col_widths = [
+                    base_cols[0],
+                    base_cols[1],
+                    base_cols[2],
+                    base_cols[3] + extra * 0.5,
+                    base_cols[4] + extra * 0.5,
+                    base_cols[5],
+                    base_cols[6],
+                ];
+                let table_w = avail_w.max(min_total);
+
+                ScrollArea::horizontal()
+                    .id_salt("combat_stream_hscroll")
+                    .show(ui, |ui| {
+                        ui.set_min_width(table_w);
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        // Sticky 7-column header
+                        ui.horizontal(|ui| {
+                            let headers = [
+                                "Time",
+                                "Dir",
+                                "Amount",
+                                "Source / Target",
+                                "Weapon / Info",
+                                "Type",
+                                "Quality",
+                            ];
+                            for (hdr, w) in headers.iter().zip(col_widths) {
+                                ui.add_sized(
+                                    [w, STREAM_ROW_HEIGHT],
+                                    egui::Label::new(RichText::new(*hdr).strong().small())
+                                        .truncate(),
+                                );
+                            }
+                        });
+                        ui.separator();
+
+                        let v_h = (stream_h - 28.0).max(76.0);
+                        let total_rows = combat.structured_feed.len();
+                        ScrollArea::vertical()
+                            .id_salt("combat_stream_grid")
+                            .max_height(v_h)
+                            .show_rows(ui, STREAM_ROW_HEIGHT, total_rows, |ui, row_range| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                for idx in row_range {
+                                    let Some(r) = combat.structured_feed.get(idx) else {
+                                        continue;
+                                    };
                                     let row_col = if r.is_ewar {
                                         theme::HUD_AMBER
                                     } else if r.is_repair {
@@ -359,18 +481,95 @@ pub fn show(ui: &mut egui::Ui, state: &mut CombatTabState, combat: &mut CombatSe
                                     } else {
                                         theme::STATUS_ONLINE
                                     };
-                                    ui.label(RichText::new(&r.time_str).monospace().color(theme::BONE_MUTED).small());
-                                    ui.label(RichText::new(&r.direction).monospace().color(row_col).strong().small());
-                                    ui.label(RichText::new(&r.amount).monospace().color(row_col).small());
-                                    ui.label(RichText::new(&r.source).small());
-                                    ui.label(RichText::new(&r.weapon).small());
-                                    ui.label(RichText::new(&r.kind).color(theme::BONE_IVORY).small());
-                                    ui.label(RichText::new(&r.quality).color(theme::BONE_MUTED).small());
-                                    ui.end_row();
+
+                                    let (row_rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(table_w, STREAM_ROW_HEIGHT),
+                                        Sense::hover(),
+                                    );
+                                    if idx % 2 == 1 {
+                                        ui.painter().rect_filled(
+                                            row_rect,
+                                            0.0,
+                                            theme::BURNT_IRON_DARK,
+                                        );
+                                    }
+
+                                    ui.scope_builder(
+                                        egui::UiBuilder::new().max_rect(row_rect),
+                                        |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.add_sized(
+                                                    [col_widths[0], STREAM_ROW_HEIGHT],
+                                                    egui::Label::new(
+                                                        RichText::new(&r.time_str)
+                                                            .monospace()
+                                                            .color(theme::BONE_MUTED)
+                                                            .small(),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                                ui.add_sized(
+                                                    [col_widths[1], STREAM_ROW_HEIGHT],
+                                                    egui::Label::new(
+                                                        RichText::new(&r.direction)
+                                                            .monospace()
+                                                            .color(row_col)
+                                                            .strong()
+                                                            .small(),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                                ui.add_sized(
+                                                    [col_widths[2], STREAM_ROW_HEIGHT],
+                                                    egui::Label::new(
+                                                        RichText::new(&r.amount)
+                                                            .monospace()
+                                                            .color(row_col)
+                                                            .small(),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                                ui.add_sized(
+                                                    [col_widths[3], STREAM_ROW_HEIGHT],
+                                                    egui::Label::new(
+                                                        RichText::new(&r.source).small(),
+                                                    )
+                                                    .truncate(),
+                                                )
+                                                .on_hover_text(&r.source);
+                                                ui.add_sized(
+                                                    [col_widths[4], STREAM_ROW_HEIGHT],
+                                                    egui::Label::new(
+                                                        RichText::new(&r.weapon).small(),
+                                                    )
+                                                    .truncate(),
+                                                )
+                                                .on_hover_text(&r.weapon);
+                                                ui.add_sized(
+                                                    [col_widths[5], STREAM_ROW_HEIGHT],
+                                                    egui::Label::new(
+                                                        RichText::new(&r.kind)
+                                                            .color(theme::BONE_IVORY)
+                                                            .small(),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                                ui.add_sized(
+                                                    [col_widths[6], STREAM_ROW_HEIGHT],
+                                                    egui::Label::new(
+                                                        RichText::new(&r.quality)
+                                                            .color(theme::BONE_MUTED)
+                                                            .small(),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            });
+                                        },
+                                    );
                                 }
                             });
-                    }
-                });
+                    });
+            }
         });
     });
 }

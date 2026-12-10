@@ -6,21 +6,22 @@
 // ==============================================================================
 //
 // Fitting Lab & Full EVE Online Dogma Calculation Engine (Official CCP SDE):
-// - Backed 100% by official CCP Static Data Export (data/eve_dogma.json)
+// - Backed 100% by official CCP Static Data Export (compiled into OUT_DIR/eve_dogma.bin)
 // - EFT import/export parser ([Ship, Fit Name], Low/Med/High/Rig/Sub/Drone/Cargo)
 // - Real SDE `CAT_IMPLANT` pirate implant sets & boosters + per-skill overrides
-// - Full 6-phenomenon Wormhole weather (C1-C6) with live capacitor re-simulation
+// - Full 6-phenomenon Wormhole weather (C1-C6) with single-pass capacitor simulation
 // - Pre-fit validation: slot limits, turret/launcher hardpoints, rig size,
-//   `maxGroupFitted` limits, and unrecognized module rejection
+//   `maxGroupFitted` limits, and exact unrecognized module rejection
 
 //! Ship fitting model, EFT import/export, implant/booster/wormhole-weather post-fit modifiers, and Dogma engine bridge.
 
-use crate::core::eve_data::ResistProfile;
+use crate::core::eve_data::{ResistProfile, modules_data, ships_data};
 use crate::subsystems::dogma_engine::{
-    ATTR_MAX_GROUP_FITTED, ATTR_RIG_SIZE, CAT_DRONE, CAT_MODULE, CAT_SHIP, CAT_SUBSYSTEM,
-    EngineDroneInput, EngineModuleInput, ModState, ModuleDogmaSummary, dogma_sde,
-    evaluate_dogma_fit_full, simulate_capacitor,
+    ATTR_MAX_GROUP_FITTED, ATTR_RIG_SIZE, ATTR_SIG_RADIUS, CAT_DRONE, CAT_SHIP, EngineDroneInput,
+    EngineModuleInput, FitBuildInputs, ModState, ModuleDogmaSummary, WeatherCapScale, dogma_sde,
+    evaluate_dogma_fit_with_weather,
 };
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
@@ -164,22 +165,31 @@ pub fn stacking_penalty_factor(rank_1_based: usize) -> f64 {
 }
 
 pub fn calculate_layer_ehp(hp: f64, r: &ResistProfile) -> f64 {
-    if hp <= 0.0 {
+    if !hp.is_finite() || hp <= 0.0 {
         return 0.0;
     }
-    let avg_res =
-        ((1.0 - r.em) + (1.0 - r.thermal) + (1.0 - r.kinetic) + (1.0 - r.explosive)) / 4.0;
-    if avg_res <= 0.0001 {
-        hp * 10000.0
-    } else {
-        hp / avg_res
-    }
+    hp * avg_resist_multiplier(r)
 }
 
 fn avg_resist_multiplier(r: &ResistProfile) -> f64 {
-    let avg_res =
-        ((1.0 - r.em) + (1.0 - r.thermal) + (1.0 - r.kinetic) + (1.0 - r.explosive)) / 4.0;
-    if avg_res <= 0.0001 {
+    let em = if r.em.is_finite() { 1.0 - r.em } else { 1.0 };
+    let thm = if r.thermal.is_finite() {
+        1.0 - r.thermal
+    } else {
+        1.0
+    };
+    let kin = if r.kinetic.is_finite() {
+        1.0 - r.kinetic
+    } else {
+        1.0
+    };
+    let exp = if r.explosive.is_finite() {
+        1.0 - r.explosive
+    } else {
+        1.0
+    };
+    let avg_res = (em + thm + kin + exp) / 4.0;
+    if !avg_res.is_finite() || avg_res <= 0.0001 {
         10000.0
     } else {
         1.0 / avg_res
@@ -187,12 +197,22 @@ fn avg_resist_multiplier(r: &ResistProfile) -> f64 {
 }
 
 fn scale_resist_profile(r: &mut ResistProfile, delta: f64) {
+    if !delta.is_finite() {
+        return;
+    }
     // Wormhole resist modifiers adjust damage-taken factor (negative delta = resist penalty)
     let factor = (1.0 - delta).max(0.05);
-    r.em = (1.0 - (1.0 - r.em) * factor).clamp(0.0, 0.99);
-    r.thermal = (1.0 - (1.0 - r.thermal) * factor).clamp(0.0, 0.99);
-    r.kinetic = (1.0 - (1.0 - r.kinetic) * factor).clamp(0.0, 0.99);
-    r.explosive = (1.0 - (1.0 - r.explosive) * factor).clamp(0.0, 0.99);
+    let scale_one = |val: f64| -> f64 {
+        if !val.is_finite() {
+            0.0
+        } else {
+            (1.0 - (1.0 - val) * factor).clamp(0.0, 0.99)
+        }
+    };
+    r.em = scale_one(r.em);
+    r.thermal = scale_one(r.thermal);
+    r.kinetic = scale_one(r.kinetic);
+    r.explosive = scale_one(r.explosive);
 }
 
 /// Expand a High-grade pirate implant set name into its 6 official CCP SDE `CAT_IMPLANT` names.
@@ -225,6 +245,42 @@ fn expand_booster(booster: &str) -> Vec<String> {
 
 /// Maximum EFT import payload size (1 MiB) to prevent UI stalls on huge pastes.
 pub const MAX_EFT_BYTES: usize = 1_048_576;
+const MAX_EFT_LINES: usize = 2_000;
+const MAX_DRONE_QTY: usize = 10_000;
+
+fn strip_offline_flag(line: &str) -> (Cow<'_, str>, bool) {
+    let bytes = line.as_bytes();
+    let Some(first) = bytes
+        .windows(8)
+        .position(|w| w.eq_ignore_ascii_case(b"/offline"))
+    else {
+        return (Cow::Borrowed(line), true);
+    };
+    if !bytes[first + 8..]
+        .windows(8)
+        .any(|w| w.eq_ignore_ascii_case(b"/offline"))
+        && line[first + 8..].trim().is_empty()
+    {
+        return (Cow::Borrowed(line[..first].trim()), false);
+    }
+    let mut out = String::with_capacity(line.len().saturating_sub(8));
+    let mut i = 0usize;
+    let mut pos = first;
+    loop {
+        out.push_str(&line[i..pos]);
+        i = pos + 8;
+        if let Some(next_rel) = line.as_bytes()[i..]
+            .windows(8)
+            .position(|w| w.eq_ignore_ascii_case(b"/offline"))
+        {
+            pos = i + next_rel;
+        } else {
+            out.push_str(&line[i..]);
+            break;
+        }
+    }
+    (Cow::Owned(out.trim().to_string()), false)
+}
 
 pub fn parse_eft(raw_text: &str) -> ShipFit {
     let bounded = if raw_text.len() > MAX_EFT_BYTES {
@@ -243,7 +299,7 @@ pub fn parse_eft(raw_text: &str) -> ShipFit {
     let mut seen_header = false;
     let mut prev_blank = false;
 
-    for raw_line in bounded.lines() {
+    for raw_line in bounded.lines().take(MAX_EFT_LINES) {
         let line = raw_line.trim();
         if line.is_empty() {
             if seen_header && !prev_blank {
@@ -271,12 +327,8 @@ pub fn parse_eft(raw_text: &str) -> ShipFit {
             continue;
         }
 
-        let online = !line.to_uppercase().contains("/OFFLINE");
-        let cleaned_line = line
-            .replace("/OFFLINE", "")
-            .replace("/offline", "")
-            .trim()
-            .to_string();
+        let (cleaned_cow, online) = strip_offline_flag(line);
+        let cleaned_line = cleaned_cow.as_ref();
 
         // Check for "Item xN" (drones or cargo) using real CCP SDE category
         if let Some((item_part, qty_part)) = cleaned_line.rsplit_once(" x")
@@ -287,7 +339,7 @@ pub fn parse_eft(raw_text: &str) -> ShipFit {
             if is_drone {
                 fit.drones.push(DroneStack {
                     name: item_name,
-                    qty,
+                    qty: qty.min(MAX_DRONE_QTY),
                 });
             } else {
                 fit.cargo.push((item_name, qty));
@@ -296,9 +348,12 @@ pub fn parse_eft(raw_text: &str) -> ShipFit {
         }
 
         // Single-quantity drone without `xN` in drone/cargo sections
-        if section_idx >= 4 && sde.resolve_type(&cleaned_line, Some(CAT_DRONE)).is_some() {
+        if section_idx >= 4
+            && !cleaned_line.contains(',')
+            && sde.resolve_type(cleaned_line, Some(CAT_DRONE)).is_some()
+        {
             fit.drones.push(DroneStack {
-                name: cleaned_line,
+                name: cleaned_line.to_string(),
                 qty: 1,
             });
             continue;
@@ -307,14 +362,11 @@ pub fn parse_eft(raw_text: &str) -> ShipFit {
         let (mod_name, charge) = if let Some((m, c)) = cleaned_line.split_once(',') {
             (m.trim().to_string(), Some(c.trim().to_string()))
         } else {
-            (cleaned_line, None)
+            (cleaned_line.to_string(), None)
         };
 
         // Determine slot from exact CCP SDE Dogma effects first, fallback to EFT block order
-        let slot_kind = if let Some(mt) = sde
-            .resolve_type(&mod_name, Some(CAT_MODULE))
-            .or_else(|| sde.resolve_type(&mod_name, Some(CAT_SUBSYSTEM)))
-        {
+        let slot_kind = if let Some(mt) = sde.resolve_module_or_subsystem(&mod_name) {
             sde.slot_type(mt).unwrap_or("Low")
         } else {
             match section_idx {
@@ -396,8 +448,34 @@ pub fn export_eft(fit: &ShipFit) -> String {
     out.trim_end().to_string()
 }
 
+fn is_small_hull_for_weather(hull: &str) -> bool {
+    if let Some((_, info)) = ships_data().lookup_ship(hull) {
+        let cls = info.ship_class.to_ascii_lowercase();
+        if cls.contains("frigate")
+            || cls.contains("destroyer")
+            || cls.contains("interceptor")
+            || cls.contains("interdictor")
+            || cls.contains("covert ops")
+            || cls.contains("electronic attack")
+            || cls.contains("stealth bomber")
+            || cls.contains("corvette")
+        {
+            return true;
+        }
+        return false;
+    }
+    let sde = dogma_sde();
+    sde.resolve_type(hull, Some(CAT_SHIP))
+        .is_some_and(|st| sde.attr_value(st, ATTR_SIG_RADIUS) < 100.0)
+}
+
 pub fn calculate_fit_stats(fit: &ShipFit) -> FitStats {
-    let mut mods_in: Vec<EngineModuleInput> = Vec::new();
+    let slot_total = fit.low_slots.len()
+        + fit.med_slots.len()
+        + fit.high_slots.len()
+        + fit.rig_slots.len()
+        + fit.sub_slots.len();
+    let mut mods_in: Vec<EngineModuleInput> = Vec::with_capacity(slot_total);
     for fm in fit
         .low_slots
         .iter()
@@ -437,14 +515,41 @@ pub fn calculate_fit_stats(fit: &ShipFit) -> FitStats {
     implants.extend(fit.custom_implants.iter().cloned());
     let boosters = expand_booster(&fit.booster);
 
-    let res = evaluate_dogma_fit_full(
+    // Fetch Wormhole weather once so capacitor simulation runs in a single pass
+    let wh_weather = if fit.weather_effect != "None" {
+        crate::subsystems::wormhole::WormholeChain::weather_effects(
+            &fit.weather_effect,
+            &fit.weather_class,
+        )
+    } else {
+        None
+    };
+
+    let mut cap_scale = WeatherCapScale::default();
+    if let Some((_, mods)) = wh_weather {
+        if let Some(&v) = mods.get("cap_capacity")
+            && v.is_finite()
+        {
+            cap_scale.cap_capacity_mult = (1.0 + v).max(0.1);
+        }
+        if let Some(&v) = mods.get("cap_recharge")
+            && v.is_finite()
+        {
+            cap_scale.cap_recharge_mult = (1.0 - v).max(0.2);
+        }
+    }
+
+    let res = evaluate_dogma_fit_with_weather(
         &fit.hull,
-        &mods_in,
-        &drones_in,
-        &implants,
-        &boosters,
-        fit.skill_level,
-        &fit.skill_overrides,
+        &FitBuildInputs {
+            modules: &mods_in,
+            drones: &drones_in,
+            implants: &implants,
+            boosters: &boosters,
+            skill_level: fit.skill_level,
+            skill_overrides: &fit.skill_overrides,
+        },
+        &cap_scale,
     );
 
     let mut shield_hp = res.shield_hp;
@@ -463,30 +568,27 @@ pub fn calculate_fit_stats(fit: &ShipFit) -> FitStats {
     let mut turret_dps = res.turret_dps;
     let mut missile_dps = res.missile_dps;
     let mut drone_dps = res.drone_dps;
+    let mut turret_volley = res.turret_volley;
+    let mut missile_volley = res.missile_volley;
+    let mut drone_volley = res.drone_volley;
     let mut alpha_volley = res.alpha_volley;
-    let mut cap_capacity = res.cap_capacity;
-    let mut cap_recharge_s = res.cap_recharge_s;
-    let mut cap_stable = res.cap_stable;
-    let mut cap_stable_pct = res.cap_stable_pct;
-    let mut cap_lasts_seconds = res.cap_lasts_seconds;
     let mut hp_or_res_scaled = false;
-    let mut cap_changed = false;
 
     // J-Space Wormhole Weather effects (all 6 phenomena across C1–C6)
-    if fit.weather_effect != "None"
-        && let Some((_, mods)) = crate::subsystems::wormhole::WormholeChain::weather_effects(
-            &fit.weather_effect,
-            &fit.weather_class,
-        )
-    {
+    if let Some((_, mods)) = wh_weather {
         // 1. Hull/Layer HP & Resists (Wolf-Rayet, Pulsar)
-        if let Some(&v) = mods.get("armor_hp") {
+        if let Some(&v) = mods.get("armor_hp")
+            && v.is_finite()
+        {
             armor_hp *= (1.0 + v).max(0.1);
             hp_or_res_scaled = true;
         }
-        if let Some(&v) = mods.get("shield_hp") {
-            shield_hp *= (1.0 + v).max(0.1);
-            passive_shield_hps *= (1.0 + v).max(0.1);
+        if let Some(&v) = mods.get("shield_hp")
+            && v.is_finite()
+        {
+            let f = (1.0 + v).max(0.1);
+            shield_hp *= f;
+            passive_shield_hps *= f;
             hp_or_res_scaled = true;
         }
         if let Some(&v) = mods.get("shield_resist") {
@@ -497,72 +599,76 @@ pub fn calculate_fit_stats(fit: &ShipFit) -> FitStats {
             scale_resist_profile(&mut armor_resists, v);
             hp_or_res_scaled = true;
         }
-        // 2. Capacitor (Pulsar, Cataclysmic Variable)
-        if let Some(&v) = mods.get("cap_capacity") {
-            cap_capacity *= (1.0 + v).max(0.1);
-            cap_changed = true;
-        }
-        if let Some(&v) = mods.get("cap_recharge") {
-            cap_recharge_s *= (1.0 - v).max(0.2);
-            cap_changed = true;
-        }
         // 3. Repairs (Cataclysmic Variable)
-        if let Some(&v) = mods.get("local_repair") {
+        if let Some(&v) = mods.get("local_repair")
+            && v.is_finite()
+        {
             let f = (1.0 + v).max(0.1);
             active_shield_hps *= f;
             active_armor_hps *= f;
         }
         // 4. Offense (Magnetar, Wolf-Rayet, Red Giant)
-        if let Some(&v) = mods.get("damage") {
+        let mut offense_scaled = false;
+        if let Some(&v) = mods.get("damage")
+            && v.is_finite()
+        {
             let f = (1.0 + v).max(0.1);
             turret_dps *= f;
             missile_dps *= f;
             drone_dps *= f;
-            alpha_volley *= f;
+            turret_volley *= f;
+            missile_volley *= f;
+            drone_volley *= f;
+            offense_scaled = true;
         }
         if let Some(&v) = mods
             .get("small_weapon_dmg")
             .or_else(|| mods.get("small_energy_dmg"))
+            && v.is_finite()
+            && is_small_hull_for_weather(&fit.hull)
         {
-            // Apply to small-hull fits (frigates/destroyers)
-            if sig_radius < 100.0 {
-                let f = (1.0 + v).max(0.1);
-                turret_dps *= f;
-                alpha_volley *= f;
-            }
+            let f = (1.0 + v).max(0.1);
+            turret_dps *= f;
+            turret_volley *= f;
+            offense_scaled = true;
         }
-        if let Some(&v) = mods.get("overheat_bonus") {
-            // Boost overheated weapon DPS proportionally
-            let any_oh = fit.high_slots.iter().any(|m| m.overheated);
-            if any_oh {
-                let f = (1.0 + v * 0.15).max(0.1);
-                turret_dps *= f;
-                missile_dps *= f;
-                alpha_volley *= f;
-            }
+        if let Some(&v) = mods.get("overheat_bonus")
+            && v.is_finite()
+            && fit.high_slots.iter().any(|m| m.overheated)
+        {
+            let f = (1.0 + v * 0.15).max(0.1);
+            turret_dps *= f;
+            missile_dps *= f;
+            turret_volley *= f;
+            missile_volley *= f;
+            offense_scaled = true;
+        }
+        if offense_scaled {
+            alpha_volley = turret_volley + missile_volley + drone_volley;
         }
         // 5. Mobility & Targeting (Black Hole, Wolf-Rayet, Pulsar)
-        if let Some(&v) = mods.get("velocity") {
+        if let Some(&v) = mods.get("velocity")
+            && v.is_finite()
+        {
             let f = (1.0 + v).max(0.1);
             max_velocity *= f;
             cold_velocity *= f;
         }
-        if let Some(&v) = mods.get("inertia") {
+        if let Some(&v) = mods.get("inertia")
+            && v.is_finite()
+        {
             align_time_s *= (1.0 + v).max(0.1);
         }
-        if let Some(&v) = mods.get("sig_radius") {
+        if let Some(&v) = mods.get("sig_radius")
+            && v.is_finite()
+        {
             sig_radius *= (1.0 + v).max(0.1);
         }
-        if let Some(&v) = mods.get("lock_range") {
+        if let Some(&v) = mods.get("lock_range")
+            && v.is_finite()
+        {
             lock_range_km *= (1.0 + v).max(0.1);
         }
-    }
-
-    if cap_changed {
-        let (st, pct, lasts) = simulate_capacitor(cap_capacity, cap_recharge_s, &res.cap_events);
-        cap_stable = st;
-        cap_stable_pct = pct;
-        cap_lasts_seconds = lasts;
     }
 
     let shield_ehp = if hp_or_res_scaled {
@@ -687,26 +793,22 @@ pub fn calculate_fit_stats(fit: &ShipFit) -> FitStats {
         active_shield_ehps,
         active_armor_ehps,
         total_tank_ehps,
-        cap_capacity,
-        cap_recharge_s,
-        cap_peak_gj_s: if cap_recharge_s > 0.0 {
-            2.5 * cap_capacity / cap_recharge_s
-        } else {
-            res.cap_peak_gj_s
-        },
+        cap_capacity: res.cap_capacity,
+        cap_recharge_s: res.cap_recharge_s,
+        cap_peak_gj_s: res.cap_peak_gj_s,
         cap_drain_gj_s: res.cap_drain_gj_s,
         cap_inject_gj_s: res.cap_inject_gj_s,
-        cap_stable,
-        cap_stable_pct,
-        cap_lasts_seconds,
+        cap_stable: res.cap_stable,
+        cap_stable_pct: res.cap_stable_pct,
+        cap_lasts_seconds: res.cap_lasts_seconds,
         turret_dps,
         missile_dps,
         weapon_dps,
         drone_dps,
         total_dps,
-        turret_volley: res.turret_volley,
-        missile_volley: res.missile_volley,
-        drone_volley: res.drone_volley,
+        turret_volley,
+        missile_volley,
+        drone_volley,
         alpha_volley,
         active_rep_hps,
         active_drones_count: res.active_drones_count,
@@ -730,7 +832,7 @@ pub fn calculate_fit_stats(fit: &ShipFit) -> FitStats {
 }
 
 /// Validates whether `mod_name` can be fitted onto `fit` given its current Dogma-evaluated
-/// `stats`: unrecognized module check, rack slot counts, Turret/Launcher hardpoints,
+/// `stats`: exact SDE unrecognized module check, rack slot counts, Turret/Launcher hardpoints,
 /// Rig size matching (`ATTR_RIG_SIZE`), and `maxGroupFitted` (`ATTR_MAX_GROUP_FITTED`).
 pub fn validate_module_addition(
     fit: &ShipFit,
@@ -738,21 +840,25 @@ pub fn validate_module_addition(
     mod_name: &str,
 ) -> Result<&'static str, String> {
     let sde = dogma_sde();
-    let sde_type = sde
-        .resolve_type(mod_name, Some(CAT_MODULE))
-        .or_else(|| sde.resolve_type(mod_name, Some(CAT_SUBSYSTEM)));
+    let sde_type = sde.resolve_module_or_subsystem(mod_name);
 
-    // 0. Reject unrecognized modules cleanly
+    // 0. Reject unrecognized modules cleanly using exact SDE lookups only (no substring fallback)
     let slot_kind: &'static str = if let Some(mt) = sde_type {
         sde.slot_type(mt).unwrap_or("Low")
-    } else if let Some((_, m)) = crate::core::eve_data::eve_data().lookup_module(mod_name) {
-        match m.slot.to_lowercase().as_str() {
-            "high" => "High",
-            "med" | "medium" | "mid" => "Med",
-            "low" => "Low",
-            "rig" => "Rig",
-            "subsystem" | "sub" => "Subsystem",
-            _ => "Low",
+    } else if let Some((_, m)) = modules_data().lookup_module_exact(mod_name) {
+        if m.slot.eq_ignore_ascii_case("high") {
+            "High"
+        } else if m.slot.eq_ignore_ascii_case("med")
+            || m.slot.eq_ignore_ascii_case("medium")
+            || m.slot.eq_ignore_ascii_case("mid")
+        {
+            "Med"
+        } else if m.slot.eq_ignore_ascii_case("rig") {
+            "Rig"
+        } else if m.slot.eq_ignore_ascii_case("subsystem") || m.slot.eq_ignore_ascii_case("sub") {
+            "Subsystem"
+        } else {
+            "Low"
         }
     } else {
         return Err(format!("Unrecognized EVE Online module: '{}'.", mod_name));
@@ -824,9 +930,9 @@ pub fn validate_module_addition(
 
         // 3. Check Rig Size compatibility (`ATTR_RIG_SIZE` 1547)
         if slot_kind == "Rig"
-            && let Some(mod_rig_size) = mt.attrs.get(&ATTR_RIG_SIZE).copied()
+            && let Some(mod_rig_size) = sde.type_attr_opt(mt, ATTR_RIG_SIZE)
             && let Some(ship_t) = sde.resolve_type(&fit.hull, Some(CAT_SHIP))
-            && let Some(ship_rig_size) = ship_t.attrs.get(&ATTR_RIG_SIZE).copied()
+            && let Some(ship_rig_size) = sde.type_attr_opt(ship_t, ATTR_RIG_SIZE)
             && (mod_rig_size - ship_rig_size).abs() > 0.1
         {
             let sz_label = |v: f64| match v.round() as i32 {
@@ -846,7 +952,7 @@ pub fn validate_module_addition(
         }
 
         // 4. Check `maxGroupFitted` limits (`ATTR_MAX_GROUP_FITTED` 1544: e.g. 1 Damage Control / Prop Mod / Cloak)
-        if let Some(max_grp) = mt.attrs.get(&ATTR_MAX_GROUP_FITTED).copied() {
+        if let Some(max_grp) = sde.type_attr_opt(mt, ATTR_MAX_GROUP_FITTED) {
             let max_allowed = max_grp.round() as usize;
             if max_allowed > 0 {
                 let same_grp_count = fit
@@ -857,8 +963,7 @@ pub fn validate_module_addition(
                     .chain(fit.rig_slots.iter())
                     .chain(fit.sub_slots.iter())
                     .filter(|fm| {
-                        sde.resolve_type(&fm.name, Some(CAT_MODULE))
-                            .or_else(|| sde.resolve_type(&fm.name, Some(CAT_SUBSYSTEM)))
+                        sde.resolve_module_or_subsystem(&fm.name)
                             .is_some_and(|ft| ft.group_id == mt.group_id)
                     })
                     .count();

@@ -22,18 +22,20 @@
 //! Pure-Rust Mumble VOIP client: TLS Protobuf control channel, 48 kHz mono `rusty-opus` voice over `UDPTunnel`, and lock-free `cpal` audio mixer.
 
 use crate::core::config::VoipTxMode;
+use crate::core::fast_hash::FxHashMap;
 use chrono::Utc;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
+use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
 use native_tls::TlsConnector;
 use rusty_opus::{Application, OpusDecoder, OpusEncoder};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+use zeroize::{Zeroize, Zeroizing};
 
 pub const OPUS_SAMPLE_RATE: usize = 48_000;
 pub const OPUS_FRAME_SAMPLES: usize = 960; // 20 ms at 48 kHz mono
@@ -46,6 +48,12 @@ const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const SPEAKING_TIMEOUT: Duration = Duration::from_secs(3);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const VAD_HANGOVER_MS: u64 = 250;
+const VOIP_CHANNEL_CAP: usize = 256;
+const MAX_CONCURRENT_SPEAKERS: usize = 256;
+const SPEAKER_IDLE_EVICT: Duration = Duration::from_secs(60);
+const MAX_MUMBLE_CHANNELS: usize = 1024;
+const MAX_MUMBLE_USERS: usize = 2048;
+const PING_LIVENESS_TIMEOUT: Duration = Duration::from_secs(45);
 
 #[derive(Debug, Clone)]
 pub struct MumbleChannel {
@@ -120,6 +128,7 @@ pub enum VoipEvent {
     TextReceived(MumbleTextMsg),
     AudioError(String),
     Log(String),
+    DevicesRefreshed(Vec<String>, Vec<String>),
 }
 
 // ============================================================================
@@ -189,11 +198,13 @@ pub fn pb_parse_fields(data: &[u8]) -> Vec<(u32, u8, Vec<u8>, u64)> {
                 out.push((field, wire, Vec::new(), v));
             }
             2 => {
-                let Some(len) = pb_read_varint(data, &mut pos) else {
+                let Some(len_u64) = pb_read_varint(data, &mut pos) else {
                     break;
                 };
-                let len = len as usize;
-                if pos + len > data.len() {
+                let Ok(len) = usize::try_from(len_u64) else {
+                    break;
+                };
+                if len > data.len().saturating_sub(pos) {
                     break;
                 }
                 let bytes = data[pos..pos + len].to_vec();
@@ -201,13 +212,13 @@ pub fn pb_parse_fields(data: &[u8]) -> Vec<(u32, u8, Vec<u8>, u64)> {
                 out.push((field, wire, bytes, 0));
             }
             1 => {
-                if pos + 8 > data.len() {
+                if data.len().saturating_sub(pos) < 8 {
                     break;
                 }
                 pos += 8;
             }
             5 => {
-                if pos + 4 > data.len() {
+                if data.len().saturating_sub(pos) < 4 {
                     break;
                 }
                 pos += 4;
@@ -216,6 +227,53 @@ pub fn pb_parse_fields(data: &[u8]) -> Vec<(u32, u8, Vec<u8>, u64)> {
         }
     }
     out
+}
+
+fn pb_parse_fields_ref<'a>(data: &'a [u8], out: &mut Vec<(u32, u8, &'a [u8], u64)>) {
+    out.clear();
+    let mut pos = 0;
+    while pos < data.len() {
+        let Some(tag) = pb_read_varint(data, &mut pos) else {
+            break;
+        };
+        let field = (tag >> 3) as u32;
+        let wire = (tag & 0x7) as u8;
+        match wire {
+            0 => {
+                let Some(v) = pb_read_varint(data, &mut pos) else {
+                    break;
+                };
+                out.push((field, wire, &[][..], v));
+            }
+            2 => {
+                let Some(len_u64) = pb_read_varint(data, &mut pos) else {
+                    break;
+                };
+                let Ok(len) = usize::try_from(len_u64) else {
+                    break;
+                };
+                if len > data.len().saturating_sub(pos) {
+                    break;
+                }
+                let bytes = &data[pos..pos + len];
+                pos += len;
+                out.push((field, wire, bytes, 0));
+            }
+            1 => {
+                if data.len().saturating_sub(pos) < 8 {
+                    break;
+                }
+                pos += 8;
+            }
+            5 => {
+                if data.len().saturating_sub(pos) < 4 {
+                    break;
+                }
+                pos += 4;
+            }
+            _ => break,
+        }
+    }
 }
 
 /// Encode a Mumble `Authenticate` protobuf payload (username, optional password,
@@ -236,13 +294,44 @@ pub fn encode_authenticate_payload(username: &str, password: &str, tokens: &[Str
     auth_pb
 }
 
+fn encode_authenticate_payload_zeroizing<S: AsRef<str>>(
+    username: &str,
+    password: &str,
+    tokens: &[S],
+) -> Zeroizing<Vec<u8>> {
+    let mut auth_pb = Zeroizing::new(Vec::new());
+    pb_write_field_bytes(&mut auth_pb, 1, username.as_bytes());
+    if !password.is_empty() {
+        pb_write_field_bytes(&mut auth_pb, 2, password.as_bytes());
+    }
+    for tok in tokens {
+        let trimmed = tok.as_ref().trim();
+        if !trimmed.is_empty() {
+            pb_write_field_bytes(&mut auth_pb, 4, trimmed.as_bytes());
+        }
+    }
+    pb_write_field_varint(&mut auth_pb, 5, 1); // opus = true
+    auth_pb
+}
+
 fn send_mumble_packet<W: Write>(w: &mut W, msg_type: u16, payload: &[u8]) -> Result<(), String> {
-    let mut header = [0u8; 6];
-    header[0..2].copy_from_slice(&msg_type.to_be_bytes());
-    header[2..6].copy_from_slice(&(payload.len() as u32).to_be_bytes());
-    w.write_all(&header).map_err(|e| e.to_string())?;
-    if !payload.is_empty() {
-        w.write_all(payload).map_err(|e| e.to_string())?;
+    let total_len = 6 + payload.len();
+    let len_u32 =
+        u32::try_from(payload.len()).map_err(|_| "Mumble payload too large".to_string())?;
+    if total_len <= 2048 {
+        let mut pkt = [0u8; 2048];
+        pkt[0..2].copy_from_slice(&msg_type.to_be_bytes());
+        pkt[2..6].copy_from_slice(&len_u32.to_be_bytes());
+        if !payload.is_empty() {
+            pkt[6..total_len].copy_from_slice(payload);
+        }
+        w.write_all(&pkt[..total_len]).map_err(|e| e.to_string())?;
+    } else {
+        let mut pkt = Vec::with_capacity(total_len);
+        pkt.extend_from_slice(&msg_type.to_be_bytes());
+        pkt.extend_from_slice(&len_u32.to_be_bytes());
+        pkt.extend_from_slice(payload);
+        w.write_all(&pkt).map_err(|e| e.to_string())?;
     }
     w.flush().map_err(|e| e.to_string())
 }
@@ -292,17 +381,12 @@ impl MumbleFrameReader {
         Self::default()
     }
 
-    /// Attempt to read the next complete `(msg_type, payload)` frame.
-    ///
-    /// Returns:
-    /// - `Ok(Some((msg_type, payload)))` when a full frame has been assembled
-    /// - `Ok(None)` when the underlying stream returned `WouldBlock` / `TimedOut`
-    ///   (partial progress is preserved for the next call)
-    /// - `Err(reason)` on EOF, oversized frame, or fatal I/O error
-    pub fn poll_frame<R: Read>(
+    /// Attempt to read the next complete `(msg_type, payload)` frame, borrowing
+    /// from the internal reusable payload buffer to avoid per-packet heap allocations.
+    pub fn poll_frame_ref<R: Read>(
         &mut self,
         reader: &mut R,
-    ) -> Result<Option<(u16, Vec<u8>)>, String> {
+    ) -> Result<Option<(u16, &[u8])>, String> {
         if !self.reading_payload {
             while self.hdr_filled < 6 {
                 match reader.read(&mut self.hdr[self.hdr_filled..]) {
@@ -327,14 +411,17 @@ impl MumbleFrameReader {
             if len > MAX_MUMBLE_FRAME_LEN {
                 return Err("Oversized Mumble frame received".to_string());
             }
-            if len == 0 {
-                self.hdr_filled = 0;
-                return Ok(Some((msg_type, Vec::new())));
-            }
             self.msg_type = msg_type;
             self.payload_len = len;
-            self.payload.resize(len, 0);
             self.payload_filled = 0;
+            if len == 0 {
+                self.hdr_filled = 0;
+                self.reading_payload = false;
+                return Ok(Some((msg_type, &[][..])));
+            }
+            if self.payload.len() < len {
+                self.payload.resize(len, 0);
+            }
             self.reading_payload = true;
         }
 
@@ -354,13 +441,29 @@ impl MumbleFrameReader {
             }
         }
 
-        let payload = std::mem::take(&mut self.payload);
         let msg_type = self.msg_type;
+        let len = self.payload_len;
         self.hdr_filled = 0;
         self.payload_len = 0;
         self.payload_filled = 0;
         self.reading_payload = false;
-        Ok(Some((msg_type, payload)))
+        Ok(Some((msg_type, &self.payload[..len])))
+    }
+
+    /// Attempt to read the next complete `(msg_type, payload)` frame.
+    ///
+    /// Returns:
+    /// - `Ok(Some((msg_type, payload)))` when a full frame has been assembled
+    /// - `Ok(None)` when the underlying stream returned `WouldBlock` / `TimedOut`
+    ///   (partial progress is preserved for the next call)
+    /// - `Err(reason)` on EOF, oversized frame, or fatal I/O error
+    pub fn poll_frame<R: Read>(
+        &mut self,
+        reader: &mut R,
+    ) -> Result<Option<(u16, Vec<u8>)>, String> {
+        Ok(self
+            .poll_frame_ref(reader)?
+            .map(|(msg_type, slice)| (msg_type, slice.to_vec())))
     }
 }
 
@@ -394,45 +497,52 @@ pub fn mumble_varint_encode(out: &mut Vec<u8>, value: u64) {
     }
 }
 
-/// Decode a Mumble big-endian prefix-coded varint.
+/// Decode a Mumble big-endian prefix-coded varint (iterative, zero recursion).
 pub fn mumble_varint_decode(data: &[u8], pos: &mut usize) -> Option<u64> {
-    let first = *data.get(*pos)?;
-    *pos += 1;
-
-    if (first & 0x80) == 0 {
-        Some((first & 0x7F) as u64)
-    } else if (first & 0xC0) == 0x80 {
-        let b1 = *data.get(*pos)? as u64;
+    let mut negate = false;
+    let raw = loop {
+        let first = *data.get(*pos)?;
         *pos += 1;
-        Some((((first & 0x3F) as u64) << 8) | b1)
-    } else if (first & 0xE0) == 0xC0 {
-        let b1 = *data.get(*pos)? as u64;
-        let b2 = *data.get(*pos + 1)? as u64;
-        *pos += 2;
-        Some((((first & 0x1F) as u64) << 16) | (b1 << 8) | b2)
-    } else if (first & 0xF0) == 0xE0 {
-        let b1 = *data.get(*pos)? as u64;
-        let b2 = *data.get(*pos + 1)? as u64;
-        let b3 = *data.get(*pos + 2)? as u64;
-        *pos += 3;
-        Some((((first & 0x0F) as u64) << 24) | (b1 << 16) | (b2 << 8) | b3)
-    } else if (first & 0xFC) == 0xF0 {
-        let bytes = data.get(*pos..*pos + 4)?;
-        *pos += 4;
-        Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64)
-    } else if (first & 0xFC) == 0xF4 {
-        let bytes = data.get(*pos..*pos + 8)?;
-        *pos += 8;
-        Some(u64::from_be_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]))
-    } else if (first & 0xFC) == 0xF8 {
-        let inner = mumble_varint_decode(data, pos)?;
-        Some((!inner).wrapping_add(1))
-    } else {
-        // 0xFC..=0xFF: 2-bit negative integer
-        Some(!((first & 0x03) as u64))
-    }
+
+        if (first & 0x80) == 0 {
+            break (first & 0x7F) as u64;
+        } else if (first & 0xC0) == 0x80 {
+            let b1 = *data.get(*pos)? as u64;
+            *pos += 1;
+            break (((first & 0x3F) as u64) << 8) | b1;
+        } else if (first & 0xE0) == 0xC0 {
+            let end = pos.checked_add(2)?;
+            let bytes = data.get(*pos..end)?;
+            *pos = end;
+            break (((first & 0x1F) as u64) << 16) | ((bytes[0] as u64) << 8) | (bytes[1] as u64);
+        } else if (first & 0xF0) == 0xE0 {
+            let end = pos.checked_add(3)?;
+            let bytes = data.get(*pos..end)?;
+            *pos = end;
+            break (((first & 0x0F) as u64) << 24)
+                | ((bytes[0] as u64) << 16)
+                | ((bytes[1] as u64) << 8)
+                | (bytes[2] as u64);
+        } else if (first & 0xFC) == 0xF0 {
+            let end = pos.checked_add(4)?;
+            let bytes = data.get(*pos..end)?;
+            *pos = end;
+            break u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64;
+        } else if (first & 0xFC) == 0xF4 {
+            let end = pos.checked_add(8)?;
+            let bytes = data.get(*pos..end)?;
+            *pos = end;
+            break u64::from_be_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]);
+        } else if (first & 0xFC) == 0xF8 {
+            negate = !negate;
+        } else {
+            // 0xFC..=0xFF: 2-bit negative integer
+            break !((first & 0x03) as u64);
+        }
+    };
+    Some(if negate { (!raw).wrapping_add(1) } else { raw })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -443,6 +553,21 @@ pub struct MumbleAudioPacket {
     pub opus_payload: Vec<u8>,
 }
 
+fn encode_mumble_opus_packet_into(
+    out: &mut Vec<u8>,
+    sequence: u64,
+    opus_payload: &[u8],
+    is_terminator: bool,
+) {
+    out.clear();
+    // Type 4 = Opus (bits 7..5), Target 0 = normal channel speech (bits 4..0)
+    out.push(4u8 << 5);
+    mumble_varint_encode(out, sequence);
+    let len_hdr = ((opus_payload.len() as u64) & 0x1FFF) | if is_terminator { 0x2000 } else { 0 };
+    mumble_varint_encode(out, len_hdr);
+    out.extend_from_slice(opus_payload);
+}
+
 /// Build an outbound Mumble UDPTunnel Opus voice packet (client -> server).
 pub fn encode_mumble_opus_packet(
     sequence: u64,
@@ -450,18 +575,11 @@ pub fn encode_mumble_opus_packet(
     is_terminator: bool,
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(16 + opus_payload.len());
-    // Type 4 = Opus (bits 7..5), Target 0 = normal channel speech (bits 4..0)
-    out.push(4u8 << 5);
-    mumble_varint_encode(&mut out, sequence);
-    let len_hdr = ((opus_payload.len() as u64) & 0x1FFF) | if is_terminator { 0x2000 } else { 0 };
-    mumble_varint_encode(&mut out, len_hdr);
-    out.extend_from_slice(opus_payload);
+    encode_mumble_opus_packet_into(&mut out, sequence, opus_payload, is_terminator);
     out
 }
 
-/// Parse an inbound Mumble UDPTunnel Opus voice packet (server -> client).
-/// Returns `None` for non-Opus codecs (e.g. legacy Speex/CELT or UDP ping) or malformed packets.
-pub fn decode_mumble_opus_packet(data: &[u8]) -> Option<MumbleAudioPacket> {
+fn decode_mumble_opus_packet_ref(data: &[u8]) -> Option<(u32, u64, bool, &[u8])> {
     if data.len() < 2 {
         return None;
     }
@@ -476,14 +594,26 @@ pub fn decode_mumble_opus_packet(data: &[u8]) -> Option<MumbleAudioPacket> {
     let size_hdr = mumble_varint_decode(data, &mut pos)?;
     let payload_len = (size_hdr & 0x1FFF) as usize;
     let is_terminator = (size_hdr & 0x2000) != 0;
-    if pos + payload_len > data.len() {
+    if payload_len > data.len().saturating_sub(pos) {
         return None;
     }
+    Some((
+        session,
+        sequence,
+        is_terminator,
+        &data[pos..pos + payload_len],
+    ))
+}
+
+/// Parse an inbound Mumble UDPTunnel Opus voice packet (server -> client).
+/// Returns `None` for non-Opus codecs (e.g. legacy Speex/CELT or UDP ping) or malformed packets.
+pub fn decode_mumble_opus_packet(data: &[u8]) -> Option<MumbleAudioPacket> {
+    let (session, sequence, is_terminator, slice) = decode_mumble_opus_packet_ref(data)?;
     Some(MumbleAudioPacket {
         session,
         sequence,
         is_terminator,
-        opus_payload: data[pos..pos + payload_len].to_vec(),
+        opus_payload: slice.to_vec(),
     })
 }
 
@@ -552,33 +682,50 @@ impl LinearResampler {
         if input.is_empty() {
             return;
         }
+        if !self.last_sample.is_finite() {
+            self.last_sample = 0.0;
+        }
+        if !self.phase.is_finite() {
+            self.phase = 0.0;
+        }
         if (self.in_rate - self.out_rate).abs() < 0.5 {
-            out.extend_from_slice(input);
-            self.last_sample = *input.last().unwrap_or(&0.0);
+            out.reserve(input.len());
+            for &s in input {
+                out.push(if s.is_finite() { s } else { 0.0 });
+            }
+            let last = *input.last().unwrap_or(&0.0);
+            self.last_sample = if last.is_finite() { last } else { 0.0 };
             return;
         }
         let step = self.in_rate / self.out_rate;
+        if !step.is_finite() || step <= 0.0 {
+            return;
+        }
         let len = input.len() as f64;
         while self.phase < len {
             let idx = self.phase.floor() as isize;
             let frac = (self.phase - idx as f64) as f32;
-            let s0 = if idx < 0 {
+            let s0_raw = if idx < 0 {
                 self.last_sample
             } else {
                 input[idx as usize]
             };
-            let s1 = if (idx + 1) as usize >= input.len() {
-                input[input.len() - 1]
-            } else if idx + 1 < 0 {
+            let next_idx = idx + 1;
+            let s1_raw = if next_idx < 0 {
                 self.last_sample
+            } else if (next_idx as usize) >= input.len() {
+                input[input.len() - 1]
             } else {
-                input[(idx + 1) as usize]
+                input[next_idx as usize]
             };
+            let s0 = if s0_raw.is_finite() { s0_raw } else { 0.0 };
+            let s1 = if s1_raw.is_finite() { s1_raw } else { 0.0 };
             out.push(s0 + (s1 - s0) * frac);
             self.phase += step;
         }
         self.phase -= len;
-        self.last_sample = *input.last().unwrap_or(&0.0);
+        let last = *input.last().unwrap_or(&0.0);
+        self.last_sample = if last.is_finite() { last } else { 0.0 };
     }
 }
 
@@ -663,10 +810,15 @@ impl SpscAudioRing {
     }
 }
 
+struct SpeakerQueue {
+    samples: VecDeque<f32>,
+    last_active: Instant,
+}
+
 /// Multi-speaker 48 kHz mono PCM mixer used on the Mumble network thread to feed
 /// the lock-free playback ring buffer.
 pub struct PlaybackMixer {
-    speakers: HashMap<u32, VecDeque<f32>>,
+    speakers: FxHashMap<u32, SpeakerQueue>,
     resampler: LinearResampler,
     resampled_buf: VecDeque<f32>,
     resample_scratch: Vec<f32>,
@@ -675,7 +827,7 @@ pub struct PlaybackMixer {
 impl PlaybackMixer {
     pub fn new(output_rate: u32) -> Self {
         Self {
-            speakers: HashMap::new(),
+            speakers: FxHashMap::default(),
             resampler: LinearResampler::new(OPUS_SAMPLE_RATE as u32, output_rate),
             resampled_buf: VecDeque::with_capacity(4096),
             resample_scratch: Vec::with_capacity(1024),
@@ -688,24 +840,53 @@ impl PlaybackMixer {
     }
 
     pub fn has_pending_audio(&self) -> bool {
-        !self.resampled_buf.is_empty() || self.speakers.values().any(|q| !q.is_empty())
+        !self.resampled_buf.is_empty() || self.speakers.values().any(|q| !q.samples.is_empty())
+    }
+
+    pub fn speaker_count(&self) -> usize {
+        self.speakers.len()
+    }
+
+    pub fn evict_idle_speakers(&mut self, max_age: Duration) -> usize {
+        let now = Instant::now();
+        let before = self.speakers.len();
+        self.speakers
+            .retain(|_, q| now.duration_since(q.last_active) < max_age);
+        before.saturating_sub(self.speakers.len())
     }
 
     pub fn push_speaker_pcm(&mut self, session: u32, samples: &[f32]) {
+        let now = Instant::now();
+        if !self.speakers.contains_key(&session) && self.speakers.len() >= MAX_CONCURRENT_SPEAKERS {
+            self.evict_idle_speakers(SPEAKER_IDLE_EVICT);
+            if self.speakers.len() >= MAX_CONCURRENT_SPEAKERS
+                && let Some((&oldest_sess, _)) =
+                    self.speakers.iter().min_by_key(|(_, q)| q.last_active)
+            {
+                self.speakers.remove(&oldest_sess);
+            }
+        }
         let q = self
             .speakers
             .entry(session)
-            .or_insert_with(|| VecDeque::with_capacity(2048));
+            .or_insert_with(|| SpeakerQueue {
+                samples: VecDeque::with_capacity(2048),
+                last_active: now,
+            });
+        q.last_active = now;
         for &s in samples {
-            q.push_back(s);
+            q.samples.push_back(if s.is_finite() { s } else { 0.0 });
         }
-        while q.len() > MAX_SPEAKER_QUEUE_SAMPLES {
-            q.pop_front();
+        while q.samples.len() > MAX_SPEAKER_QUEUE_SAMPLES {
+            q.samples.pop_front();
         }
     }
 
     pub fn speaker_queue_len(&self, session: u32) -> usize {
-        self.speakers.get(&session).map(|q| q.len()).unwrap_or(0)
+        self.speakers
+            .get(&session)
+            .map(|q| q.samples.len())
+            .unwrap_or(0)
     }
 
     pub fn remove_speaker(&mut self, session: u32) {
@@ -722,12 +903,13 @@ impl PlaybackMixer {
     pub fn pull_mixed(&mut self, count: usize, gain: f32, out: &mut Vec<f32>) -> f32 {
         out.clear();
         out.reserve(count);
+        let safe_gain = if gain.is_finite() { gain.max(0.0) } else { 1.0 };
 
         while self.resampled_buf.len() < count {
             // Mix up to 480 samples at 48 kHz across all active speakers
             let mut has_any = false;
             for q in self.speakers.values() {
-                if !q.is_empty() {
+                if !q.samples.is_empty() {
                     has_any = true;
                     break;
                 }
@@ -738,19 +920,20 @@ impl PlaybackMixer {
             let mut mixed_48k = [0.0f32; 480];
             let mut max_len = 0usize;
             for q in self.speakers.values_mut() {
-                let n = q.len().min(480);
+                let n = q.samples.len().min(480);
                 if n > max_len {
                     max_len = n;
                 }
                 for slot in mixed_48k.iter_mut().take(n) {
-                    if let Some(s) = q.pop_front() {
+                    if let Some(s) = q.samples.pop_front() {
                         *slot += s;
                     }
                 }
             }
             // Soft-limit summed speakers
             for s in mixed_48k.iter_mut().take(max_len) {
-                *s = (*s).clamp(-1.0, 1.0);
+                let finite = if s.is_finite() { *s } else { 0.0 };
+                *s = finite.clamp(-1.0, 1.0);
             }
             self.resample_scratch.clear();
             self.resampler
@@ -761,12 +944,21 @@ impl PlaybackMixer {
 
         let mut peak = 0.0f32;
         for _ in 0..count {
-            let s = self.resampled_buf.pop_front().unwrap_or(0.0) * gain;
-            let clamped = s.clamp(-1.0, 1.0);
+            let raw = self.resampled_buf.pop_front().unwrap_or(0.0);
+            let s = if raw.is_finite() {
+                raw * safe_gain
+            } else {
+                0.0
+            };
+            let clamped = if s.is_finite() {
+                s.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
             peak = peak.max(clamped.abs());
             out.push(clamped);
         }
-        peak
+        if peak.is_finite() { peak } else { 0.0 }
     }
 }
 
@@ -853,20 +1045,44 @@ fn spawn_capture_stream(
     let fmt = config.sample_format();
     let stream_cfg: cpal::StreamConfig = config.into();
 
-    const CAPTURE_CHUNK_FRAMES: usize = 2048;
-    let mut resampler = LinearResampler::new(in_rate, OPUS_SAMPLE_RATE as u32);
+    let eff_in_rate = in_rate.max(1_000);
+    let capture_chunk_frames: usize = if in_rate < 8_000 { 512 } else { 2048 };
+    let mut resampler = LinearResampler::new(eff_in_rate, OPUS_SAMPLE_RATE as u32);
     // Pre-allocate scratch buffers with ample headroom so the real-time capture
     // callback never allocates on the heap during audio processing.
-    let resampled_cap = ((CAPTURE_CHUNK_FRAMES as u64 * OPUS_SAMPLE_RATE as u64)
-        / (in_rate.max(8_000) as u64)
+    let resampled_cap = ((capture_chunk_frames as u64 * OPUS_SAMPLE_RATE as u64)
+        / (eff_in_rate as u64)
         + 64) as usize;
     let mut frame_accum: Vec<f32> = Vec::with_capacity(OPUS_FRAME_SAMPLES * 4 + resampled_cap);
     let mut resampled_scratch: Vec<f32> = Vec::with_capacity(resampled_cap);
-    let mut mono_scratch: Vec<f32> = Vec::with_capacity(CAPTURE_CHUNK_FRAMES);
+    let mut mono_scratch: Vec<f32> = Vec::with_capacity(capture_chunk_frames);
     let mut was_transmitting = false;
     let mut vad_last_voice: Option<Instant> = None;
 
     let mut handle_mono = move |mono: &[f32]| {
+        let self_mute = controls.self_mute.load(Ordering::Relaxed);
+        let self_deaf = controls.self_deaf.load(Ordering::Relaxed);
+        let tx_mode = controls.tx_mode.load(Ordering::Relaxed);
+        let ptt_held = controls.ptt_active.load(Ordering::Relaxed);
+
+        // Skip resampling and metering when muted/deafened or PTT is inactive.
+        if self_mute || self_deaf || (tx_mode == TX_MODE_PTT && !ptt_held) {
+            controls
+                .mic_peak_bits
+                .store(0.0f32.to_bits(), Ordering::Relaxed);
+            controls.vad_active.store(false, Ordering::Relaxed);
+            if was_transmitting {
+                was_transmitting = false;
+                frame_accum.clear();
+                if let Some(ref tx) = audio_tx {
+                    let _ = tx.try_send(OutboundAudioMsg::Terminator);
+                }
+            } else {
+                frame_accum.clear();
+            }
+            return;
+        }
+
         let gain = (controls.input_gain_pct.load(Ordering::Relaxed).min(100) as f32) / 100.0;
         resampled_scratch.clear();
         resampler.process(mono, &mut resampled_scratch);
@@ -874,24 +1090,37 @@ fn spawn_capture_stream(
         let mut peak = 0.0f32;
         let mut sum_sq = 0.0f32;
         for s in &mut resampled_scratch {
-            *s = (*s * gain).clamp(-1.0, 1.0);
-            peak = peak.max(s.abs());
-            sum_sq += (*s) * (*s);
+            let finite = if s.is_finite() { *s * gain } else { 0.0 };
+            let clamped = if finite.is_finite() {
+                finite.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            *s = clamped;
+            peak = peak.max(clamped.abs());
+            sum_sq += clamped * clamped;
         }
         let rms = if resampled_scratch.is_empty() {
             0.0
         } else {
-            (sum_sq / resampled_scratch.len() as f32).sqrt()
+            let r = (sum_sq / resampled_scratch.len() as f32).sqrt();
+            if r.is_finite() { r } else { 0.0 }
         };
+        let safe_peak = if peak.is_finite() { peak } else { 0.0 };
         controls
             .mic_peak_bits
-            .store(peak.to_bits(), Ordering::Relaxed);
+            .store(safe_peak.to_bits(), Ordering::Relaxed);
 
-        let tx_mode = controls.tx_mode.load(Ordering::Relaxed);
         let gate_open = match tx_mode {
             TX_MODE_OPEN_MIC => true,
             TX_MODE_VAD => {
-                let thresh = f32::from_bits(controls.vad_threshold_bits.load(Ordering::Relaxed));
+                let raw_thresh =
+                    f32::from_bits(controls.vad_threshold_bits.load(Ordering::Relaxed));
+                let thresh = if raw_thresh.is_finite() {
+                    raw_thresh.clamp(0.005, 0.5)
+                } else {
+                    0.03
+                };
                 if rms >= thresh {
                     vad_last_voice = Some(Instant::now());
                     true
@@ -901,16 +1130,12 @@ fn spawn_capture_stream(
                         .unwrap_or(false)
                 }
             }
-            _ => controls.ptt_active.load(Ordering::Relaxed),
+            _ => ptt_held,
         };
         controls.vad_active.store(gate_open, Ordering::Relaxed);
 
-        let can_tx = gate_open
-            && !controls.self_mute.load(Ordering::Relaxed)
-            && !controls.self_deaf.load(Ordering::Relaxed);
-
         if let Some(ref tx) = audio_tx {
-            if can_tx {
+            if gate_open {
                 was_transmitting = true;
                 // Only extend within pre-allocated capacity to avoid RT heap allocation
                 let avail = frame_accum.capacity().saturating_sub(frame_accum.len());
@@ -946,7 +1171,7 @@ fn spawn_capture_stream(
             &stream_cfg,
             move |data: &[f32], _| {
                 let ch = channels.max(1);
-                for sub in data.chunks(CAPTURE_CHUNK_FRAMES * ch) {
+                for sub in data.chunks(capture_chunk_frames * ch) {
                     mono_scratch.clear();
                     for frame in sub.chunks(ch) {
                         let sum: f32 = frame.iter().copied().sum();
@@ -962,7 +1187,7 @@ fn spawn_capture_stream(
             &stream_cfg,
             move |data: &[i16], _| {
                 let ch = channels.max(1);
-                for sub in data.chunks(CAPTURE_CHUNK_FRAMES * ch) {
+                for sub in data.chunks(capture_chunk_frames * ch) {
                     mono_scratch.clear();
                     for frame in sub.chunks(ch) {
                         let sum: f32 = frame.iter().map(|&s| s as f32 / 32768.0).sum();
@@ -978,7 +1203,7 @@ fn spawn_capture_stream(
             &stream_cfg,
             move |data: &[u16], _| {
                 let ch = channels.max(1);
-                for sub in data.chunks(CAPTURE_CHUNK_FRAMES * ch) {
+                for sub in data.chunks(capture_chunk_frames * ch) {
                     mono_scratch.clear();
                     for frame in sub.chunks(ch) {
                         let sum: f32 = frame.iter().map(|&s| (s as f32 / 32768.0) - 1.0).sum();
@@ -1057,7 +1282,12 @@ fn spawn_playback_stream(
                     (controls.output_gain_pct.load(Ordering::Relaxed).min(100) as f32) / 100.0;
                 let mut peak = 0.0f32;
                 for i in 0..frames {
-                    let s = (playback_ring.pop().unwrap_or(0.0) * gain).clamp(-1.0, 1.0);
+                    let raw = playback_ring.pop().unwrap_or(0.0);
+                    let s = if raw.is_finite() {
+                        (raw * gain).clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    };
                     peak = peak.max(s.abs());
                     let base = i * ch;
                     for c in 0..ch {
@@ -1092,7 +1322,12 @@ fn spawn_playback_stream(
                     (controls.output_gain_pct.load(Ordering::Relaxed).min(100) as f32) / 100.0;
                 let mut peak = 0.0f32;
                 for i in 0..frames {
-                    let s = (playback_ring.pop().unwrap_or(0.0) * gain).clamp(-1.0, 1.0);
+                    let raw = playback_ring.pop().unwrap_or(0.0);
+                    let s = if raw.is_finite() {
+                        (raw * gain).clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    };
                     peak = peak.max(s.abs());
                     let sample_i16 = (s * 32767.0).clamp(-32768.0, 32767.0) as i16;
                     let base = i * ch;
@@ -1128,7 +1363,12 @@ fn spawn_playback_stream(
                     (controls.output_gain_pct.load(Ordering::Relaxed).min(100) as f32) / 100.0;
                 let mut peak = 0.0f32;
                 for i in 0..frames {
-                    let s = (playback_ring.pop().unwrap_or(0.0) * gain).clamp(-1.0, 1.0);
+                    let raw = playback_ring.pop().unwrap_or(0.0);
+                    let s = if raw.is_finite() {
+                        (raw * gain).clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    };
                     peak = peak.max(s.abs());
                     let sample_u16 = ((s + 1.0) * 32767.5).clamp(0.0, 65535.0) as u16;
                     let base = i * ch;
@@ -1186,16 +1426,26 @@ pub struct VoipService {
     ev_rx: Option<Receiver<VoipEvent>>,
     audio_tx: Option<Sender<OutboundAudioMsg>>,
     controls: Arc<AudioControls>,
-    playback_ring: Arc<SpscAudioRing>,
+    playback_ring: Option<Arc<SpscAudioRing>>,
     _mic_stream: Option<cpal::Stream>,
     _spk_stream: Option<cpal::Stream>,
     own_username: String,
     devices_loaded: bool,
+    device_scan_in_flight: bool,
+    device_scan_rx: Option<Receiver<(Vec<String>, Vec<String>)>>,
+    revision: u64,
+    repaint_cb: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Default for VoipService {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Drop for VoipService {
+    fn drop(&mut self) {
+        self.disconnect();
     }
 }
 
@@ -1216,11 +1466,28 @@ struct MumbleSessionChannels<'a> {
     ev_tx: &'a Sender<VoipEvent>,
     controls: &'a Arc<AudioControls>,
     playback_ring: &'a Arc<SpscAudioRing>,
+    repaint_cb: Option<&'a Arc<dyn Fn() + Send + Sync>>,
+}
+
+fn emit_voip_event(
+    ev_tx: &Sender<VoipEvent>,
+    repaint_cb: Option<&Arc<dyn Fn() + Send + Sync>>,
+    ev: VoipEvent,
+    critical: bool,
+) {
+    let sent = if critical {
+        ev_tx.send_timeout(ev, Duration::from_millis(25)).is_ok()
+    } else {
+        ev_tx.try_send(ev).is_ok()
+    };
+    if sent && let Some(cb) = repaint_cb {
+        cb();
+    }
 }
 
 impl VoipService {
-    /// Creates a lightweight `VoipService` without probing OS audio drivers on cold boot.
-    /// Audio devices are enumerated lazily on first VOIP tab open or `connect()`.
+    /// Creates a lightweight `VoipService` without probing OS audio drivers or
+    /// allocating the 64 KiB playback ring buffer on cold boot.
     pub fn new() -> Self {
         Self {
             state: VoipConnectionState::Disconnected,
@@ -1244,18 +1511,30 @@ impl VoipService {
             mic_level: 0.0,
             inbound_level: 0.0,
             text_messages: VecDeque::with_capacity(300),
-            logs: VecDeque::with_capacity(200),
+            logs: VecDeque::with_capacity(150),
             cmd_tx: None,
             ev_tx: None,
             ev_rx: None,
             audio_tx: None,
             controls: Arc::new(AudioControls::new()),
-            playback_ring: Arc::new(SpscAudioRing::new(PLAYBACK_RING_CAPACITY)),
+            playback_ring: None,
             _mic_stream: None,
             _spk_stream: None,
             own_username: String::new(),
             devices_loaded: false,
+            device_scan_in_flight: false,
+            device_scan_rx: None,
+            revision: 0,
+            repaint_cb: None,
         }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn set_repaint_callback(&mut self, cb: Arc<dyn Fn() + Send + Sync>) {
+        self.repaint_cb = Some(cb);
     }
 
     /// Lazily enumerate OS audio devices once (avoids blocking cold boot on WASAPI/COM).
@@ -1265,8 +1544,7 @@ impl VoipService {
         }
     }
 
-    pub fn refresh_audio_devices(&mut self) {
-        let (inputs, outputs) = list_audio_devices();
+    fn apply_audio_device_list(&mut self, inputs: Vec<String>, outputs: Vec<String>) {
         if self.selected_input == "System Default"
             && let Some(first) = inputs.first()
         {
@@ -1280,6 +1558,32 @@ impl VoipService {
         self.input_devices = inputs;
         self.output_devices = outputs;
         self.devices_loaded = true;
+        self.device_scan_in_flight = false;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn refresh_audio_devices(&mut self) {
+        let (inputs, outputs) = list_audio_devices();
+        self.apply_audio_device_list(inputs, outputs);
+    }
+
+    /// Enumerate OS audio input/output devices asynchronously on a background thread.
+    pub fn request_refresh_audio_devices(&mut self) {
+        if self.device_scan_in_flight {
+            return;
+        }
+        self.device_scan_in_flight = true;
+        let (tx, rx) = bounded(1);
+        self.device_scan_rx = Some(rx);
+        let repaint_cb = self.repaint_cb.clone();
+        thread::spawn(move || {
+            let devs = list_audio_devices();
+            if tx.try_send(devs).is_ok()
+                && let Some(cb) = repaint_cb
+            {
+                cb();
+            }
+        });
     }
 
     pub fn set_ptt_active(&mut self, active: bool) {
@@ -1290,7 +1594,12 @@ impl VoipService {
     /// Configure voice transmission mode (`Ptt`, `Vad`, `OpenMic`) and RMS VAD threshold.
     pub fn set_tx_mode(&mut self, mode: VoipTxMode, vad_threshold: f32) {
         self.tx_mode = mode;
-        self.vad_threshold = vad_threshold.clamp(0.005, 0.5);
+        let safe_vad = if vad_threshold.is_finite() {
+            vad_threshold.clamp(0.005, 0.5)
+        } else {
+            0.03
+        };
+        self.vad_threshold = safe_vad;
         self.controls
             .tx_mode
             .store(tx_mode_to_u8(mode), Ordering::Relaxed);
@@ -1311,6 +1620,9 @@ impl VoipService {
     }
 
     pub fn restart_audio_streams(&mut self) {
+        // Explicitly drop old streams BEFORE spawning new ones to guarantee SPSC safety (B12).
+        self._spk_stream = None;
+        self._mic_stream = None;
         self.last_audio_error = None;
         let mut errs = Vec::new();
         match spawn_capture_stream(
@@ -1321,20 +1633,20 @@ impl VoipService {
         ) {
             Ok(st) => self._mic_stream = Some(st),
             Err(e) => {
-                self._mic_stream = None;
                 errs.push(e);
             }
         }
-        match spawn_playback_stream(
-            &self.selected_output,
-            self.controls.clone(),
-            self.playback_ring.clone(),
-            self.ev_tx.clone(),
-        ) {
-            Ok(st) => self._spk_stream = Some(st),
-            Err(e) => {
-                self._spk_stream = None;
-                errs.push(e);
+        if let Some(ref ring) = self.playback_ring {
+            match spawn_playback_stream(
+                &self.selected_output,
+                self.controls.clone(),
+                ring.clone(),
+                self.ev_tx.clone(),
+            ) {
+                Ok(st) => self._spk_stream = Some(st),
+                Err(e) => {
+                    errs.push(e);
+                }
             }
         }
         if !errs.is_empty() {
@@ -1353,6 +1665,7 @@ impl VoipService {
             while self.logs.len() > 150 {
                 self.logs.pop_back();
             }
+            self.revision = self.revision.wrapping_add(1);
         }
     }
 
@@ -1378,8 +1691,8 @@ impl VoipService {
 
     pub fn connect_with_tokens(&mut self, mut params: VoipConnectParams) {
         self.disconnect();
-        let (cmd_tx, cmd_rx) = unbounded();
-        let (ev_tx, ev_rx) = unbounded();
+        let (cmd_tx, cmd_rx) = bounded(VOIP_CHANNEL_CAP);
+        let (ev_tx, ev_rx) = bounded(VOIP_CHANNEL_CAP);
         let (audio_tx, audio_rx) = bounded::<OutboundAudioMsg>(16);
         self.cmd_tx = Some(cmd_tx);
         self.ev_tx = Some(ev_tx.clone());
@@ -1387,6 +1700,7 @@ impl VoipService {
         self.audio_tx = Some(audio_tx);
         self.own_username = params.username.clone();
         self.state = VoipConnectionState::Connecting;
+        self.revision = self.revision.wrapping_add(1);
 
         self.controls
             .self_mute
@@ -1407,14 +1721,21 @@ impl VoipService {
             .vad_threshold_bits
             .store(self.vad_threshold.to_bits(), Ordering::Relaxed);
 
-        // Fresh SPSC ring buffer per session guarantees strictly single-producer /
-        // single-consumer ownership even if a previous session thread is still winding down.
-        self.playback_ring = Arc::new(SpscAudioRing::new(PLAYBACK_RING_CAPACITY));
-        self.ensure_audio_devices_loaded();
+        // Fresh lazy-allocated 64 KiB SPSC ring buffer per session guarantees strictly
+        // single-producer / single-consumer ownership.
+        let playback_ring = Arc::new(SpscAudioRing::new(PLAYBACK_RING_CAPACITY));
+        self.playback_ring = Some(playback_ring.clone());
+        if !self.devices_loaded {
+            self.request_refresh_audio_devices();
+        }
         self.restart_audio_streams();
 
         let controls = self.controls.clone();
-        let playback_ring = self.playback_ring.clone();
+        let repaint_cb = self.repaint_cb.clone();
+        let mut password = Zeroizing::new(std::mem::take(&mut params.password));
+        let mut tokens: Vec<Zeroizing<String>> =
+            params.tokens.drain(..).map(Zeroizing::new).collect();
+        params.password.zeroize();
 
         thread::spawn(move || {
             let channels = MumbleSessionChannels {
@@ -1423,25 +1744,40 @@ impl VoipService {
                 ev_tx: &ev_tx,
                 controls: &controls,
                 playback_ring: &playback_ring,
+                repaint_cb: repaint_cb.as_ref(),
             };
-            let res = run_mumble_session(&params, &channels);
-            // Zeroize ephemeral password and access tokens immediately on exit
-            use zeroize::Zeroize;
-            params.password.zeroize();
-            for tok in &mut params.tokens {
+            let res = run_mumble_session(&params, &mut password, &mut tokens, &channels);
+            // Ensure credentials are wiped even if auth failed early.
+            password.zeroize();
+            for tok in &mut tokens {
                 tok.zeroize();
             }
-            params.tokens.clear();
+            tokens.clear();
 
             playback_ring.request_clear();
 
             match res {
                 Ok(()) => {
-                    let _ = ev_tx.send(VoipEvent::StateChanged(VoipConnectionState::Disconnected));
+                    emit_voip_event(
+                        &ev_tx,
+                        repaint_cb.as_ref(),
+                        VoipEvent::StateChanged(VoipConnectionState::Disconnected),
+                        true,
+                    );
                 }
                 Err(e) => {
-                    let _ = ev_tx.send(VoipEvent::Log(format!("Mumble error: {}", e)));
-                    let _ = ev_tx.send(VoipEvent::StateChanged(VoipConnectionState::Error(e)));
+                    emit_voip_event(
+                        &ev_tx,
+                        repaint_cb.as_ref(),
+                        VoipEvent::Log(format!("Mumble error: {}", e)),
+                        false,
+                    );
+                    emit_voip_event(
+                        &ev_tx,
+                        repaint_cb.as_ref(),
+                        VoipEvent::StateChanged(VoipConnectionState::Error(e)),
+                        true,
+                    );
                 }
             }
         });
@@ -1449,9 +1785,10 @@ impl VoipService {
 
     pub fn disconnect(&mut self) {
         if let Some(tx) = self.cmd_tx.take() {
-            let _ = tx.send(VoipCommand::Disconnect);
+            let _ = tx.try_send(VoipCommand::Disconnect);
         }
         self.ev_tx = None;
+        self.ev_rx = None;
         self.audio_tx = None;
         self._mic_stream = None;
         self._spk_stream = None;
@@ -1461,17 +1798,22 @@ impl VoipService {
         self.is_transmitting = false;
         self.mic_level = 0.0;
         self.inbound_level = 0.0;
-        self.playback_ring.request_clear();
+        if let Some(ref ring) = self.playback_ring {
+            ring.request_clear();
+        }
+        self.playback_ring = None;
         self.state = VoipConnectionState::Disconnected;
         self.channels.clear();
         self.users.clear();
         self.self_session = None;
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn join_channel(&mut self, channel_id: u32) {
         self.current_channel_id = channel_id;
+        self.revision = self.revision.wrapping_add(1);
         if let Some(ref tx) = self.cmd_tx {
-            let _ = tx.send(VoipCommand::JoinChannel(channel_id));
+            let _ = tx.try_send(VoipCommand::JoinChannel(channel_id));
         }
     }
 
@@ -1493,8 +1835,9 @@ impl VoipService {
         self.controls
             .self_deaf
             .store(self.self_deaf, Ordering::Relaxed);
+        self.revision = self.revision.wrapping_add(1);
         if let Some(ref tx) = self.cmd_tx {
-            let _ = tx.send(VoipCommand::SetMuteDeaf {
+            let _ = tx.try_send(VoipCommand::SetMuteDeaf {
                 mute: self.self_mute,
                 deaf: self.self_deaf,
             });
@@ -1507,7 +1850,7 @@ impl VoipService {
             return;
         }
         if let Some(ref tx) = self.cmd_tx {
-            let _ = tx.send(VoipCommand::SendChannelText {
+            let _ = tx.try_send(VoipCommand::SendChannelText {
                 channel_id: self.current_channel_id,
                 body: trimmed.to_string(),
             });
@@ -1525,38 +1868,96 @@ impl VoipService {
             while self.text_messages.len() > 300 {
                 self.text_messages.pop_back();
             }
+            self.revision = self.revision.wrapping_add(1);
         }
     }
 
     pub fn poll(&mut self) {
-        let raw_mic = f32::from_bits(self.controls.mic_peak_bits.load(Ordering::Relaxed));
+        if let Some(ref dev_rx) = self.device_scan_rx {
+            match dev_rx.try_recv() {
+                Ok((inputs, outputs)) => {
+                    self.device_scan_rx = None;
+                    self.apply_audio_device_list(inputs, outputs);
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.device_scan_rx = None;
+                    self.device_scan_in_flight = false;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+
+        let raw_mic_bits = f32::from_bits(self.controls.mic_peak_bits.load(Ordering::Relaxed));
+        let raw_mic = if raw_mic_bits.is_finite() {
+            raw_mic_bits
+        } else {
+            0.0
+        };
         self.mic_level = (self.mic_level * 0.65 + raw_mic * 0.35).clamp(0.0, 1.0);
-        let raw_spk = f32::from_bits(self.controls.spk_peak_bits.load(Ordering::Relaxed));
+        let raw_spk_bits = f32::from_bits(self.controls.spk_peak_bits.load(Ordering::Relaxed));
+        let raw_spk = if raw_spk_bits.is_finite() {
+            raw_spk_bits
+        } else {
+            0.0
+        };
         self.inbound_level = (self.inbound_level * 0.65 + raw_spk * 0.35).clamp(0.0, 1.0);
         self.is_transmitting =
             self.controls.vad_active.load(Ordering::Relaxed) && !self.self_mute && !self.self_deaf;
 
-        let Some(ref rx) = self.ev_rx else {
+        let Some(rx) = self.ev_rx.take() else {
             return;
         };
-        while let Ok(ev) = rx.try_recv() {
+        let mut disconnected = false;
+        loop {
+            let ev = match rx.try_recv() {
+                Ok(ev) => ev,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            };
+            self.revision = self.revision.wrapping_add(1);
             match ev {
-                VoipEvent::StateChanged(st) => self.state = st,
+                VoipEvent::StateChanged(st) => {
+                    if matches!(
+                        st,
+                        VoipConnectionState::Error(_) | VoipConnectionState::Disconnected
+                    ) {
+                        self._mic_stream = None;
+                        self._spk_stream = None;
+                        self.controls.ptt_active.store(false, Ordering::Relaxed);
+                        self.controls.vad_active.store(false, Ordering::Relaxed);
+                        self.ptt_active = false;
+                        self.is_transmitting = false;
+                        self.mic_level = 0.0;
+                        self.inbound_level = 0.0;
+                        if let Some(ref ring) = self.playback_ring {
+                            ring.request_clear();
+                        }
+                        self.playback_ring = None;
+                    }
+                    self.state = st;
+                }
                 VoipEvent::ChannelUpdated(ch) => {
-                    self.channels
-                        .entry(ch.id)
-                        .and_modify(|existing| {
-                            if !ch.name.is_empty() {
-                                existing.name = ch.name.clone();
-                            }
-                            if ch.parent_id.is_some() {
-                                existing.parent_id = ch.parent_id;
-                            }
-                            if !ch.description.is_empty() {
-                                existing.description = ch.description.clone();
-                            }
-                        })
-                        .or_insert(ch);
+                    if self.channels.len() < MAX_MUMBLE_CHANNELS
+                        || self.channels.contains_key(&ch.id)
+                    {
+                        self.channels
+                            .entry(ch.id)
+                            .and_modify(|existing| {
+                                if !ch.name.is_empty() {
+                                    existing.name = ch.name.clone();
+                                }
+                                if ch.parent_id.is_some() {
+                                    existing.parent_id = ch.parent_id;
+                                }
+                                if !ch.description.is_empty() {
+                                    existing.description = ch.description.clone();
+                                }
+                            })
+                            .or_insert(ch);
+                    }
                 }
                 VoipEvent::ChannelRemoved(ch_id) => {
                     self.channels.remove(&ch_id);
@@ -1570,6 +1971,9 @@ impl VoipService {
                     mute,
                     deaf,
                 } => {
+                    if self.users.len() >= MAX_MUMBLE_USERS && !self.users.contains_key(&session) {
+                        continue;
+                    }
                     let entry = self.users.entry(session).or_insert_with(|| MumbleUser {
                         session,
                         name: name.clone().unwrap_or_else(|| format!("Pilot#{}", session)),
@@ -1642,7 +2046,13 @@ impl VoipService {
                         self.logs.pop_back();
                     }
                 }
+                VoipEvent::DevicesRefreshed(inputs, outputs) => {
+                    self.apply_audio_device_list(inputs, outputs);
+                }
             }
+        }
+        if !disconnected {
+            self.ev_rx = Some(rx);
         }
     }
 }
@@ -1652,27 +2062,35 @@ impl VoipService {
 // ============================================================================
 
 struct MumbleSessionState {
-    decoders: HashMap<u32, OpusDecoder>,
+    decoders: FxHashMap<u32, (OpusDecoder, Instant)>,
     current_out_rate: u32,
     mixer: PlaybackMixer,
     mix_scratch: Vec<f32>,
     decode_buf: Vec<f32>,
     channels: BTreeMap<u32, MumbleChannel>,
-    user_names: HashMap<u32, String>,
-    speaking_timers: HashMap<u32, Instant>,
+    user_names: FxHashMap<u32, String>,
+    speaking_timers: FxHashMap<u32, Instant>,
+    pb_scratch: Vec<(u32, u8, &'static [u8], u64)>,
     synced: bool,
     self_session: u32,
+    last_pong: Instant,
+    audio_init_error_reported: bool,
 }
 
 fn mumble_connect_and_auth(
     params: &VoipConnectParams,
+    password: &Zeroizing<String>,
+    tokens: &[Zeroizing<String>],
     ev_tx: &Sender<VoipEvent>,
+    repaint_cb: Option<&Arc<dyn Fn() + Send + Sync>>,
 ) -> Result<native_tls::TlsStream<std::net::TcpStream>, String> {
     let host = params.host.as_str();
-    let _ = ev_tx.send(VoipEvent::Log(format!(
-        "Connecting to Mumble {}:{}...",
-        host, params.port
-    )));
+    emit_voip_event(
+        ev_tx,
+        repaint_cb,
+        VoipEvent::Log(format!("Connecting to Mumble {}:{}...", host, params.port)),
+        false,
+    );
 
     let tcp = connect_tcp_with_timeout(host, params.port, TCP_CONNECT_TIMEOUT)?;
     tcp.set_nodelay(true).ok();
@@ -1709,20 +2127,24 @@ fn mumble_connect_and_auth(
     send_mumble_packet(&mut tls, MSG_VERSION, &ver_pb)?;
 
     // 2. Send Authenticate (advertising Opus support + optional ACL access tokens)
-    {
-        use zeroize::Zeroize;
-        let mut auth_pb =
-            encode_authenticate_payload(&params.username, &params.password, &params.tokens);
-        let res = send_mumble_packet(&mut tls, MSG_AUTHENTICATE, &auth_pb);
-        auth_pb.zeroize();
-        res?;
-    }
+    let auth_pb = encode_authenticate_payload_zeroizing(&params.username, password, tokens);
+    send_mumble_packet(&mut tls, MSG_AUTHENTICATE, &auth_pb)?;
 
-    let _ = ev_tx.send(VoipEvent::StateChanged(VoipConnectionState::Authenticating));
-    let _ = ev_tx.send(VoipEvent::Log(format!(
-        "Authenticating to {} as {} (awaiting ServerSync)...",
-        host, params.username
-    )));
+    emit_voip_event(
+        ev_tx,
+        repaint_cb,
+        VoipEvent::StateChanged(VoipConnectionState::Authenticating),
+        true,
+    );
+    emit_voip_event(
+        ev_tx,
+        repaint_cb,
+        VoipEvent::Log(format!(
+            "Authenticating to {} as {} (awaiting ServerSync)...",
+            host, params.username
+        )),
+        false,
+    );
     Ok(tls)
 }
 
@@ -1756,59 +2178,118 @@ fn mumble_handle_command(
     false
 }
 
+fn evict_idle_session_speakers(state: &mut MumbleSessionState, now: Instant) {
+    state
+        .decoders
+        .retain(|_, (_, last_used)| now.duration_since(*last_used) < SPEAKER_IDLE_EVICT);
+    state.mixer.evict_idle_speakers(SPEAKER_IDLE_EVICT);
+}
+
 fn mumble_handle_udp_tunnel(
     payload: &[u8],
     state: &mut MumbleSessionState,
     channels: &MumbleSessionChannels<'_>,
 ) {
-    let Some(pkt) = decode_mumble_opus_packet(payload) else {
+    let Some((session, _sequence, is_terminator, opus_payload)) =
+        decode_mumble_opus_packet_ref(payload)
+    else {
         return;
     };
-    if pkt.is_terminator && pkt.opus_payload.is_empty() {
-        if state.speaking_timers.remove(&pkt.session).is_some() {
-            let _ = channels.ev_tx.send(VoipEvent::UserSpeaking {
-                session: pkt.session,
-                speaking: false,
-            });
+    if is_terminator && opus_payload.is_empty() {
+        if state.speaking_timers.remove(&session).is_some() {
+            emit_voip_event(
+                channels.ev_tx,
+                channels.repaint_cb,
+                VoipEvent::UserSpeaking {
+                    session,
+                    speaking: false,
+                },
+                false,
+            );
         }
         return;
     }
 
-    let was_speaking = state.speaking_timers.contains_key(&pkt.session);
-    state.speaking_timers.insert(pkt.session, Instant::now());
-    if !was_speaking {
-        let _ = channels.ev_tx.send(VoipEvent::UserSpeaking {
-            session: pkt.session,
-            speaking: true,
-        });
+    let now = Instant::now();
+    let was_speaking = state.speaking_timers.contains_key(&session);
+    if !was_speaking && state.speaking_timers.len() >= MAX_CONCURRENT_SPEAKERS {
+        state
+            .speaking_timers
+            .retain(|_, ts| now.duration_since(*ts) <= SPEAKING_TIMEOUT);
+    }
+    if was_speaking || state.speaking_timers.len() < MAX_CONCURRENT_SPEAKERS {
+        state.speaking_timers.insert(session, now);
+        if !was_speaking {
+            emit_voip_event(
+                channels.ev_tx,
+                channels.repaint_cb,
+                VoipEvent::UserSpeaking {
+                    session,
+                    speaking: true,
+                },
+                false,
+            );
+        }
     }
 
-    if !channels.controls.self_deaf.load(Ordering::Relaxed) && !pkt.opus_payload.is_empty() {
-        let dec = state.decoders.entry(pkt.session).or_insert_with(|| {
-            OpusDecoder::new(OPUS_SAMPLE_RATE as i32, 1).expect("48 kHz mono OpusDecoder init")
-        });
-        if let Ok(decoded_n) = dec.decode(
-            &pkt.opus_payload,
-            OPUS_MAX_DECODE_SAMPLES,
-            &mut state.decode_buf,
-        ) && decoded_n > 0
+    if !channels.controls.self_deaf.load(Ordering::Relaxed) && !opus_payload.is_empty() {
+        if !state.decoders.contains_key(&session) && state.decoders.len() >= MAX_CONCURRENT_SPEAKERS
         {
-            state
-                .mixer
-                .push_speaker_pcm(pkt.session, &state.decode_buf[..decoded_n]);
-            if channels.playback_ring.len() < (state.current_out_rate as usize / 10) {
-                let chunk = ((state.current_out_rate as usize) / 50).clamp(256, 2048);
-                state.mixer.pull_mixed(chunk, 1.0, &mut state.mix_scratch);
-                channels.playback_ring.push_slice(&state.mix_scratch);
+            evict_idle_session_speakers(state, now);
+            if state.decoders.len() >= MAX_CONCURRENT_SPEAKERS
+                && let Some((&oldest_sess, _)) =
+                    state.decoders.iter().min_by_key(|(_, (_, ts))| *ts)
+            {
+                state.decoders.remove(&oldest_sess);
+            }
+        }
+        if let std::collections::hash_map::Entry::Vacant(entry) = state.decoders.entry(session) {
+            match OpusDecoder::new(OPUS_SAMPLE_RATE as i32, 1) {
+                Ok(dec) => {
+                    entry.insert((dec, now));
+                }
+                Err(e) => {
+                    if !state.audio_init_error_reported {
+                        state.audio_init_error_reported = true;
+                        emit_voip_event(
+                            channels.ev_tx,
+                            channels.repaint_cb,
+                            VoipEvent::AudioError(format!("Opus decoder init failed: {:?}", e)),
+                            false,
+                        );
+                    }
+                    return;
+                }
+            }
+        }
+        if let Some((dec, last_used)) = state.decoders.get_mut(&session) {
+            *last_used = now;
+            if let Ok(decoded_n) =
+                dec.decode(opus_payload, OPUS_MAX_DECODE_SAMPLES, &mut state.decode_buf)
+                && decoded_n > 0
+            {
+                state
+                    .mixer
+                    .push_speaker_pcm(session, &state.decode_buf[..decoded_n]);
+                if channels.playback_ring.len() < (state.current_out_rate as usize / 10) {
+                    let chunk = ((state.current_out_rate as usize) / 50).clamp(256, 2048);
+                    state.mixer.pull_mixed(chunk, 1.0, &mut state.mix_scratch);
+                    channels.playback_ring.push_slice(&state.mix_scratch);
+                }
             }
         }
     }
 
-    if pkt.is_terminator && state.speaking_timers.remove(&pkt.session).is_some() {
-        let _ = channels.ev_tx.send(VoipEvent::UserSpeaking {
-            session: pkt.session,
-            speaking: false,
-        });
+    if is_terminator && state.speaking_timers.remove(&session).is_some() {
+        emit_voip_event(
+            channels.ev_tx,
+            channels.repaint_cb,
+            VoipEvent::UserSpeaking {
+                session,
+                speaking: false,
+            },
+            false,
+        );
     }
 }
 
@@ -1818,15 +2299,22 @@ fn mumble_handle_control_packet(
     payload: &[u8],
     params: &VoipConnectParams,
     state: &mut MumbleSessionState,
-    ev_tx: &Sender<VoipEvent>,
+    channels: &MumbleSessionChannels<'_>,
 ) -> Result<(), String> {
-    let fields = pb_parse_fields(payload);
+    if msg_type == MSG_PING {
+        state.last_pong = Instant::now();
+        return Ok(());
+    }
+    // Keep pb_scratch empty across frames; borrow directly into a local Vec for payload lifetime.
+    let mut fields: Vec<(u32, u8, &[u8], u64)> =
+        Vec::with_capacity(state.pb_scratch.capacity().max(16));
+    pb_parse_fields_ref(payload, &mut fields);
     match msg_type {
         MSG_REJECT => {
             let reason = fields
                 .into_iter()
                 .find(|(f, _, _, _)| *f == 2)
-                .map(|(_, _, b, _)| String::from_utf8_lossy(&b).into_owned())
+                .map(|(_, _, b, _)| String::from_utf8_lossy(b).into_owned())
                 .unwrap_or_default();
             let msg = if reason.is_empty() {
                 "Server rejected authentication".to_string()
@@ -1841,19 +2329,35 @@ fn mumble_handle_control_packet(
             return Err(msg);
         }
         MSG_SERVER_SYNC => {
+            state.last_pong = Instant::now();
             for (f, _, _, v) in fields {
                 if f == 1 {
                     state.self_session = v as u32;
-                    let _ = ev_tx.send(VoipEvent::SelfSession(state.self_session));
+                    emit_voip_event(
+                        channels.ev_tx,
+                        channels.repaint_cb,
+                        VoipEvent::SelfSession(state.self_session),
+                        true,
+                    );
                 }
             }
             if !state.synced {
                 state.synced = true;
-                let _ = ev_tx.send(VoipEvent::StateChanged(VoipConnectionState::Connected));
-                let _ = ev_tx.send(VoipEvent::Log(format!(
-                    "Synced to {} as {} (48 kHz Pure-Rust Opus)",
-                    params.host, params.username
-                )));
+                emit_voip_event(
+                    channels.ev_tx,
+                    channels.repaint_cb,
+                    VoipEvent::StateChanged(VoipConnectionState::Connected),
+                    true,
+                );
+                emit_voip_event(
+                    channels.ev_tx,
+                    channels.repaint_cb,
+                    VoipEvent::Log(format!(
+                        "Synced to {} as {} (48 kHz Pure-Rust Opus)",
+                        params.host, params.username
+                    )),
+                    false,
+                );
             }
             if !params.auto_channel.trim().is_empty()
                 && let Some(target_id) = resolve_channel_path(&state.channels, &params.auto_channel)
@@ -1862,10 +2366,15 @@ fn mumble_handle_control_packet(
                 pb_write_field_varint(&mut pb, 1, state.self_session as u64);
                 pb_write_field_varint(&mut pb, 5, target_id as u64);
                 let _ = send_mumble_packet(tls, MSG_USER_STATE, &pb);
-                let _ = ev_tx.send(VoipEvent::Log(format!(
-                    "Auto-joined channel '{}'",
-                    params.auto_channel.trim()
-                )));
+                emit_voip_event(
+                    channels.ev_tx,
+                    channels.repaint_cb,
+                    VoipEvent::Log(format!(
+                        "Auto-joined channel '{}'",
+                        params.auto_channel.trim()
+                    )),
+                    false,
+                );
             }
         }
         MSG_CHANNEL_STATE => {
@@ -1877,40 +2386,52 @@ fn mumble_handle_control_packet(
                 match f {
                     1 => id = v as u32,
                     2 => parent = Some(v as u32),
-                    3 => name = String::from_utf8_lossy(&b).into_owned(),
-                    6 => description = String::from_utf8_lossy(&b).into_owned(),
+                    3 => name = String::from_utf8_lossy(b).into_owned(),
+                    6 => description = String::from_utf8_lossy(b).into_owned(),
                     _ => {}
                 }
             }
-            let ch = MumbleChannel {
-                id,
-                parent_id: parent,
-                name,
-                description,
-            };
-            state
-                .channels
-                .entry(ch.id)
-                .and_modify(|e| {
-                    if !ch.name.is_empty() {
-                        e.name = ch.name.clone();
-                    }
-                    if ch.parent_id.is_some() {
-                        e.parent_id = ch.parent_id;
-                    }
-                    if !ch.description.is_empty() {
-                        e.description = ch.description.clone();
-                    }
-                })
-                .or_insert_with(|| ch.clone());
-            let _ = ev_tx.send(VoipEvent::ChannelUpdated(ch));
+            if state.channels.len() < MAX_MUMBLE_CHANNELS || state.channels.contains_key(&id) {
+                let ch = MumbleChannel {
+                    id,
+                    parent_id: parent,
+                    name,
+                    description,
+                };
+                state
+                    .channels
+                    .entry(ch.id)
+                    .and_modify(|e| {
+                        if !ch.name.is_empty() {
+                            e.name = ch.name.clone();
+                        }
+                        if ch.parent_id.is_some() {
+                            e.parent_id = ch.parent_id;
+                        }
+                        if !ch.description.is_empty() {
+                            e.description = ch.description.clone();
+                        }
+                    })
+                    .or_insert_with(|| ch.clone());
+                emit_voip_event(
+                    channels.ev_tx,
+                    channels.repaint_cb,
+                    VoipEvent::ChannelUpdated(ch),
+                    true,
+                );
+            }
         }
         MSG_CHANNEL_REMOVE => {
             for (f, _, _, v) in fields {
                 if f == 1 {
                     let cid = v as u32;
                     state.channels.remove(&cid);
-                    let _ = ev_tx.send(VoipEvent::ChannelRemoved(cid));
+                    emit_voip_event(
+                        channels.ev_tx,
+                        channels.repaint_cb,
+                        VoipEvent::ChannelRemoved(cid),
+                        true,
+                    );
                 }
             }
         }
@@ -1925,7 +2446,7 @@ fn mumble_handle_control_packet(
             for (f, _, b, v) in fields {
                 match f {
                     1 => session = v as u32,
-                    3 => name = Some(String::from_utf8_lossy(&b).into_owned()),
+                    3 => name = Some(String::from_utf8_lossy(b).into_owned()),
                     5 => channel_id = Some(v as u32),
                     6 => mute = Some(v != 0),
                     7 => deaf = Some(v != 0),
@@ -1936,18 +2457,25 @@ fn mumble_handle_control_packet(
             }
             if let Some(ref n) = name
                 && !n.is_empty()
+                && (state.user_names.len() < MAX_MUMBLE_USERS
+                    || state.user_names.contains_key(&session))
             {
                 state.user_names.insert(session, n.clone());
             }
-            let _ = ev_tx.send(VoipEvent::UserPatched {
-                session,
-                name,
-                channel_id,
-                self_mute,
-                self_deaf,
-                mute,
-                deaf,
-            });
+            emit_voip_event(
+                channels.ev_tx,
+                channels.repaint_cb,
+                VoipEvent::UserPatched {
+                    session,
+                    name,
+                    channel_id,
+                    self_mute,
+                    self_deaf,
+                    mute,
+                    deaf,
+                },
+                true,
+            );
         }
         MSG_USER_REMOVE => {
             for (f, _, _, v) in fields {
@@ -1957,7 +2485,12 @@ fn mumble_handle_control_packet(
                     state.decoders.remove(&sess);
                     state.speaking_timers.remove(&sess);
                     state.mixer.remove_speaker(sess);
-                    let _ = ev_tx.send(VoipEvent::UserRemoved(sess));
+                    emit_voip_event(
+                        channels.ev_tx,
+                        channels.repaint_cb,
+                        VoipEvent::UserRemoved(sess),
+                        true,
+                    );
                 }
             }
         }
@@ -1967,7 +2500,7 @@ fn mumble_handle_control_packet(
             for (f, _, b, v) in fields {
                 match f {
                     1 => actor = v as u32,
-                    5 => msg = String::from_utf8_lossy(&b).into_owned(),
+                    5 => msg = String::from_utf8_lossy(b).into_owned(),
                     _ => {}
                 }
             }
@@ -1976,12 +2509,17 @@ fn mumble_handle_control_packet(
                 .get(&actor)
                 .cloned()
                 .unwrap_or_else(|| format!("Pilot#{}", actor));
-            let _ = ev_tx.send(VoipEvent::TextReceived(MumbleTextMsg {
-                timestamp: Utc::now().format("%H:%M:%S").to_string(),
-                sender,
-                body: msg,
-                is_self: actor == state.self_session,
-            }));
+            emit_voip_event(
+                channels.ev_tx,
+                channels.repaint_cb,
+                VoipEvent::TextReceived(MumbleTextMsg {
+                    timestamp: Utc::now().format("%H:%M:%S").to_string(),
+                    sender,
+                    body: msg,
+                    is_self: actor == state.self_session,
+                }),
+                false,
+            );
         }
         _ => {}
     }
@@ -1990,9 +2528,24 @@ fn mumble_handle_control_packet(
 
 fn run_mumble_session(
     params: &VoipConnectParams,
+    password: &mut Zeroizing<String>,
+    tokens: &mut Vec<Zeroizing<String>>,
     channels: &MumbleSessionChannels<'_>,
 ) -> Result<(), String> {
-    let mut tls = mumble_connect_and_auth(params, channels.ev_tx)?;
+    let tls_res = mumble_connect_and_auth(
+        params,
+        password,
+        tokens,
+        channels.ev_tx,
+        channels.repaint_cb,
+    );
+    // Wipe credentials immediately after mumble_connect_and_auth completes (not kept for session).
+    password.zeroize();
+    for tok in tokens.iter_mut() {
+        tok.zeroize();
+    }
+    tokens.clear();
+    let mut tls = tls_res?;
 
     let mut opus_encoder = OpusEncoder::new(OPUS_SAMPLE_RATE as i32, 1, Application::Voip)
         .map_err(|e| format!("Opus encoder init failed: {:?}", e))?;
@@ -2004,18 +2557,22 @@ fn run_mumble_session(
         .load(Ordering::Acquire)
         .max(8_000);
     let mut state = MumbleSessionState {
-        decoders: HashMap::new(),
+        decoders: FxHashMap::default(),
         current_out_rate,
         mixer: PlaybackMixer::new(current_out_rate),
         mix_scratch: Vec::with_capacity(2048),
         decode_buf: vec![0.0f32; OPUS_MAX_DECODE_SAMPLES],
         channels: BTreeMap::new(),
-        user_names: HashMap::new(),
-        speaking_timers: HashMap::new(),
+        user_names: FxHashMap::default(),
+        speaking_timers: FxHashMap::default(),
+        pb_scratch: Vec::new(),
         synced: false,
         self_session: 0,
+        last_pong: Instant::now(),
+        audio_init_error_reported: false,
     };
     let mut encode_buf = [0u8; 1500];
+    let mut outbound_pkt_buf = Vec::with_capacity(1532);
     let mut tx_sequence: u64 = 0;
     let mut frame_reader = MumbleFrameReader::new();
 
@@ -2024,36 +2581,58 @@ fn run_mumble_session(
         .set_read_timeout(Some(Duration::from_millis(10)))
         .ok();
     let mut last_ping = Instant::now();
+    let mut last_idle_evict = Instant::now();
     let auth_started = Instant::now();
 
     loop {
         if !state.synced && auth_started.elapsed() > HANDSHAKE_TIMEOUT {
             return Err("Mumble authentication timed out waiting for ServerSync (30s)".to_string());
         }
+        if state.synced && state.last_pong.elapsed() > PING_LIVENESS_TIMEOUT {
+            return Err("Mumble server ping timeout (connection lost)".to_string());
+        }
         if last_ping.elapsed() >= Duration::from_secs(15) {
             last_ping = Instant::now();
             let mut ping_pb = Vec::new();
             pb_write_field_varint(&mut ping_pb, 1, Utc::now().timestamp() as u64);
-            let _ = send_mumble_packet(&mut tls, MSG_PING, &ping_pb);
+            if let Err(e) = send_mumble_packet(&mut tls, MSG_PING, &ping_pb) {
+                return Err(format!("Mumble ping write failed: {}", e));
+            }
+        }
+        if last_idle_evict.elapsed() >= Duration::from_secs(15) {
+            last_idle_evict = Instant::now();
+            evict_idle_session_speakers(&mut state, last_idle_evict);
         }
 
+        let now = Instant::now();
         let expired: Vec<u32> = state
             .speaking_timers
             .iter()
-            .filter(|(_, ts)| ts.elapsed() > SPEAKING_TIMEOUT)
+            .filter(|(_, ts)| now.duration_since(**ts) > SPEAKING_TIMEOUT)
             .map(|(&s, _)| s)
             .collect();
         for sess in expired {
             state.speaking_timers.remove(&sess);
-            let _ = channels.ev_tx.send(VoipEvent::UserSpeaking {
-                session: sess,
-                speaking: false,
-            });
+            emit_voip_event(
+                channels.ev_tx,
+                channels.repaint_cb,
+                VoipEvent::UserSpeaking {
+                    session: sess,
+                    speaking: false,
+                },
+                false,
+            );
         }
 
-        while let Ok(cmd) = channels.cmd_rx.try_recv() {
-            if mumble_handle_command(&mut tls, cmd, state.self_session) {
-                return Ok(());
+        loop {
+            match channels.cmd_rx.try_recv() {
+                Ok(cmd) => {
+                    if mumble_handle_command(&mut tls, cmd, state.self_session) {
+                        return Ok(());
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return Ok(()),
             }
         }
 
@@ -2063,21 +2642,24 @@ fn run_mumble_session(
                     if let Ok(encoded_len) =
                         opus_encoder.encode(&pcm, OPUS_FRAME_SAMPLES, &mut encode_buf)
                     {
-                        let pkt = encode_mumble_opus_packet(
+                        encode_mumble_opus_packet_into(
+                            &mut outbound_pkt_buf,
                             tx_sequence,
                             &encode_buf[..encoded_len],
                             false,
                         );
                         tx_sequence = tx_sequence.wrapping_add(2);
-                        if let Err(e) = send_mumble_packet(&mut tls, MSG_UDP_TUNNEL, &pkt) {
+                        if let Err(e) =
+                            send_mumble_packet(&mut tls, MSG_UDP_TUNNEL, &outbound_pkt_buf)
+                        {
                             return Err(format!("Voice send failed: {}", e));
                         }
                     }
                 }
                 OutboundAudioMsg::Terminator => {
-                    let pkt = encode_mumble_opus_packet(tx_sequence, &[], true);
+                    encode_mumble_opus_packet_into(&mut outbound_pkt_buf, tx_sequence, &[], true);
                     tx_sequence = tx_sequence.wrapping_add(2);
-                    let _ = send_mumble_packet(&mut tls, MSG_UDP_TUNNEL, &pkt);
+                    let _ = send_mumble_packet(&mut tls, MSG_UDP_TUNNEL, &outbound_pkt_buf);
                 }
             }
         }
@@ -2100,17 +2682,12 @@ fn run_mumble_session(
             channels.playback_ring.push_slice(&state.mix_scratch);
         }
 
-        if let Some((msg_type, payload)) = frame_reader.poll_frame(&mut tls)? {
+        if let Some((msg_type, payload)) = frame_reader.poll_frame_ref(&mut tls)? {
             if msg_type == MSG_UDP_TUNNEL {
-                mumble_handle_udp_tunnel(&payload, &mut state, channels);
+                mumble_handle_udp_tunnel(payload, &mut state, channels);
             } else {
                 mumble_handle_control_packet(
-                    &mut tls,
-                    msg_type,
-                    &payload,
-                    params,
-                    &mut state,
-                    channels.ev_tx,
+                    &mut tls, msg_type, payload, params, &mut state, channels,
                 )?;
             }
         }

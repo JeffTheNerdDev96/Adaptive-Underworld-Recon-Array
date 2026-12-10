@@ -7,6 +7,59 @@ This edition is in active development as **`v1.0.0-beta`** for launch alongside 
 
 ## [v1.0.0-beta] — In Development
 
+### 2026-12-10
+
+#### Changed
+
+- **Compile-Time Binary SDE Compiler & Dependency Trim (`build.rs`, `Cargo.toml`, `src/core/fast_hash.rs`, `src/main.rs`, `src/core/version.rs`, `src/core/paths.rs`, `src/core/config.rs`):**
+  - Added `build.rs` to compile embedded SDE and icon assets at build time into `OUT_DIR` (`eve_map.bin`, `eve_dogma.bin`, `ships.bin`, `modules.bin`, `module_descriptions.bin`, and pre-decoded 64×64 RGBA `app_icon_64.rgba`) while keeping all 7 `data/*.json` files 100% intact.
+  - Dropped `egui_extras` and runtime `image` dependencies, trimmed `eframe` and `regex` feature sets, and added zero-dependency `FxHasher`/`FxBuildHasher`/`FxHashMap`/`FxHashSet` in `src/core/fast_hash.rs`.
+  - Bound `APP_VERSION` (`src/core/version.rs`) to `env!("CARGO_PKG_VERSION")`, avoided eager `logs/` directory creation on read-only path lookups (`src/core/paths.rs`), and added per-field serde defaults on `AppConfig` so `detect_eve_logs_dir()` runs only when `eve_logs_dir` is missing or empty.
+- **Split Lazy SDE Datasets & Cold-Boot Memory Reduction (`src/core/eve_data.rs`, `src/ui/app.rs`, `src/ui/tabs/`):**
+  - Split `EVE_DATA` into independent lazy `OnceLock` datasets (`ships_data`, `modules_data`, `module_descriptions`, `market_data`, `pi_data`, `wormhole_data`), removed `map_raw` duplication, eliminated `serde_json::Value` in `MarketDataset`/`WormholeDataset` (`f64` prices and compact `WhClass`), cached sorted ore/PI slices (`all_ore_names_sorted_slice`, `list_pi_commodities_slice`), and added stack `[u8; 128]` ASCII lowercasing for lookups.
+  - Made `CompositionTabState`, `WormholeTabState`, `UtilitiesTabState`, `FittingTabState`, and `MapTabState` (via `pending_focus`) lazy on cold boot so the default Intel tab skips unused SDE and subgraph construction.
+- **Dense CSR Stargate Map (`src/subsystems/map.rs`):**
+  - Replaced JSON + per-system `Vec<i64>` adjacency maps with binary `eve_map.bin` loading into `CompactSystem` and flat CSR arrays (`adj_offsets`, `adj_neighbors`) with interned region names.
+  - Added `O(log N)` binary-search prefix matching (`search_systems`), one-shot single-source BFS (`hop_distances_from` + `system_index`), dense `Vec`-indexed Dijkstra (`find_route`/`find_route_with_bridges`), and viewport-culled flat `f32` Fruchterman-Reingold layout (`build_subgraph_with_route`) with node caps and early displacement termination.
+- **Compact Dogma Arena & Fitting Engine (`src/subsystems/dogma_engine.rs`, `src/subsystems/fitting.rs`):**
+  - Replaced per-type `HashMap`s and heap modifier strings with `eve_dogma.bin` flat sorted `attr_arena`/`effect_arena` slices, 1-byte `DogmaFunc`/`DogmaDomain` enums, and category-aware `resolve_type`.
+  - Eliminated per-fit 513-skill `HashMap`/`Vec` cloning via `EngineData`/`EngineEvalState` runtime separation and sparse overrides, added single-pass Wormhole weather capacitor simulation, enforced exact SDE module validation (removing substring fallback), and capped `parse_eft` at 2,000 lines and 10,000 drones.
+- **Streaming, Log Tailing & Subsystem Parser Fast Paths (`src/core/input_safety.rs`, `src/core/xml_parser.rs`, `src/subsystems/`):**
+  - Rewrote `IncrementalLogDecoder::feed()` for single-pass `char::decode_utf16` decoding and single-drain line extraction, added stack `[u8; 64]` numeric parsers, and added `is_safe_log_file_under_canonical()` to cache canonicalized log roots.
+  - Added zero-alloc SIMD `contains_forbidden_dtd()`, single-drain `extract_next_stanza()` / batch `extract_all_stanzas()`, and `Cow` `unescape_xml` in `src/core/xml_parser.rs`.
+  - Added stat-before-open (`symlink_metadata`) tailing with shared `Gamelogs/` directory scanning and a reusable 128 KiB scratch buffer in `intel.rs` and `combat.rs`, plus cheap ASCII prefix guards in `parse_location_line` and `parse_combat_line`.
+  - Removed `O(N²)` per-volley `metrics()` calls from `CombatService::ingest_event()` in favor of an incremental 10s sliding DPS window and dirty-cached `metrics()` / `mining_ledger_summary()`.
+  - Added `[u8; 128]` stack n-gram buffers in `intel.rs`, `dscan.rs`, and `fleet_comp.rs`, `2 MiB` input caps across parsers, borrowed `weather_effects()` in `wormhole.rs`, and zero-copy/reused voice and XMPP buffers (`MumbleFrameReader`, `Utf8StreamDecoder`, single-pass `xml_escape`, combined `classify_and_parse_ping`) in `voip_mumble.rs` and `xmpp_chat.rs`.
+- **Reactive UI Shell, Virtualization & Tab Caches (`src/ui/app.rs`, `src/ui/theme.rs`, `src/ui/tabs/`):**
+  - Updated the background log worker to block on `cmd_rx.recv()` when both Intel and Combat monitoring are idle, switched workers/comms to bounded channels with reactive `ctx.request_repaint()`, added a 50 Hz background PTT polling thread active only while connected in PTT mode, scheduled one-shot toast expiration repaints, offloaded `rfd` file dialogs off the UI thread, and implemented clean `WM_CLOSE` teardown (`on_exit` + `alerts::shutdown()`).
+  - Added proportional fallback for `orbitron_family()` and zero-alloc `impl Into<WidgetText>` button helpers in `src/ui/theme.rs`.
+  - Virtualized long lists/tables across tabs with `ScrollArea::show_rows`, added revision/dirty-keyed per-tab caches, eliminated per-frame `subgraph.clone()` and added viewport culling in `map_tab.rs`, deferred module descriptions to lazy hover tooltips in `fitting_tab.rs`, and switched `voip_tab.rs` chat rendering to single `LayoutJob`s.
+
+#### Fixed
+
+- **Win32 Clipboard, Alerts, Config & Diagnostics (`src/core/alerts.rs`, `src/core/config.rs`, `src/core/error_handler.rs`, `src/core/events.rs`):**
+  - Bounded `read_system_clipboard_text()` UTF-16 reads with `GlobalSize` and RAII `OpenClipboard`/`GlobalLock` guards, made `encode_wide_fixed()` UTF-16 surrogate-safe, consolidated alert chimes and tray notifications onto a single bounded worker with `NIM_DELETE` teardown in `alerts::shutdown()`, and capped `AlertManager::last_fired` at 512 entries.
+  - Made `AppConfig::save()` atomic (`.tmp` write + flush + rename), logged non-`NotFound` config load errors, and added `AppConfig::sanitize()` to clamp out-of-range and `NaN`/`Inf` settings.
+  - Fixed `error_handler.rs` panic-hook deadlock via `try_lock()`, guarded `install_panic_hook()` with `Once`, fixed `crash.log.1` rotation naming, expanded `RE_SECRET` redaction for quoted secrets and Bearer tokens, and removed `Clone` from `EventBus` over `crossbeam_channel::bounded(1024)`.
+- **Mumble VOIP & XMPP Comms (`src/subsystems/voip_mumble.rs`, `src/ui/tabs/voip_tab.rs`, `src/subsystems/xmpp_chat.rs`, `src/ui/tabs/xmpp_tab.rs`):**
+  - Eliminated `mumble_varint_decode` `0xF8` recursion stack overflow (iterative `negate` flag), `pb_parse_fields` `pos + len` integer overflow (`saturating_sub`), `LinearResampler` negative `idx + 1` / `< 8000 Hz` / `NaN` hazards, and `OpusDecoder::new` panic paths; wrapped Mumble/XMPP passwords, tokens, and SASL payloads in `Zeroizing`.
+  - Fixed `SpscAudioRing` concurrent pop races in `restart_audio_streams` by dropping old streams before respawn, dropped audio streams on session error/`Drop`, handled `TryRecvError::Disconnected` across VOIP/XMPP workers, guarded `voip_tab.rs` channel trees against multi-node parent cycles, and moved VOIP slider `config.save()` to `.drag_stopped()` / `.lost_focus()`.
+  - Fixed `xmpp_tab.rs` >500-message Clear-View and unread counter breakage using monotonic `total_messages_received` sequence tracking and DM stream isolation; fixed `xmpp_chat.rs` shared handshake buffer discarding pipelined bytes, cleared `ev_rx = None` on `disconnect()`, implemented `Drop`, enforced UTF-8 char-boundary slicing, reset reconnect backoff, rejoined rooms on reconnect, and unified `default_nick` handling.
+- **Dogma, Fitting, XML & Log Decoder (`src/subsystems/dogma_engine.rs`, `src/subsystems/fitting.rs`, `src/core/xml_parser.rs`, `src/core/input_safety.rs`, `src/ui/app.rs`):**
+  - Fixed `evaluate_drone_offense` infinite-hang on `x999999999` drones (`else { break; }` + clamp) and drone active-flag index alignment; replaced `partial_cmp` with `f64::total_cmp` and guarded `simulate_capacitor` against `NaN` and non-positive periods.
+  - Fixed case-insensitive `/Offline` EFT stripping, exact SDE validation in `validate_module_addition`, WH small-weapon base hull class checks, `NaN` EHP/progress-bar guards, and `AppEvent::FittingCalculated` header hull overwrite (`app.rs`).
+  - Enforced `xml_parser.rs` 256 KiB incomplete-stanza cap on unterminated `<?`/`<!--`/`<stream:stream` chunks, verified closing-tag names, discarded stray depth-0 closing tags, and rejected unclosed attributes and multi-root payloads.
+  - Fixed `IncrementalLogDecoder` >64 KiB burst line loss by extracting `\n` lines before capping the remaining tail, fixed European `"1.234,56"` float parsing, and rejected negative numbers in `parse_u64_safe`.
+- **Intel, Map, Combat, Wormhole, D-Scan, Fleet Comp & Utilities (`src/subsystems/`, `src/core/eve_data.rs`, `src/ui/theme.rs`):**
+  - Fixed `intel.rs` 4s idle `Local_*.txt` re-open storm (`local_scanned` tracking + `tailed_files` check prior to header reads), 8 KiB mid-line `"Manual"` ghost reports, stale `hops_from_pilot` on same-batch jumps, `rebuild_system_aggregate` dropping earlier ship classes/flags, and empty keyword wildcards.
+  - Fixed `i64::MIN.abs()` panics (`unsigned_abs()`) in `map.rs` and `intel.rs`, `0.45` Highsec `f64` security boundary rounding in `map.rs`, `remaining_hours` underflow and `set_home_system` grandparent topology breakage in `wormhole.rs`, `MassState::Verge` transition (`>= 1.10`) and `sanitize_after_load()`, and `saturating_add` totals across `combat.rs`, `dscan.rs`, and `fleet_comp.rs`.
+  - Fixed `combat.rs` `amount == 0` volleys, `"jam"` word-boundary false positives, unbounded `active_ewar_map`, out-of-order `ref_ts`, and CSV formula injection; fixed `dscan.rs` Col 1 distance/tactical hijack, `fleet_comp.rs` `0 vs N` ratio and Col 1 Wreck match, `utilities.rs` compressed ore `100×` double-multiplication, `"0m 60s"` survey rounding, exact killmail `Auto` lookup, `walk_pi` depth limit (`<= 16`), `eve_data.rs` deterministic fallback & `" i"` token volume check, and `theme::format_isk` non-finite guards.
+
+#### Added
+
+- **Regression Test Suite (`tools/test-debug/tests/regression_tests.rs`):**
+  - Added `tools/test-debug/tests/regression_tests.rs` with 42 targeted regression tests (`B01`–`B29`, `T30`–`T42`) covering all fixed P0/P1/P2 defects and boundary/fuzz cases while keeping all 135 existing tests intact (**177 total tests passing**).
+
 ### 2026-12-09
 
 #### Changed
