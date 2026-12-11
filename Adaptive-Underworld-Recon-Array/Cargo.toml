@@ -2,6 +2,7 @@
 name = "aura-rust"
 version = "1.0.0-beta"
 edition = "2024"
+rust-version = "1.100.1"
 authors = ["JeffTheNerdDev96"]
 description = "Adaptive Underworld Recon Array (A.U.R.A.) — your all-in-one EVE Online tool. Standard edition: the base offline-first tactical companion with zero ESI calls and no AI enhancements or local models."
 license = "AGPL-3.0-or-later"
@@ -42,6 +43,9 @@ undocumented_unsafe_blocks = "deny"
 too_many_arguments = "warn"
 too_many_lines = "warn"
 cognitive_complexity = "warn"
+
+[lints.cargo]
+unused_dependencies = "warn"
 
 [profile.release]
 opt-level = 3

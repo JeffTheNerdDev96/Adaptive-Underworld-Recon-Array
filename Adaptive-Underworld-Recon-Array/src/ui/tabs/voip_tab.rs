@@ -15,6 +15,7 @@
 use crate::core::alerts::{PTT_KEY_OPTIONS, is_global_ptt_key_pressed};
 use crate::core::config::{AppConfig, VoipTxMode};
 use crate::core::fast_hash::{FxHashMap, FxHashSet};
+use crate::core::links::{TeamspeakScheme, build_teamspeak_url};
 use crate::subsystems::voip_mumble::{
     MumbleChannel, MumbleTextMsg, MumbleUser, VoipConnectionState, VoipService,
 };
@@ -63,6 +64,11 @@ pub struct VoipTabState {
     pub auto_channel: String,
     pub allow_self_signed: bool,
     pub chat_input: String,
+    pub show_teamspeak_dialog: bool,
+    pub teamspeak_scheme: TeamspeakScheme,
+    pub teamspeak_host: String,
+    pub teamspeak_port: u16,
+    pub teamspeak_channel: String,
     devices_requested: bool,
     config_dirty_since: Option<Instant>,
     cached_tree_rev: Option<u64>,
@@ -85,6 +91,11 @@ impl Default for VoipTabState {
             auto_channel: String::new(),
             allow_self_signed: false,
             chat_input: String::new(),
+            show_teamspeak_dialog: false,
+            teamspeak_scheme: TeamspeakScheme::Ts3,
+            teamspeak_host: String::new(),
+            teamspeak_port: 9987,
+            teamspeak_channel: String::new(),
             devices_requested: false,
             config_dirty_since: None,
             cached_tree_rev: None,
@@ -370,9 +381,11 @@ fn safe_meter_level(v: f32) -> f32 {
 /// Renders the right-aligned VOIP connection status pill.
 fn show_connection_status_pill(ui: &mut egui::Ui, state: &VoipConnectionState) {
     let (txt, fg, bg) = match state {
-        VoipConnectionState::Disconnected => {
-            ("● Offline".to_string(), theme::BONE_MUTED, theme::VOID_PANEL)
-        }
+        VoipConnectionState::Disconnected => (
+            "● Offline".to_string(),
+            theme::BONE_MUTED,
+            theme::VOID_PANEL,
+        ),
         VoipConnectionState::Connecting => (
             "● Connecting...".to_string(),
             theme::HUD_AMBER,
@@ -431,11 +444,7 @@ fn show_session_credentials_row(ui: &mut egui::Ui, state: &mut VoipTabState) {
 }
 
 /// Renders the auto-join channel input, TLS self-signed toggle, and Connect/Disconnect buttons.
-fn show_session_actions_row(
-    ui: &mut egui::Ui,
-    state: &mut VoipTabState,
-    voip: &mut VoipService,
-) {
+fn show_session_actions_row(ui: &mut egui::Ui, state: &mut VoipTabState, voip: &mut VoipService) {
     ui.horizontal(|ui| {
         ui.label(RichText::new("Channel:").small());
         let ch_w = (ui.available_width() - 330.0).max(160.0);
@@ -477,6 +486,26 @@ fn show_session_actions_row(
     });
 }
 
+/// Renders the shortcut row for opening a TeamSpeak join link.
+fn show_teamspeak_shortcut_row(ui: &mut egui::Ui, state: &mut VoipTabState) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Prefer TeamSpeak?")
+                .small()
+                .color(theme::BONE_MUTED),
+        );
+        if ui
+            .add(theme::slate_button("Open in TeamSpeak..."))
+            .on_hover_text(
+                "Build a TeamSpeak join link and open it with your installed TeamSpeak client.",
+            )
+            .clicked()
+        {
+            state.show_teamspeak_dialog = true;
+        }
+    });
+}
+
 /// Renders the top Mumble session header card with connection status and credentials.
 fn show_session_header(ui: &mut egui::Ui, state: &mut VoipTabState, voip: &mut VoipService) {
     theme::card_frame().show(ui, |ui| {
@@ -494,6 +523,7 @@ fn show_session_header(ui: &mut egui::Ui, state: &mut VoipTabState, voip: &mut V
 
         show_session_credentials_row(ui, state);
         show_session_actions_row(ui, state, voip);
+        show_teamspeak_shortcut_row(ui, state);
 
         if let Some(ref audio_err) = voip.last_audio_error {
             ui.label(
@@ -567,11 +597,7 @@ fn show_channel_tree_row(
 }
 
 /// Renders the scrollable channel and pilot hierarchy well and dispatches channel joins.
-fn show_channel_tree_well(
-    ui: &mut egui::Ui,
-    state: &mut VoipTabState,
-    voip: &mut VoipService,
-) {
+fn show_channel_tree_well(ui: &mut egui::Ui, state: &mut VoipTabState, voip: &mut VoipService) {
     state.ensure_tree_cached(voip);
 
     let tree_h = (ui.available_height() - 160.0).max(120.0);
@@ -628,9 +654,8 @@ fn show_tx_mode_secondary_control(
             });
     } else if config.voip_tx_mode == VoipTxMode::Vad {
         ui.label(RichText::new("VAD:").color(theme::BONE_MUTED).small());
-        let vad_resp = ui.add(
-            egui::Slider::new(&mut config.voip_vad_threshold, 0.005..=0.25).fixed_decimals(3),
-        );
+        let vad_resp = ui
+            .add(egui::Slider::new(&mut config.voip_vad_threshold, 0.005..=0.25).fixed_decimals(3));
         if vad_resp.changed() {
             voip.set_tx_mode(config.voip_tx_mode, config.voip_vad_threshold);
             state.config_dirty_since = Some(Instant::now());
@@ -737,7 +762,11 @@ fn show_ptt_and_mute_row(ui: &mut egui::Ui, voip: &mut VoipService, config: &App
         if ui
             .selectable_label(
                 voip.self_deaf,
-                if voip.self_deaf { "🔕 Deaf" } else { "Deafen" },
+                if voip.self_deaf {
+                    "🔕 Deaf"
+                } else {
+                    "Deafen"
+                },
             )
             .clicked()
         {
@@ -1010,6 +1039,124 @@ fn show_channel_chat(ui: &mut egui::Ui, state: &mut VoipTabState, voip: &mut Voi
     });
 }
 
+/// Renders the TeamSpeak join-link dialog.
+fn show_teamspeak_dialog(ctx: &egui::Context, state: &mut VoipTabState) {
+    if !state.show_teamspeak_dialog {
+        return;
+    }
+    let mut open = true;
+    egui::Window::new("Open in TeamSpeak")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .show(ctx, |ui| {
+            ui.set_max_width(380.0);
+            show_teamspeak_form(ui, state);
+            show_teamspeak_actions(ui, ctx, state);
+        });
+    state.show_teamspeak_dialog = open && state.show_teamspeak_dialog;
+}
+
+/// Renders the TeamSpeak client, host, port, and channel inputs.
+fn show_teamspeak_form(ui: &mut egui::Ui, state: &mut VoipTabState) {
+    ui.label(
+        RichText::new(
+            "Build a join link and hand it to the TeamSpeak client installed on this system.",
+        )
+        .small()
+        .color(theme::BONE_MUTED),
+    );
+    ui.add_space(6.0);
+    egui::Grid::new("teamspeak_link_grid")
+        .num_columns(2)
+        .spacing([8.0, 6.0])
+        .show(ui, |ui| {
+            ui.label("Client:");
+            egui::ComboBox::from_id_salt("teamspeak_scheme")
+                .selected_text(state.teamspeak_scheme.label())
+                .width(230.0)
+                .show_ui(ui, |ui| {
+                    for scheme in TeamspeakScheme::ALL {
+                        ui.selectable_value(&mut state.teamspeak_scheme, scheme, scheme.label());
+                    }
+                });
+            ui.end_row();
+
+            ui.label("Host:");
+            ui.add(
+                egui::TextEdit::singleline(&mut state.teamspeak_host)
+                    .desired_width(260.0)
+                    .hint_text("ts.example.com"),
+            );
+            ui.end_row();
+
+            ui.label("Port:");
+            ui.add(egui::DragValue::new(&mut state.teamspeak_port).range(1..=65535));
+            ui.end_row();
+
+            ui.label("Channel:");
+            ui.add(
+                egui::TextEdit::singleline(&mut state.teamspeak_channel)
+                    .desired_width(260.0)
+                    .hint_text("Optional name or numeric ID"),
+            );
+            ui.end_row();
+        });
+}
+
+/// Renders the live link preview, action buttons, and credential note.
+fn show_teamspeak_actions(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut VoipTabState) {
+    ui.add_space(6.0);
+    let link = build_teamspeak_url(
+        state.teamspeak_scheme,
+        &state.teamspeak_host,
+        state.teamspeak_port,
+        &state.teamspeak_channel,
+    );
+    match &link {
+        Ok(url) => {
+            ui.label(
+                RichText::new(url)
+                    .monospace()
+                    .small()
+                    .color(theme::BONE_MUTED),
+            );
+        }
+        Err(err) => {
+            ui.label(RichText::new(*err).small().color(theme::CARTEL_ALERT));
+        }
+    }
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(link.is_ok(), theme::crimson_button("Open TeamSpeak"))
+            .clicked()
+            && let Ok(url) = &link
+        {
+            ctx.open_url(egui::OpenUrl::new_tab(url));
+            state.show_teamspeak_dialog = false;
+        }
+        if ui
+            .add_enabled(link.is_ok(), theme::slate_button("Copy Link"))
+            .clicked()
+            && let Ok(url) = &link
+        {
+            ctx.copy_text(url.clone());
+        }
+        if ui.add(theme::slate_button("Cancel")).clicked() {
+            state.show_teamspeak_dialog = false;
+        }
+    });
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new(
+            "A.U.R.A. does not connect to TeamSpeak or store server credentials. Enter any server or channel password in the TeamSpeak client.",
+        )
+        .small()
+        .color(theme::BONE_MUTED),
+    );
+}
+
 /// Renders Tab 10: the built-in Mumble VOIP client interface.
 pub fn show(
     ui: &mut egui::Ui,
@@ -1029,4 +1176,6 @@ pub fn show(
         show_channels_and_controls(&mut cols[0], state, voip, config);
         show_channel_chat(&mut cols[1], state, voip);
     });
+
+    show_teamspeak_dialog(ui.ctx(), state);
 }

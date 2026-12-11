@@ -13,7 +13,7 @@ All contributions must follow these rules:
 - No ESI calls.
 - No AI, LLM, or local model integrations, API calls, or dependencies inside the application itself (using AI/LLM coding tools to help write or review contributions is fine).
 - No telemetry or analytics.
-- No network connections except the XMPP and Mumble clients the user starts. See [DEVELOPER.md](DEVELOPER.md).
+- No network connections except the XMPP and Mumble clients the user starts. See [DEVELOPER.md](DEVELOPER.md). Opening a TeamSpeak join link is an OS handoff and does not create a network connection in A.U.R.A.
 - No credentials written to disk.
 
 Changes that break a rule will not be merged.

@@ -3,11 +3,24 @@
 > [!NOTE]
 > This Rust build is the most advanced, stable, and feature-complete edition of A.U.R.A. It usually leads the Python edition, which is still in development and may eventually become an optional sidecar add-on to this app instead of a standalone application.
 
-A.U.R.A. is an unofficial desktop tool for EVE Online, written in Rust with `eframe`/`egui`. Version 1.0.0-beta.
+## About A.U.R.A.
+
+**Adaptive Underworld Recon Array (A.U.R.A.) — Standard Edition** is an unofficial, offline-first tactical companion for EVE Online, built in Rust with `eframe`/`egui`. Current release: `v1.0.0-beta`.
 
 This is the **Standard Edition**: no AI, LLM, or local model features. The Python edition with an AI copilot is a separate project: [A.U.R.A-eve-tool](https://github.com/JeffTheNerdDev96/A.U.R.A-eve-tool).
 
-A.U.R.A. is not affiliated with, endorsed by, or sponsored by Fenris Creations, FC Games, or CCP. EVE Online and related marks are trademarks of Fenris Creations.
+It brings the tools a capsuleer actually uses into one native desktop app:
+
+- **Live Intel Radar** — classifies chat intel by threat and alerts on hostiles within jump range.
+- **Combat Threat HUD** — live DPS, damage profiles, EWAR, repairs, and cap warfare from gamelogs.
+- **D-Scan & Composition** — groups scan results by hull class and compares friendly vs. hostile fleet roles.
+- **Map & Anokis** — 2D stargate routing with intel overlays and wormhole chain tracking.
+- **Utilities & Fitting** — cargo valuation, reprocessing, mining ledger, killmail-to-EFT, PI, and a Dogma-backed fitting lab.
+- **XMPP & VOIP** — alliance chat, Mumble voice over TLS, and a TeamSpeak join-link shortcut.
+
+**Private by design:** no ESI calls, no telemetry, no AI/LLM features, and no game-process injection. A.U.R.A. reads local chat/gamelogs and text you paste. The only network connections are the XMPP and Mumble servers you choose.
+
+A.U.R.A. is not affiliated with, endorsed by, or sponsored by Fenris Creations, FC Games, or CCP. EVE Online and related marks are trademarks of Fenris Creations. Licensed under AGPL-3.0-or-later.
 
 ---
 
@@ -17,6 +30,7 @@ A.U.R.A. is not affiliated with, endorsed by, or sponsored by Fenris Creations, 
 - Reads EVE chat logs and gamelogs from disk. It only reads them.
 - Parses text you paste or copy from the game: D-Scan, probe scanner, killmails, cargo, and fittings.
 - Opens network connections only when you connect to an XMPP or Mumble server yourself. Both connections use TLS.
+- Opens TeamSpeak join links in your installed TeamSpeak client only when you click **Open TeamSpeak**. It does not connect to TeamSpeak itself.
 - Does not inject into the game process, read game memory, send input, or control the client.
 - Reads the clipboard only when you click a paste button. While connected to Mumble in push-to-talk mode, it checks whether your push-to-talk key is held. See [SECURITY.md](SECURITY.md).
 
@@ -35,7 +49,7 @@ A.U.R.A. is not affiliated with, endorsed by, or sponsored by Fenris Creations, 
 | **Utilities** | Cargo valuation, reprocessing, mining ledger, killmail to EFT, planetary industry, and price lookup. | Pasted text, built-in data |
 | **Fitting** | EFT fitting with Dogma calculations for CPU, PG, EHP, DPS, and capacitor. | EFT text, UI |
 | **XMPP** | Alliance chat over TLS. Classifies broadcast pings by urgency. | XMPP account |
-| **VOIP** | Mumble voice and text chat over TLS. | Mumble server account |
+| **VOIP** | Mumble voice and text chat over TLS, plus a TeamSpeak launch shortcut. | Mumble server account, or a TeamSpeak server address |
 
 Details for each tab: [USER_GUIDE.md](USER_GUIDE.md).
 
@@ -88,7 +102,7 @@ The embedded data is a snapshot. It does not update from live market data or pat
 
 ### Build from source
 
-Use the current stable Rust toolchain. See [build requirements](DEVELOPER.md#build-requirements) for platform dependencies.
+Use Rust 1.100.1 or newer (the repository pins 1.100.1 in `rust-toolchain.toml`; 1.100.0 is not supported because 1.100.1 fixes the Iterator inference regression). See [build requirements](DEVELOPER.md#build-requirements) for platform dependencies.
 
 ```bash
 git clone https://github.com/JeffTheNerdDev96/Adaptive-Underworld-Recon-Array.git

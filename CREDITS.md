@@ -90,6 +90,7 @@ A.U.R.A. synthesizes and unifies core concepts from the most trusted tools in th
 | :--- | :--- | :--- |
 | **EVE Online**, the **EVE Logo**, **New Eden** | **Fenris Creations / FC Games (CCP hf)** | EVE Online game mechanics, ship hulls, systems, storylines, and SDE tactical metadata. A.U.R.A. is an unofficial community companion not affiliated with or endorsed by CCP Games / Fenris Creations. |
 | **Jabber** | **Cisco Systems, Inc. / XSF** | Registered trademark of Cisco Systems, Inc. A.U.R.A. features an **XMPP Client** implementing open standard RFC 6120/6121 protocols and does not use proprietary Jabber software. |
+| **TeamSpeak** | **TeamSpeak Systems, Inc.** | Registered trademark. A.U.R.A. can hand a join link to the installed TeamSpeak client but does not include or redistribute TeamSpeak software. |
 | **Steam**, **Valve**, **Proton**, **SteamOS**, **Steam Deck** | **Valve Corporation** | Registered trademarks of Valve Corporation. Relates to Linux and Steam Proton EVE Online log path discovery. |
 | **Linux** | **Linus Torvalds / Linux Foundation** | Registered trademark of Linus Torvalds in the U.S. and other countries. |
 | **Microsoft**, **Windows** | **Microsoft Corporation** | Registered trademarks of Microsoft Corporation. Relates to Windows OS integration and native SChannel TLS. |

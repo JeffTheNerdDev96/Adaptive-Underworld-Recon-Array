@@ -75,7 +75,7 @@ fi
 
 if ! command -v cargo >/dev/null 2>&1; then
     echo "ERROR: Rust toolchain (cargo) not found." >&2
-    echo "Install Rust 1.85+ via: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh" >&2
+    echo "Install Rust 1.100.1+ via: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh" >&2
     exit 1
 fi
 

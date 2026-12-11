@@ -186,11 +186,7 @@ fn had_paste_event(ui: &egui::Ui) -> bool {
 
 /// Tracks debounced text edits, returning `true` when an immediate paste or elapsed debounce
 /// should trigger a re-parse.
-fn poll_debounced_edit(
-    ui: &egui::Ui,
-    changed: bool,
-    dirty_since: &mut Option<Instant>,
-) -> bool {
+fn poll_debounced_edit(ui: &egui::Ui, changed: bool, dirty_since: &mut Option<Instant>) -> bool {
     if changed {
         if had_paste_event(ui) {
             *dirty_since = None;
@@ -1048,7 +1044,10 @@ fn show_pi_demand_row(
         return;
     };
     ui.horizontal(|ui| {
-        ui.add_sized([cols[0], row_h], egui::Label::new(&row.commodity).truncate());
+        ui.add_sized(
+            [cols[0], row_h],
+            egui::Label::new(&row.commodity).truncate(),
+        );
         ui.add_sized(
             [cols[1], row_h],
             egui::Label::new(

@@ -651,11 +651,7 @@ fn draw_canvas_toolbar(ui: &mut egui::Ui, state: &mut WormholeTabState) {
 }
 
 /// Apply drag panning, scroll-wheel zooming, and finite-bounds clamping to the chain canvas.
-fn handle_wh_canvas_pan_zoom(
-    ui: &egui::Ui,
-    state: &mut WormholeTabState,
-    resp: &egui::Response,
-) {
+fn handle_wh_canvas_pan_zoom(ui: &egui::Ui, state: &mut WormholeTabState, resp: &egui::Response) {
     if resp.dragged() {
         state.canvas_pan += resp.drag_delta();
     }
@@ -695,7 +691,8 @@ fn draw_chain_edges(ctx: &WhCanvasCtx<'_>, state: &WormholeTabState) {
                 continue;
             }
             let col = mass_edge_color(n.mass_state, n.lifetime_state);
-            ctx.painter.line_segment([p0, p1], Stroke::new(2.0_f32, col));
+            ctx.painter
+                .line_segment([p0, p1], Stroke::new(2.0_f32, col));
             let mid = Pos2::new((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5 - 8.0 * ctx.zoom);
             ctx.painter.text(
                 mid,
@@ -717,7 +714,8 @@ fn draw_chain_edges(ctx: &WhCanvasCtx<'_>, state: &WormholeTabState) {
                 continue;
             }
             let col = mass_edge_color(link.mass_state, link.lifetime_state);
-            ctx.painter.line_segment([p0, p1], Stroke::new(1.5_f32, col));
+            ctx.painter
+                .line_segment([p0, p1], Stroke::new(1.5_f32, col));
         }
     }
 }

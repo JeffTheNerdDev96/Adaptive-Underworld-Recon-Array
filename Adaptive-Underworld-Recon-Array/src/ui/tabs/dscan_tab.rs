@@ -246,7 +246,10 @@ fn render_input_toolbar(ui: &mut egui::Ui, state: &mut DScanTabState, bus: &Even
             state.pending_eval_at = None;
             rebuild_analysis_cache(state);
         }
-        if ui.add(theme::slate_button("Save Snapshot Baseline")).clicked() {
+        if ui
+            .add(theme::slate_button("Save Snapshot Baseline"))
+            .clicked()
+        {
             if state.pending_eval_at.is_some() {
                 run_dscan_analysis(state);
             }
@@ -255,7 +258,9 @@ fn render_input_toolbar(ui: &mut egui::Ui, state: &mut DScanTabState, bus: &Even
             rebuild_diff_cache(state);
         }
         if state.current.total_ships > 0
-            && ui.add(theme::slate_button("Send to Hostile Comp ->")).clicked()
+            && ui
+                .add(theme::slate_button("Send to Hostile Comp ->"))
+                .clicked()
         {
             bus.publish(AppEvent::SendDScanToHostileComp {
                 raw_text: state.raw_input.clone(),

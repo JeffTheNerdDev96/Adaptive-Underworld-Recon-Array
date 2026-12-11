@@ -14,6 +14,7 @@ pub mod eve_data;
 pub mod events;
 pub(crate) mod fast_hash;
 pub mod input_safety;
+pub mod links;
 pub mod paths;
 pub mod version;
 pub mod xml_parser;

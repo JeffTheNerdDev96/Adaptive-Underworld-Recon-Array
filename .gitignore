@@ -19,7 +19,7 @@ desktop.ini
 *.swo
 *~
 
-# Local dev tooling, screenshot scripts & artifacts
+# Local dev, test, CI, lint, and diagnostic tooling (not part of production source)
 tools/
 artifacts/
 release/builds/
@@ -33,8 +33,3 @@ tests/
 
 # Local AI agent working directories
 .agents/
-
-# Local static analysis, formatting & CI check configs
-.github/workflows/ci.yml
-clippy.toml
-rustfmt.toml

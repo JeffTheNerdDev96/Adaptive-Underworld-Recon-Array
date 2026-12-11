@@ -15,7 +15,7 @@ The Standard Edition is a Rust application built with `eframe`/`egui`. It makes 
 │   ├── installers/                 # Platform install scripts (Windows, Linux, macOS)
 │   └── builds/                     # Signed release binaries, archives & checksums (git-ignored)
 ├── docs/assets/                    # Screenshots used in README.md
-├── tools/                          # Local build, release, screenshot, and test/debug tooling (git-ignored)
+├── tools/                          # Local build, release, screenshot, CI, lint, and test/debug tooling (git-ignored; not production source)
 │   ├── build_release.ps1           # Windows build, Authenticode signing, packaging, and checksums
 │   ├── capture_screenshots.ps1     # Regenerates README screenshots in docs/assets/
 │   └── test-debug/                 # Standalone test suite and debug CLI (`aura-debug`)
@@ -37,6 +37,7 @@ The Standard Edition is a Rust application built with `eframe`/`egui`. It makes 
     │   │   ├── eve_data.rs         # Split lazy SDE loaders (ships, modules, descriptions, market, PI, wormholes)
     │   │   ├── fast_hash.rs        # Zero-dependency FxHasher/FxHashMap/FxHashSet for internal tables
     │   │   ├── input_safety.rs     # Log file checks, incremental UTF-8/UTF-16 decoder
+    │   │   ├── links.rs            # TeamSpeak join-link builder and scheme selection
     │   │   ├── paths.rs            # Config, data, and log directories; portable mode
     │   │   ├── version.rs          # App name, version (from Cargo.toml), and upstream URLs
     │   │   └── xml_parser.rs       # Streaming XML parser for XMPP (rejects DOCTYPE/ENTITY)
@@ -95,6 +96,8 @@ Any other network call is a change to the security model. Update [SECURITY.md](S
 
 Links in chat are opened by the operating system when the user clicks them. The application does not fetch them.
 
+The VOIP tab can build a TeamSpeak join link (`ts3server://`, `tsserver://`, or `teamspeak://`) and open it with the installed TeamSpeak client. This is an OS handoff; A.U.R.A. does not connect to TeamSpeak. The link builder lives in `core/links.rs`.
+
 ### External programs
 
 The application starts these external programs. None of them is a network client.
@@ -107,6 +110,8 @@ The application starts these external programs. None of them is a network client
 | Linux | `wl-paste`, `xclip`, or `xsel` (first one found) | Reading the clipboard | `core/alerts.rs` |
 
 On Windows, notifications and clipboard access call Win32 directly and start no program. Global push-to-talk key polling uses Win32 on Windows, `CGEventSourceKeyState` on macOS, and `libX11` loaded at run time on Linux.
+
+Opening a TeamSpeak join link starts the installed TeamSpeak client through the OS; the app does not launch it directly.
 
 ---
 
@@ -124,7 +129,7 @@ On Windows, notifications and clipboard access call Win32 directly and start no 
 
 | Platform | Requirements |
 | :--- | :--- |
-| All | Current stable Rust. The crate uses edition 2024. The committed `Cargo.lock` includes dependencies that require Rust 1.88 or newer (1.89 on Linux via `rfd`/`ashpd`). |
+| All | **Rust 1.100.1** (minimum 1.100.1; `rust-toolchain.toml` pins it). Rust 1.100.0 is not supported because 1.100.1 fixes the Iterator inference regression. The crate uses edition 2024. The committed `Cargo.lock` includes dependencies that require Rust 1.88 or newer (1.89 on Linux via `rfd`/`ashpd`), all satisfied by 1.100.1. |
 | Windows | MSVC build tools. TLS uses the Windows SChannel API, so no OpenSSL is needed. |
 | Linux | `pkg-config` and development packages for OpenSSL (`libssl-dev`) and ALSA (`libasound2-dev`). `release/installers/install-linux.sh --install-deps` installs these on apt, dnf, pacman, and zypper systems. It also installs GTK 3, xkbcommon, Wayland, and XCB headers. |
 | macOS | Xcode command line tools. TLS uses Security.framework. |
@@ -154,6 +159,8 @@ cargo test --locked --manifest-path Adaptive-Underworld-Recon-Array/Cargo.toml
 ```
 
 Extended integration, regression, and fuzz tests plus local debugging utilities live outside the production crate in `tools/test-debug/` (git-ignored).
+
+Internal CI, lint, and formatting tooling lives in the git-ignored `tools/ci/` directory. Run the full private check suite with `tools/ci/check.ps1` on Rust 1.100.1. The public repository also has a basic self-contained workflow at `.github/workflows/ci.yml`; it runs fmt, clippy, build check, and unit tests without any private `tools/` dependency.
 
 Run the extended test suite from the repository root:
 

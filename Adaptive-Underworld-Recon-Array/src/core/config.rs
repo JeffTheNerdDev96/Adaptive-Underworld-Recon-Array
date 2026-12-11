@@ -592,8 +592,14 @@ mod tests {
             eve_logs_dir: "/tmp/eve".to_string(),
             ..AppConfig::default()
         };
-        assert_eq!(custom.chatlogs_dir(), PathBuf::from("/tmp/eve").join("Chatlogs"));
-        assert_eq!(custom.gamelogs_dir(), PathBuf::from("/tmp/eve").join("Gamelogs"));
+        assert_eq!(
+            custom.chatlogs_dir(),
+            PathBuf::from("/tmp/eve").join("Chatlogs")
+        );
+        assert_eq!(
+            custom.gamelogs_dir(),
+            PathBuf::from("/tmp/eve").join("Gamelogs")
+        );
     }
 
     #[test]
@@ -685,7 +691,10 @@ mod tests {
         assert_eq!(decoded.pilot_name, "Recon Pilot");
         assert_eq!(decoded.current_system, "1DQ1-A");
         assert_eq!(decoded.voip_tx_mode, VoipTxMode::Vad);
-        assert_eq!(decoded.channel_filter_mode, ChannelFilterMode::CustomKeywords);
+        assert_eq!(
+            decoded.channel_filter_mode,
+            ChannelFilterMode::CustomKeywords
+        );
         assert_eq!(decoded.avoided_systems, vec!["Uedama"]);
         assert_eq!(
             decoded.ansiblex_bridges,
@@ -700,7 +709,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!("aura_cfg_test_{}_{}", std::process::id(), nanos));
+        let dir =
+            std::env::temp_dir().join(format!("aura_cfg_test_{}_{}", std::process::id(), nanos));
         let path = dir.join("aura_config.json");
 
         let cfg = AppConfig {

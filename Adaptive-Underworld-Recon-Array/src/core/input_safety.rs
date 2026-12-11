@@ -752,10 +752,8 @@ mod tests {
 
     #[test]
     fn file_encoding_alignment_and_path_containment() {
-        let dir = std::env::temp_dir().join(format!(
-            "aura_input_safety_test_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("aura_input_safety_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let file_path = dir.join("sample_utf16le.txt");
 

@@ -56,7 +56,7 @@ $BuiltExe = Join-Path $CrateDir "target\release\aura.exe"
 
 if (-not $SkipBuild) {
     if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
-        throw "Rust toolchain (cargo) not found. Install Rust 1.85+ from https://rustup.rs and re-run."
+        throw "Rust toolchain (cargo) not found. Install Rust 1.100.1+ from https://rustup.rs and re-run."
     }
     Write-Host "[1/3] Building release binary (cargo build --release)..." -ForegroundColor Cyan
     Push-Location $CrateDir

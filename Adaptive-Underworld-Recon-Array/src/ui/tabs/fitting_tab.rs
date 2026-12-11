@@ -768,7 +768,12 @@ fn slot_rack_row(
             .corner_radius(egui::CornerRadius::same(4))
             .show(ui, |ui| {
                 ui.set_min_width(38.0);
-                ui.label(RichText::new(spec.label).color(spec.accent).strong().small());
+                ui.label(
+                    RichText::new(spec.label)
+                        .color(spec.accent)
+                        .strong()
+                        .small(),
+                );
             });
 
         let slot_w = ((ui.available_width() - 56.0) / count as f32 - 4.0).clamp(48.0, 74.0);
@@ -1544,30 +1549,43 @@ fn show_slot_racks_well(ui: &mut egui::Ui, state: &mut FittingTabState) {
         let total_fitted = low_len + med_len + high_len + rig_len + fit.sub_slots.len();
         let mod_summaries = &stats.modules;
 
-        let mut render_rack = |label, accent, max_slots, rack_offset, slots: &mut Vec<FittedModule>| {
-            if max_slots > 0 || !slots.is_empty() {
-                let (c, e) = slot_rack_row(
-                    ui,
-                    SlotRackSpec {
-                        label,
-                        accent,
-                        max_slots,
-                        rack_offset,
-                        total_fitted_mods: total_fitted,
-                    },
-                    slots,
-                    mod_summaries,
-                    cached_charges,
-                );
-                changed |= c;
-                fit_selected_now |= e;
-            }
-        };
+        let mut render_rack =
+            |label, accent, max_slots, rack_offset, slots: &mut Vec<FittedModule>| {
+                if max_slots > 0 || !slots.is_empty() {
+                    let (c, e) = slot_rack_row(
+                        ui,
+                        SlotRackSpec {
+                            label,
+                            accent,
+                            max_slots,
+                            rack_offset,
+                            total_fitted_mods: total_fitted,
+                        },
+                        slots,
+                        mod_summaries,
+                        cached_charges,
+                    );
+                    changed |= c;
+                    fit_selected_now |= e;
+                }
+            };
 
-        render_rack("HIGH", theme::CARTEL_VERMILION, mh, low_len + med_len, &mut fit.high_slots);
+        render_rack(
+            "HIGH",
+            theme::CARTEL_VERMILION,
+            mh,
+            low_len + med_len,
+            &mut fit.high_slots,
+        );
         render_rack("MED", theme::HUD_CYAN, mm, low_len, &mut fit.med_slots);
         render_rack("LOW", theme::HUD_AMBER, ml, 0, &mut fit.low_slots);
-        render_rack("RIG", theme::STATUS_ONLINE, mr, low_len + med_len + high_len, &mut fit.rig_slots);
+        render_rack(
+            "RIG",
+            theme::STATUS_ONLINE,
+            mr,
+            low_len + med_len + high_len,
+            &mut fit.rig_slots,
+        );
         render_rack(
             "SUB",
             Color32::from_rgb(176, 140, 212),
@@ -1642,9 +1660,24 @@ fn show_resist_matrix(ui: &mut egui::Ui, s: &FitStats) {
         .show(ui, |ui| {
             ui.label("");
             ui.label(RichText::new("EM").color(theme::HUD_CYAN).strong().small());
-            ui.label(RichText::new("THM").color(theme::CARTEL_ALERT).strong().small());
-            ui.label(RichText::new("KIN").color(theme::HULL_GRAY).strong().small());
-            ui.label(RichText::new("EXP").color(theme::HUD_AMBER).strong().small());
+            ui.label(
+                RichText::new("THM")
+                    .color(theme::CARTEL_ALERT)
+                    .strong()
+                    .small(),
+            );
+            ui.label(
+                RichText::new("KIN")
+                    .color(theme::HULL_GRAY)
+                    .strong()
+                    .small(),
+            );
+            ui.label(
+                RichText::new("EXP")
+                    .color(theme::HUD_AMBER)
+                    .strong()
+                    .small(),
+            );
             ui.end_row();
 
             for (name, col, r) in [
@@ -1711,8 +1744,7 @@ fn show_drone_bay_column(ui: &mut egui::Ui, state: &mut FittingTabState) {
                 .desired_width((ui.available_width() - 80.0).max(100.0))
                 .hint_text("Add drone (e.g. Valkyrie II x5)"),
         );
-        if ui.add(theme::slate_button("+ Drone")).clicked()
-            && !state.drone_input.trim().is_empty()
+        if ui.add(theme::slate_button("+ Drone")).clicked() && !state.drone_input.trim().is_empty()
         {
             let (name, qty) = parse_stack_input(&state.drone_input, 10_000);
             state.fit.drones.push(DroneStack { name, qty });
@@ -1753,8 +1785,7 @@ fn show_cargo_bay_column(ui: &mut egui::Ui, state: &mut FittingTabState) {
                 .desired_width((ui.available_width() - 80.0).max(100.0))
                 .hint_text("Add cargo (e.g. Hail M x2000)"),
         );
-        if ui.add(theme::slate_button("+ Cargo")).clicked()
-            && !state.cargo_input.trim().is_empty()
+        if ui.add(theme::slate_button("+ Cargo")).clicked() && !state.cargo_input.trim().is_empty()
         {
             let (name, qty) = parse_stack_input(&state.cargo_input, 1_000_000);
             state.fit.cargo.push((name, qty));

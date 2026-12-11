@@ -634,7 +634,11 @@ pub fn market_data() -> &'static MarketIndex {
 }
 
 /// Lowercase ore lookup map, alphabetically sorted ore names, and length-descending `(lower, canonical)` pairs.
-type OreIndexBundle = (FxHashMap<String, String>, Vec<String>, Vec<(String, String)>);
+type OreIndexBundle = (
+    FxHashMap<String, String>,
+    Vec<String>,
+    Vec<(String, String)>,
+);
 
 /// Lowercase item price lookup map and length-descending `(lower, canonical, price, volume)` list.
 type ItemPriceIndexBundle = (
@@ -643,9 +647,7 @@ type ItemPriceIndexBundle = (
 );
 
 /// Builds the lowercase lookup map and sorted ore name tables from the reprocessing dataset.
-fn build_ore_indexes(
-    ore_table: &HashMap<String, HashMap<String, f64>>,
-) -> OreIndexBundle {
+fn build_ore_indexes(ore_table: &HashMap<String, HashMap<String, f64>>) -> OreIndexBundle {
     let ore_count = ore_table.len();
     let mut ore_lower_index = FxHashMap::with_capacity_and_hasher(ore_count, Default::default());
     let mut ore_names_sorted = Vec::with_capacity(ore_count);
@@ -1199,9 +1201,8 @@ impl EveData {
 
     /// Estimates per-unit volume (m³) if `trimmed` matches a known Planetary Industry commodity.
     fn estimate_pi_volume_m3(&self, trimmed: &str) -> Option<f64> {
-        let lookup = |tier: &str, default: f64| {
-            *self.pi.tier_volumes_m3.get(tier).unwrap_or(&default)
-        };
+        let lookup =
+            |tier: &str, default: f64| *self.pi.tier_volumes_m3.get(tier).unwrap_or(&default);
         if self
             .pi
             .p4_recipes
@@ -1439,7 +1440,10 @@ mod tests {
         // Empty and unrecognized items fall back to 1.0 m³
         assert_close(data.estimate_item_volume_m3("", None), 1.0);
         assert_close(data.estimate_item_volume_m3("   ", None), 1.0);
-        assert_close(data.estimate_item_volume_m3("Exotic Dancers, Male", None), 1.0);
+        assert_close(
+            data.estimate_item_volume_m3("Exotic Dancers, Male", None),
+            1.0,
+        );
 
         // Precedence: Mineral > Ore > Ship > PI > Salvage > Missile > Charge/Ammo > Drone/Module
         assert_close(
@@ -1450,10 +1454,7 @@ mod tests {
             data.estimate_item_volume_m3("Burned Missile Launcher II", None),
             0.01,
         );
-        assert_close(
-            data.estimate_item_volume_m3("Missile Charge II", None),
-            0.1,
-        );
+        assert_close(data.estimate_item_volume_m3("Missile Charge II", None), 0.1);
     }
 
     #[test]

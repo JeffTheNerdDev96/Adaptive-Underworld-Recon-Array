@@ -619,11 +619,7 @@ fn draw_route_planner_card(
 }
 
 /// Render the "ANSIBLEX JUMP BRIDGES" card for adding and removing jump bridge links.
-fn draw_ansiblex_bridges_card(
-    ui: &mut egui::Ui,
-    state: &mut MapTabState,
-    config: &mut AppConfig,
-) {
+fn draw_ansiblex_bridges_card(ui: &mut egui::Ui, state: &mut MapTabState, config: &mut AppConfig) {
     theme::card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.label(
@@ -877,7 +873,8 @@ fn draw_map_edges(
         } else {
             theme::HUD_CYAN
         };
-        ctx.painter.line_segment([pu, pv], Stroke::new(2.0_f32, col));
+        ctx.painter
+            .line_segment([pu, pv], Stroke::new(2.0_f32, col));
     }
 }
 

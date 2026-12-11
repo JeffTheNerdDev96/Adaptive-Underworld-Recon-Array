@@ -1084,9 +1084,7 @@ fn process_tailed_lines(
                 batch.new_location = Some(loc);
             }
         }
-        if emit_intel
-            && let Some(rep) = parse_intel_line_inner(&line, &tf.channel, "", false)
-        {
+        if emit_intel && let Some(rep) = parse_intel_line_inner(&line, &tf.channel, "", false) {
             batch.raw_reports.push(rep);
         }
     }
@@ -1170,10 +1168,7 @@ impl IntelLogTailer {
             }
         }
 
-        let effective_sys = batch
-            .new_location
-            .as_deref()
-            .unwrap_or(params.pilot_system);
+        let effective_sys = batch.new_location.as_deref().unwrap_or(params.pilot_system);
         enrich_report_hops(&mut batch.raw_reports, effective_sys);
 
         batch
@@ -1181,10 +1176,7 @@ impl IntelLogTailer {
 
     /// Clear cached file tails whenever log directories or channel filters change.
     fn reset_if_config_changed(&mut self, params: &IntelPollParams<'_>) {
-        let config_changed = self
-            .last_config
-            .as_ref()
-            .is_none_or(|c| !c.matches(params));
+        let config_changed = self.last_config.as_ref().is_none_or(|c| !c.matches(params));
         if !config_changed {
             return;
         }
@@ -1340,8 +1332,13 @@ impl IntelLogTailer {
             Some(cr) => LogRoot::Canonical(cr),
             None => LogRoot::Raw(chatlogs_dir),
         };
-        if !self.register_tailed_file(path, root, ch.clone(), listener.clone(), TailedLogKind::Local)
-        {
+        if !self.register_tailed_file(
+            path,
+            root,
+            ch.clone(),
+            listener.clone(),
+            TailedLogKind::Local,
+        ) {
             return false;
         }
         push_unique_channel(active_names, ch);
@@ -1961,10 +1958,15 @@ mod tests {
         assert_eq!(rep.system_name, "Jita");
         assert!(!rep.is_clear);
         assert!(rep.pilot_count >= 2);
-        assert!(rep.ship_classes.iter().any(|s| s.eq_ignore_ascii_case("Loki")));
+        assert!(
+            rep.ship_classes
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case("Loki"))
+        );
 
         let clr = "[ 2026.04.05 12:06:00 ] ScoutOne > Jita clr";
-        let clr_rep = parse_intel_line(clr, "Intel", "Perimeter").expect("should parse clear report");
+        let clr_rep =
+            parse_intel_line(clr, "Intel", "Perimeter").expect("should parse clear report");
         assert_eq!(clr_rep.system_name, "Jita");
         assert!(clr_rep.is_clear);
     }

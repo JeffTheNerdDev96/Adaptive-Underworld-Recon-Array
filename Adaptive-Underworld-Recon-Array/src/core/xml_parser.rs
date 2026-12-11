@@ -256,10 +256,7 @@ fn is_stream_open_tag(rem: &str) -> bool {
         return false;
     }
     let bytes = rem.as_bytes();
-    bytes.len() == 14
-        || bytes[14].is_ascii_whitespace()
-        || bytes[14] == b'>'
-        || bytes[14] == b'/'
+    bytes.len() == 14 || bytes[14].is_ascii_whitespace() || bytes[14] == b'>' || bytes[14] == b'/'
 }
 
 /// Classify the leading non-whitespace token in `rem` for stream preamble skipping.
@@ -686,11 +683,7 @@ fn try_parse_special_markup(
 }
 
 /// Parse one `<...>` markup construct starting at `pos` and return the next byte index.
-fn parse_markup_node(
-    xml: &str,
-    pos: usize,
-    builder: &mut DomBuilder,
-) -> Result<usize, XmlError> {
+fn parse_markup_node(xml: &str, pos: usize, builder: &mut DomBuilder) -> Result<usize, XmlError> {
     if let Some(next_pos) = try_parse_special_markup(xml, pos, builder)? {
         return Ok(next_pos);
     }
@@ -820,7 +813,10 @@ mod tests {
             "<tag attr=\"a'b\">1 & 2</tag>"
         );
         assert_eq!(unescape_xml("&#65;&#x42;&#X43;"), "ABC");
-        assert_eq!(unescape_xml("&unknown; &amp &#x110000;"), "&unknown; &amp &#x110000;");
+        assert_eq!(
+            unescape_xml("&unknown; &amp &#x110000;"),
+            "&unknown; &amp &#x110000;"
+        );
     }
 
     #[test]
@@ -828,7 +824,9 @@ mod tests {
         assert!(contains_forbidden_dtd("<!DOCTYPE foo [<!ENTITY x 'y'>]>"));
         assert!(contains_forbidden_dtd("  <!doctype html>"));
         assert!(contains_forbidden_dtd("<!entity lol 'lol'>"));
-        assert!(!contains_forbidden_dtd("<!-- safe --><msg><![CDATA[ok]]></msg>"));
+        assert!(!contains_forbidden_dtd(
+            "<!-- safe --><msg><![CDATA[ok]]></msg>"
+        ));
     }
 
     #[test]
@@ -842,7 +840,9 @@ mod tests {
         let first = extract_next_stanza(&mut buf).expect("first stanza");
         assert_eq!(
             first.as_deref(),
-            Some("<message id='1'><forwarded><message id='2'>inner</message></forwarded></message>")
+            Some(
+                "<message id='1'><forwarded><message id='2'>inner</message></forwarded></message>"
+            )
         );
 
         let second = extract_next_stanza(&mut buf).expect("second stanza");
@@ -889,7 +889,10 @@ mod tests {
     #[test]
     fn extract_stanzas_enforce_security_limits() {
         let mut dtd_buf = String::from("<!DOCTYPE foo><a/>");
-        assert_eq!(extract_next_stanza(&mut dtd_buf), Err(XmlError::ForbiddenDtd));
+        assert_eq!(
+            extract_next_stanza(&mut dtd_buf),
+            Err(XmlError::ForbiddenDtd)
+        );
         assert!(dtd_buf.is_empty());
 
         let mut deep_buf = format!(
@@ -897,11 +900,17 @@ mod tests {
             "<a>".repeat(MAX_XML_DEPTH + 1),
             "</a>".repeat(MAX_XML_DEPTH + 1)
         );
-        assert_eq!(extract_all_stanzas(&mut deep_buf), Err(XmlError::DepthExceeded));
+        assert_eq!(
+            extract_all_stanzas(&mut deep_buf),
+            Err(XmlError::DepthExceeded)
+        );
         assert!(deep_buf.is_empty());
 
         let mut large_buf = format!("<a {}", "x".repeat(MAX_INCOMPLETE_STANZA_BYTES + 1));
-        assert_eq!(extract_next_stanza(&mut large_buf), Err(XmlError::StanzaTooLarge));
+        assert_eq!(
+            extract_next_stanza(&mut large_buf),
+            Err(XmlError::StanzaTooLarge)
+        );
         assert!(large_buf.is_empty());
     }
 
@@ -925,7 +934,10 @@ mod tests {
         assert!(root.child("bind").is_some());
 
         let mechs = root.child("mechanisms").expect("mechanisms child");
-        assert_eq!(mechs.attr("xmlns"), Some("urn:ietf:params:xml:ns:xmpp-sasl"));
+        assert_eq!(
+            mechs.attr("xmlns"),
+            Some("urn:ietf:params:xml:ns:xmpp-sasl")
+        );
         let items = mechs.children_named("mechanism");
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].text, "PLAIN & <RAW>");
@@ -939,11 +951,29 @@ mod tests {
 
     #[test]
     fn parse_xml_element_rejects_malformed_and_forbidden_inputs() {
-        assert_eq!(parse_xml_element("<!ENTITY a 'b'><x/>"), Err(XmlError::ForbiddenDtd));
-        assert!(matches!(parse_xml_element("<a></b>"), Err(XmlError::Malformed(_))));
-        assert!(matches!(parse_xml_element("<a/><b/>"), Err(XmlError::Malformed(_))));
-        assert!(matches!(parse_xml_element("<a>"), Err(XmlError::Malformed(_))));
-        assert!(matches!(parse_xml_element("<a k=unquoted/>"), Err(XmlError::Malformed(_))));
-        assert!(matches!(parse_xml_element("   "), Err(XmlError::Malformed(_))));
+        assert_eq!(
+            parse_xml_element("<!ENTITY a 'b'><x/>"),
+            Err(XmlError::ForbiddenDtd)
+        );
+        assert!(matches!(
+            parse_xml_element("<a></b>"),
+            Err(XmlError::Malformed(_))
+        ));
+        assert!(matches!(
+            parse_xml_element("<a/><b/>"),
+            Err(XmlError::Malformed(_))
+        ));
+        assert!(matches!(
+            parse_xml_element("<a>"),
+            Err(XmlError::Malformed(_))
+        ));
+        assert!(matches!(
+            parse_xml_element("<a k=unquoted/>"),
+            Err(XmlError::Malformed(_))
+        ));
+        assert!(matches!(
+            parse_xml_element("   "),
+            Err(XmlError::Malformed(_))
+        ));
     }
 }

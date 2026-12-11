@@ -193,12 +193,20 @@ fn render_telemetry_pills(ui: &mut egui::Ui, m: &CombatMetrics, combat: &mut Com
             Color32::from_rgb(0x2E, 0x10, 0x10),
         )
     } else {
-        ("STATUS: STANDBY", theme::STATUS_ONLINE, theme::STATUS_ONLINE_BG)
+        (
+            "STATUS: STANDBY",
+            theme::STATUS_ONLINE,
+            theme::STATUS_ONLINE_BG,
+        )
     };
     theme::status_pill(ui, eng_txt, eng_fg, eng_bg, eng_fg);
 
     let (mon_txt, mon_fg, mon_bg) = if combat.monitoring_active {
-        ("● WATCHING GAMELOGS", theme::STATUS_ONLINE, theme::STATUS_ONLINE_BG)
+        (
+            "● WATCHING GAMELOGS",
+            theme::STATUS_ONLINE,
+            theme::STATUS_ONLINE_BG,
+        )
     } else {
         ("○ GAMELOGS PAUSED", theme::BONE_MUTED, theme::VOID_PANEL)
     };
@@ -211,35 +219,50 @@ fn render_telemetry_pills(ui: &mut egui::Ui, m: &CombatMetrics, combat: &mut Com
 
     theme::status_pill(
         ui,
-        &format!("IN DPS (10s/Peak): {:.0} / {:.0}", m.in_dps_10s, m.peak_in_dps),
+        &format!(
+            "IN DPS (10s/Peak): {:.0} / {:.0}",
+            m.in_dps_10s, m.peak_in_dps
+        ),
         theme::CARTEL_ALERT,
         theme::VOID_PANEL,
         theme::GRAPHITE_LIGHT,
     );
     theme::status_pill(
         ui,
-        &format!("OUT DPS (10s/Peak): {:.0} / {:.0}", m.out_dps_10s, m.peak_out_dps),
+        &format!(
+            "OUT DPS (10s/Peak): {:.0} / {:.0}",
+            m.out_dps_10s, m.peak_out_dps
+        ),
         theme::STATUS_ONLINE,
         theme::VOID_PANEL,
         theme::GRAPHITE_LIGHT,
     );
     theme::status_pill(
         ui,
-        &format!("TOTAL (Dealt/Taken): {} / {}", m.total_out_dmg, m.total_in_dmg),
+        &format!(
+            "TOTAL (Dealt/Taken): {} / {}",
+            m.total_out_dmg, m.total_in_dmg
+        ),
         theme::BONE_WHITE,
         theme::VOID_PANEL,
         theme::GRAPHITE_LIGHT,
     );
     theme::status_pill(
         ui,
-        &format!("REP (10s): +{:.0} / {:.0} HP/s", m.in_rep_10s, m.out_rep_10s),
+        &format!(
+            "REP (10s): +{:.0} / {:.0} HP/s",
+            m.in_rep_10s, m.out_rep_10s
+        ),
         theme::HUD_CYAN,
         theme::VOID_PANEL,
         theme::GRAPHITE_LIGHT,
     );
     theme::status_pill(
         ui,
-        &format!("CAP (10s): -{:.0} / {:.0} GJ/s", m.in_neut_10s, m.out_neut_10s),
+        &format!(
+            "CAP (10s): -{:.0} / {:.0} GJ/s",
+            m.in_neut_10s, m.out_neut_10s
+        ),
         theme::HUD_AMBER,
         theme::VOID_PANEL,
         theme::GRAPHITE_LIGHT,
@@ -303,7 +326,11 @@ fn render_telemetry_bar(
             } else {
                 theme::HUD_CYAN
             };
-            ui.label(RichText::new(&state.export_status).color(status_col).small());
+            ui.label(
+                RichText::new(&state.export_status)
+                    .color(status_col)
+                    .small(),
+            );
         }
     });
 }
@@ -485,13 +512,8 @@ fn render_event_stream_row(
             );
             ui.add_sized(
                 [col_widths[2], STREAM_ROW_HEIGHT],
-                egui::Label::new(
-                    RichText::new(&r.amount)
-                        .monospace()
-                        .color(row_col)
-                        .small(),
-                )
-                .truncate(),
+                egui::Label::new(RichText::new(&r.amount).monospace().color(row_col).small())
+                    .truncate(),
             );
             ui.add_sized(
                 [col_widths[3], STREAM_ROW_HEIGHT],
@@ -505,21 +527,13 @@ fn render_event_stream_row(
             .on_hover_text(&r.weapon);
             ui.add_sized(
                 [col_widths[5], STREAM_ROW_HEIGHT],
-                egui::Label::new(
-                    RichText::new(&r.kind)
-                        .color(theme::BONE_IVORY)
-                        .small(),
-                )
-                .truncate(),
+                egui::Label::new(RichText::new(&r.kind).color(theme::BONE_IVORY).small())
+                    .truncate(),
             );
             ui.add_sized(
                 [col_widths[6], STREAM_ROW_HEIGHT],
-                egui::Label::new(
-                    RichText::new(&r.quality)
-                        .color(theme::BONE_MUTED)
-                        .small(),
-                )
-                .truncate(),
+                egui::Label::new(RichText::new(&r.quality).color(theme::BONE_MUTED).small())
+                    .truncate(),
             );
         });
     });
@@ -583,11 +597,7 @@ fn render_event_stream_table(ui: &mut egui::Ui, combat: &CombatService, stream_h
 }
 
 /// Render the bottom full-width live combat and gamelog event stream card.
-fn render_event_stream(
-    ui: &mut egui::Ui,
-    state: &mut CombatTabState,
-    combat: &mut CombatService,
-) {
+fn render_event_stream(ui: &mut egui::Ui, state: &mut CombatTabState, combat: &mut CombatService) {
     theme::card_frame().show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(

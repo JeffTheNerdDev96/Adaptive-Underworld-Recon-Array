@@ -1531,15 +1531,18 @@ pub fn simulate_capacitor(
         }
         let next_t = ev.time + ev.period;
         if next_t.is_finite() {
-            heap.push(CapEvent {
-                time: next_t,
-                ..ev
-            });
+            heap.push(CapEvent { time: next_t, ..ev });
         }
         steps += 1;
     }
 
-    finalize_cap_stability(cap_capacity, t_cur, min_cap_seen, min_cap_after, depleted_at)
+    finalize_cap_stability(
+        cap_capacity,
+        t_cur,
+        min_cap_seen,
+        min_cap_after,
+        depleted_at,
+    )
 }
 
 /// Evaluates a ship fit with uniform `skill_level` and no implants or boosters.
@@ -1777,8 +1780,12 @@ fn build_fit_entities(
     let ship_uid = entities.len();
     entities.push(make_ship_entity(sde, ship_type));
 
-    let (skill_start, skill_end) =
-        append_skill_entities(sde, inputs.skill_level, inputs.skill_overrides, &mut entities);
+    let (skill_start, skill_end) = append_skill_entities(
+        sde,
+        inputs.skill_level,
+        inputs.skill_overrides,
+        &mut entities,
+    );
     let implant_uids =
         append_implant_entities(sde, inputs.implants, inputs.boosters, &mut entities);
     let (module_uids, charge_uids, warnings) =
@@ -2129,8 +2136,15 @@ fn evaluate_resources_and_slots(
     result: &mut DogmaFitResult,
 ) {
     evaluate_ship_slots_and_capacities(data, state, ship_uid, result);
-    let group_counts = tally_module_resources(data, state, ship_uid, ship_name, module_uids, result);
-    check_max_group_limits(data, state, module_uids, &group_counts, &mut result.warnings);
+    let group_counts =
+        tally_module_resources(data, state, ship_uid, ship_name, module_uids, result);
+    check_max_group_limits(
+        data,
+        state,
+        module_uids,
+        &group_counts,
+        &mut result.warnings,
+    );
     check_resource_overloads(result);
 }
 
@@ -2484,7 +2498,11 @@ fn evaluate_module_offense(
 }
 
 /// Computes single-drone DPS and alpha volley for drone entity `du`.
-fn drone_dps_and_volley(data: &EngineData<'_>, state: &mut EngineEvalState, du: usize) -> (f64, f64) {
+fn drone_dps_and_volley(
+    data: &EngineData<'_>,
+    state: &mut EngineEvalState,
+    du: usize,
+) -> (f64, f64) {
     let dmg_sum = sum_damage_channels(data, state, du);
     let dm = data.get_attr(state, du, ATTR_DAMAGE_MULT);
     let dm = if dm > 0.0 { dm } else { 1.0 };
@@ -2554,11 +2572,7 @@ fn evaluate_drone_offense(
 /// Sanitizes a weather scaling multiplier, clamping finite values to `>= 0.1` and defaulting non-finite to `1.0`.
 #[inline]
 fn sanitize_cap_scale(mult: f64) -> f64 {
-    if mult.is_finite() {
-        mult.max(0.1)
-    } else {
-        1.0
-    }
+    if mult.is_finite() { mult.max(0.1) } else { 1.0 }
 }
 
 /// Records capacitor injection events from an active capacitor booster module.
@@ -2746,13 +2760,8 @@ fn evaluate_mobility_and_sensors(
     let total_agility = data.get_attr(state, ship_uid, ATTR_AGILITY).max(0.0);
     result.align_time_s = -(0.25f64.ln()) * total_mass * total_agility * 1e-6;
     result.cold_velocity = data.get_attr(state, ship_uid, ATTR_MAX_VELOCITY).max(0.0);
-    result.max_velocity = compute_prop_velocity(
-        data,
-        state,
-        module_uids,
-        result.cold_velocity,
-        total_mass,
-    );
+    result.max_velocity =
+        compute_prop_velocity(data, state, module_uids, result.cold_velocity, total_mass);
 
     let base_warp = data.get_attr(state, ship_uid, ATTR_BASE_WARP_SPEED);
     let warp_mult = data.get_attr(state, ship_uid, ATTR_WARP_SPEED_MULT);
@@ -3003,11 +3012,7 @@ mod tests {
     fn compute_attr_operator_precedence() {
         let sde = synthetic_sde(&[(100, 10.0, true)]);
         let target = synthetic_entity(CAT_SHIP, 1, &[(100, 50.0)]);
-        let src = synthetic_entity(
-            CAT_MODULE,
-            10,
-            &[(1, 20.0), (2, 2.0), (3, 5.0), (4, 50.0)],
-        );
+        let src = synthetic_entity(CAT_MODULE, 10, &[(1, 20.0), (2, 2.0), (3, 5.0), (4, 50.0)]);
         let mut data = EngineData {
             sde: &sde,
             entities: vec![target, src],

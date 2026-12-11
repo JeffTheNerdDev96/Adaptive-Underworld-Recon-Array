@@ -1210,7 +1210,10 @@ Scourge Heavy Missile, Qty: 1000 (Cargo)
             km.cargo,
             vec!["Nanite Repair Paste", "Scourge Heavy Missile"]
         );
-        assert!(km.eft_export.starts_with("[Caracal, Capsuleer Alpha's Killmail Fit]\n\n"));
+        assert!(
+            km.eft_export
+                .starts_with("[Caracal, Capsuleer Alpha's Killmail Fit]\n\n")
+        );
         for expected in [
             "Damage Control II\n",
             "Medium Shield Extender II\n",
@@ -1258,7 +1261,10 @@ Scourge Rage Heavy Assault Missile, Qty: 2000
         );
         assert_eq!(km.drones, vec!["Hornet EC-300"]);
         assert_eq!(km.cargo, vec!["Scourge Rage Heavy Assault Missile"]);
-        assert!(km.eft_export.contains("[Tengu, Tengu Pilot's Killmail Fit]"));
+        assert!(
+            km.eft_export
+                .contains("[Tengu, Tengu Pilot's Killmail Fit]")
+        );
         assert!(
             km.eft_export
                 .contains("Tengu Core - Augmented Graviton Reactor\n")

@@ -768,12 +768,12 @@ impl WormholeChain {
             let new_parent_id = self.nodes[path[k - 1]].id;
             self.nodes[child_node_idx].parent_id = Some(new_parent_id);
             let edge_wh = &prev_whs[k - 1];
-            self.nodes[child_node_idx].incoming_wh_type =
-                if edge_wh.is_empty() || edge_wh == "HOME" {
-                    "K162".to_string()
-                } else {
-                    edge_wh.clone()
-                };
+            self.nodes[child_node_idx].incoming_wh_type = if edge_wh.is_empty() || edge_wh == "HOME"
+            {
+                "K162".to_string()
+            } else {
+                edge_wh.clone()
+            };
         }
     }
 
@@ -1323,7 +1323,10 @@ mod tests {
     fn ingest_probe_scanner_handles_invalid_node_and_empty_input() {
         let mut chain = WormholeChain::default();
         let home_id = chain.nodes[0].id;
-        assert_eq!(chain.ingest_probe_scanner(9999, "ABC-123\tWormhole\t100%"), 0);
+        assert_eq!(
+            chain.ingest_probe_scanner(9999, "ABC-123\tWormhole\t100%"),
+            0
+        );
         assert_eq!(chain.ingest_probe_scanner(home_id, "no signatures here"), 0);
     }
 
@@ -1337,8 +1340,16 @@ mod tests {
         let new_home = chain.set_home_system("J234567", None);
         assert_eq!(new_home, grand_id);
 
-        let grand = chain.nodes.iter().find(|n| n.id == grand_id).expect("grand");
-        let child = chain.nodes.iter().find(|n| n.id == child_id).expect("child");
+        let grand = chain
+            .nodes
+            .iter()
+            .find(|n| n.id == grand_id)
+            .expect("grand");
+        let child = chain
+            .nodes
+            .iter()
+            .find(|n| n.id == child_id)
+            .expect("child");
         let old_home = chain.nodes.iter().find(|n| n.id == home_id).expect("home");
 
         assert_eq!(grand.parent_id, None);

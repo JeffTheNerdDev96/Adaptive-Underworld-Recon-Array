@@ -163,10 +163,7 @@ pub enum VoipEvent {
     /// Server-assigned session ID for the local client.
     SelfSession(u32),
     /// Remote user started or stopped transmitting voice.
-    UserSpeaking {
-        session: u32,
-        speaking: bool,
-    },
+    UserSpeaking { session: u32, speaking: bool },
     /// Channel text message received from the server.
     TextReceived(MumbleTextMsg),
     /// Non-fatal audio stream or codec error message.
@@ -439,8 +436,7 @@ impl MumbleFrameReader {
     /// Returns `Ok(Some(msg_type))` for zero-length frames that are immediately complete.
     fn finish_header(&mut self) -> Result<Option<u16>, String> {
         let msg_type = u16::from_be_bytes([self.hdr[0], self.hdr[1]]);
-        let len =
-            u32::from_be_bytes([self.hdr[2], self.hdr[3], self.hdr[4], self.hdr[5]]) as usize;
+        let len = u32::from_be_bytes([self.hdr[2], self.hdr[3], self.hdr[4], self.hdr[5]]) as usize;
         if len > MAX_MUMBLE_FRAME_LEN {
             return Err("Oversized Mumble frame received".to_string());
         }
@@ -561,11 +557,7 @@ fn take_varint_bytes<'a>(data: &'a [u8], pos: &mut usize, count: usize) -> Optio
 }
 
 /// Decode the body following the prefix byte of a Mumble audio varint.
-fn decode_mumble_varint_step(
-    first: u8,
-    data: &[u8],
-    pos: &mut usize,
-) -> Option<MumbleVarintStep> {
+fn decode_mumble_varint_step(first: u8, data: &[u8], pos: &mut usize) -> Option<MumbleVarintStep> {
     if (first & 0x80) == 0 {
         return Some(MumbleVarintStep::Value((first & 0x7F) as u64));
     }
@@ -1301,7 +1293,12 @@ impl CaptureProcessor {
             return;
         }
 
-        let gain = (self.controls.input_gain_pct.load(Ordering::Relaxed).min(100) as f32) / 100.0;
+        let gain = (self
+            .controls
+            .input_gain_pct
+            .load(Ordering::Relaxed)
+            .min(100) as f32)
+            / 100.0;
         self.resampled_scratch.clear();
         self.resampler.process(mono, &mut self.resampled_scratch);
 
@@ -1415,14 +1412,10 @@ fn spawn_capture_stream(
     let device = select_input_device(selected_input)?;
     let spec = negotiate_input_config(&device)?;
     let capture_chunk_frames: usize = if spec.sample_rate < 8_000 { 512 } else { 2048 };
-    let processor = CaptureProcessor::new(spec.sample_rate, capture_chunk_frames, controls, audio_tx);
-    let stream = build_capture_stream_for_format(
-        &device,
-        &spec,
-        capture_chunk_frames,
-        processor,
-        ev_tx,
-    )?;
+    let processor =
+        CaptureProcessor::new(spec.sample_rate, capture_chunk_frames, controls, audio_tx);
+    let stream =
+        build_capture_stream_for_format(&device, &spec, capture_chunk_frames, processor, ev_tx)?;
     stream
         .play()
         .map_err(|e| format!("Mic stream start failed: {}", e))?;
@@ -1536,13 +1529,7 @@ fn spawn_playback_stream(
         .output_sample_rate
         .store(spec.sample_rate, Ordering::Release);
     playback_ring.request_clear();
-    let stream = build_playback_stream_for_format(
-        &device,
-        &spec,
-        controls,
-        playback_ring,
-        ev_tx,
-    )?;
+    let stream = build_playback_stream_for_format(&device, &spec, controls, playback_ring, ev_tx)?;
     stream
         .play()
         .map_err(|e| format!("Speaker stream start failed: {}", e))?;
@@ -2030,8 +2017,7 @@ impl VoipService {
         self.restart_audio_streams();
 
         let password = Zeroizing::new(std::mem::take(&mut params.password));
-        let tokens: Vec<Zeroizing<String>> =
-            params.tokens.drain(..).map(Zeroizing::new).collect();
+        let tokens: Vec<Zeroizing<String>> = params.tokens.drain(..).map(Zeroizing::new).collect();
         params.password.zeroize();
 
         spawn_mumble_session_thread(SessionThreadLaunch {
@@ -2521,8 +2507,7 @@ fn ensure_opus_decoder(
     if !state.decoders.contains_key(&session) && state.decoders.len() >= MAX_CONCURRENT_SPEAKERS {
         evict_idle_session_speakers(state, now);
         if state.decoders.len() >= MAX_CONCURRENT_SPEAKERS
-            && let Some((&oldest_sess, _)) =
-                state.decoders.iter().min_by_key(|(_, (_, ts))| *ts)
+            && let Some((&oldest_sess, _)) = state.decoders.iter().min_by_key(|(_, (_, ts))| *ts)
         {
             state.decoders.remove(&oldest_sess);
         }
@@ -2940,10 +2925,7 @@ fn check_session_health_and_timers(
 }
 
 /// Expire stale remote speaking indicators that have exceeded `SPEAKING_TIMEOUT`.
-fn expire_speaking_timers(
-    state: &mut MumbleSessionState,
-    channels: &MumbleSessionChannels<'_>,
-) {
+fn expire_speaking_timers(state: &mut MumbleSessionState, channels: &MumbleSessionChannels<'_>) {
     let now = Instant::now();
     let expired: Vec<u32> = state
         .speaking_timers
@@ -3018,10 +3000,7 @@ fn drain_outbound_audio(
 }
 
 /// Sync the mixer's output sample rate if the playback device changed and top up the ring buffer.
-fn update_playback_output(
-    state: &mut MumbleSessionState,
-    channels: &MumbleSessionChannels<'_>,
-) {
+fn update_playback_output(state: &mut MumbleSessionState, channels: &MumbleSessionChannels<'_>) {
     let target_out_rate = channels
         .controls
         .output_sample_rate
@@ -3087,7 +3066,12 @@ fn run_mumble_session(
         if drain_session_commands(&mut tls, state.self_session, channels.cmd_rx) {
             return Ok(());
         }
-        drain_outbound_audio(&mut tls, &mut opus_encoder, &mut tx_state, channels.audio_rx)?;
+        drain_outbound_audio(
+            &mut tls,
+            &mut opus_encoder,
+            &mut tx_state,
+            channels.audio_rx,
+        )?;
         update_playback_output(&mut state, channels);
 
         if let Some((msg_type, payload)) = frame_reader.poll_frame_ref(&mut tls)? {
@@ -3104,6 +3088,8 @@ fn run_mumble_session(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
     use std::io;
 
@@ -3174,7 +3160,11 @@ mod tests {
         let payload = encode_authenticate_payload(
             "PilotOne",
             "",
-            &["  alpha  ".to_string(), "   ".to_string(), "beta".to_string()],
+            &[
+                "  alpha  ".to_string(),
+                "   ".to_string(),
+                "beta".to_string(),
+            ],
         );
         let fields = pb_parse_fields(&payload);
         assert_eq!(fields.len(), 4);
@@ -3258,7 +3248,10 @@ mod tests {
         non_opus[0] = 0;
         assert_eq!(decode_mumble_opus_packet(&non_opus), None);
         // Truncated payload is rejected
-        assert_eq!(decode_mumble_opus_packet(&inbound[..inbound.len() - 1]), None);
+        assert_eq!(
+            decode_mumble_opus_packet(&inbound[..inbound.len() - 1]),
+            None
+        );
     }
 
     #[test]
@@ -3458,10 +3451,7 @@ mod tests {
             )))
             .expect("send error");
         svc.poll();
-        assert_eq!(
-            svc.state,
-            VoipConnectionState::Error("timeout".to_string())
-        );
+        assert_eq!(svc.state, VoipConnectionState::Error("timeout".to_string()));
         assert!(!svc.is_transmitting);
     }
 }

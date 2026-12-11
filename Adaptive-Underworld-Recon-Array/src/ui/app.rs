@@ -1384,9 +1384,7 @@ impl AuraApp {
     fn show_settings_intel_rows(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.horizontal(|ui| {
             ui.label("EVE Logs Directory:");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.config.eve_logs_dir).desired_width(280.0),
-            );
+            ui.add(egui::TextEdit::singleline(&mut self.config.eve_logs_dir).desired_width(280.0));
             let picking = self.settings_folder_rx.is_some();
             let browse_lbl = if picking { "Picking..." } else { "Browse..." };
             if ui
@@ -1445,11 +1443,7 @@ impl AuraApp {
                 .width(100.0)
                 .show_ui(ui, |ui| {
                     for lvl in ["LOW", "ELEVATED", "HIGH", "CRITICAL"] {
-                        ui.selectable_value(
-                            &mut self.config.alert_min_level,
-                            lvl.to_string(),
-                            lvl,
-                        );
+                        ui.selectable_value(&mut self.config.alert_min_level, lvl.to_string(), lvl);
                     }
                 });
             ui.label("Debounce (s):");

@@ -468,9 +468,7 @@ pub fn parse_eft(raw_text: &str) -> ShipFit {
         }
         prev_blank = false;
 
-        if !seen_header
-            && let Some((hull, fit_name)) = parse_eft_header(line)
-        {
+        if !seen_header && let Some((hull, fit_name)) = parse_eft_header(line) {
             fit.hull = hull;
             fit.fit_name = fit_name;
             seen_header = true;
@@ -1226,6 +1224,8 @@ pub fn validate_module_addition(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
 
     #[test]
@@ -1247,6 +1247,7 @@ mod tests {
         assert_eq!(calculate_layer_ehp(f64::NAN, &resists), 0.0);
     }
 
+    #[allow(clippy::cognitive_complexity)]
     #[test]
     fn parse_eft_handles_headers_racks_charges_offline_drones_and_cargo() {
         let eft = "\
@@ -1345,8 +1346,8 @@ Nanite Repair Paste x50
             slot_kind: "Low".to_string(),
         });
         let stats_with_dcu = calculate_fit_stats(&fit);
-        let grp_err = validate_module_addition(&fit, &stats_with_dcu, "Damage Control II")
-            .unwrap_err();
+        let grp_err =
+            validate_module_addition(&fit, &stats_with_dcu, "Damage Control II").unwrap_err();
         assert!(grp_err.contains("Module group limit reached"));
 
         // Fill remaining low slots to trigger slot capacity rejection
@@ -1361,8 +1362,7 @@ Nanite Repair Paste x50
             });
         }
         let full_stats = calculate_fit_stats(&fit);
-        let cap_err =
-            validate_module_addition(&fit, &full_stats, "Gyrostabilizer II").unwrap_err();
+        let cap_err = validate_module_addition(&fit, &full_stats, "Gyrostabilizer II").unwrap_err();
         assert!(cap_err.contains("No more Low slots available"));
 
         // Hull with 0 launcher hardpoints rejects launchers (or test hardpoint cap via stats)

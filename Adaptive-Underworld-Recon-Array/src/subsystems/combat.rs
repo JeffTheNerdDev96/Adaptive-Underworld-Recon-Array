@@ -2323,6 +2323,7 @@ impl CombatService {
 mod tests {
     use super::*;
 
+    #[allow(clippy::cognitive_complexity)]
     #[test]
     fn parse_combat_line_incoming_and_outgoing_damage() {
         let out_line = "[ 2026.05.01 12:00:00 ] (combat) <color=0xff00ffff>450</color> to Guristas Pithum - Heavy Pulse Laser II - Penetrates";
@@ -2359,6 +2360,7 @@ mod tests {
         assert_eq!(sentry_v.damage_type, DamageType::Thermal);
     }
 
+    #[allow(clippy::cognitive_complexity)]
     #[test]
     fn parse_combat_line_ewar_repair_cap_destruction_mining() {
         let ewar_line = "[ 2026.05.01 12:01:00 ] (combat) Warp scramble attempt from Tackler [Stiletto] to You!";
@@ -2370,7 +2372,8 @@ mod tests {
         assert_eq!(ew.attacker, "Tackler");
         assert_eq!(ew.attacker_ship, "Stiletto");
 
-        let rep_line = "[ 2026.05.01 12:01:01 ] (combat) 640 remote shield boosted to You - Logi Pilot";
+        let rep_line =
+            "[ 2026.05.01 12:01:01 ] (combat) 640 remote shield boosted to You - Logi Pilot";
         let Some(CombatEvent::Repair(rep)) = parse_combat_line(rep_line) else {
             panic!("expected repair event");
         };
@@ -2408,7 +2411,8 @@ mod tests {
     #[test]
     fn ingest_event_deduplicates_volleys_and_dual_routes_cap_neut() {
         let mut svc = CombatService::new();
-        let line = "[ 2026.05.01 12:02:00 ] (combat) 500 from Alpha [Sabre] - 200mm AutoCannon II - Hits";
+        let line =
+            "[ 2026.05.01 12:02:00 ] (combat) 500 from Alpha [Sabre] - 200mm AutoCannon II - Hits";
         let ev1 = parse_combat_line(line).expect("valid damage line");
         let ev2 = parse_combat_line(line).expect("valid duplicate damage line");
 
@@ -2434,6 +2438,7 @@ mod tests {
         assert_eq!(m.active_ewar_rows[0].intensity, "300 GJ");
     }
 
+    #[allow(clippy::cognitive_complexity)]
     #[test]
     fn metrics_aggregates_rolling_dps_profiles_attackers_sparklines_and_ewar() {
         let mut svc = CombatService::new();

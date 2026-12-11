@@ -1313,7 +1313,10 @@ mod tests {
         let mono = synthesize_chime_mono(notes, 1000.0, gain);
         assert_eq!(mono.len(), 110 + 20 + 130 + 20);
         assert_eq!(mono[0], 0.0);
-        assert!(mono.iter().all(|&s| s.is_finite() && s.abs() <= gain + 1e-6));
+        assert!(
+            mono.iter()
+                .all(|&s| s.is_finite() && s.abs() <= gain + 1e-6)
+        );
         assert!(mono[110..130].iter().all(|&s| s == 0.0));
 
         assert_eq!(f32_to_i16(0.0), 0);

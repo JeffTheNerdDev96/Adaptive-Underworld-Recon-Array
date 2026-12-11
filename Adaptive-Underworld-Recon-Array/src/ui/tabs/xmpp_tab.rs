@@ -330,9 +330,11 @@ fn flatten_single_line(s: &str) -> String {
 /// Renders the right-aligned XMPP connection status pill.
 fn show_connection_status_pill(ui: &mut egui::Ui, state: &XmppConnectionState) {
     let (txt, fg, bg) = match state {
-        XmppConnectionState::Disconnected => {
-            ("● Offline".to_string(), theme::BONE_MUTED, theme::VOID_PANEL)
-        }
+        XmppConnectionState::Disconnected => (
+            "● Offline".to_string(),
+            theme::BONE_MUTED,
+            theme::VOID_PANEL,
+        ),
         XmppConnectionState::Connecting => (
             "● Connecting...".to_string(),
             theme::HUD_AMBER,
@@ -376,11 +378,7 @@ fn show_session_credentials_row(ui: &mut egui::Ui, state: &mut XmppTabState) {
 }
 
 /// Renders the host/port override, TLS options, and Connect/Disconnect controls.
-fn show_session_transport_row(
-    ui: &mut egui::Ui,
-    state: &mut XmppTabState,
-    xmpp: &mut XmppService,
-) {
+fn show_session_transport_row(ui: &mut egui::Ui, state: &mut XmppTabState, xmpp: &mut XmppService) {
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Host:").small());
         ui.add(

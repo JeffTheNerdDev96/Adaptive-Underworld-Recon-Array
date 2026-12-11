@@ -543,7 +543,10 @@ fn draw_proximity_alerts_section(
             ui.checkbox(&mut config.alert_sound_enabled, "Audio alert chimes");
             ui.checkbox(&mut config.desktop_alerts_enabled, "Desktop threat alerts");
             ui.checkbox(&mut config.feed_in_range_only, "Show in-range only");
-            ui.checkbox(&mut config.feed_hide_system_clears, "Hide System Clear (CLR)");
+            ui.checkbox(
+                &mut config.feed_hide_system_clears,
+                "Hide System Clear (CLR)",
+            );
         });
     });
 }
@@ -656,9 +659,17 @@ fn draw_intel_header_bar(ui: &mut egui::Ui, state: &mut IntelTabState, intel: &m
         );
         ui.add_space(6.0);
         let (pill_txt, pill_fg, pill_bg) = if intel.monitoring_active {
-            ("● WATCHING LOGS", theme::STATUS_ONLINE, theme::STATUS_ONLINE_BG)
+            (
+                "● WATCHING LOGS",
+                theme::STATUS_ONLINE,
+                theme::STATUS_ONLINE_BG,
+            )
         } else {
-            ("○ LOG WATCHER STANDBY", theme::BONE_MUTED, theme::VOID_PANEL)
+            (
+                "○ LOG WATCHER STANDBY",
+                theme::BONE_MUTED,
+                theme::VOID_PANEL,
+            )
         };
         let pill_btn = egui::Button::new(RichText::new(pill_txt).color(pill_fg).strong().small())
             .fill(pill_bg)

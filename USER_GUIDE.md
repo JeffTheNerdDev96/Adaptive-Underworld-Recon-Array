@@ -427,6 +427,8 @@ Connections use TLS. The password and tokens are cleared from the fields when yo
 - **Channel Text**: type and press Enter or click **Send** to message your current channel. **Clear View** deletes the messages shown.
 - **Demo Msg** adds a sample message.
 
+**TeamSpeak shortcut.** Prefer TeamSpeak? Click **Open in TeamSpeak...**, choose the client version, enter the server host, port (default `9987`), and an optional channel name or numeric ID, then click **Open TeamSpeak**. A.U.R.A. builds a `ts3server://`, `tsserver://`, or `teamspeak://` join link and hands it to the TeamSpeak client installed on your system. It does not connect to TeamSpeak or store server credentials. If no TeamSpeak client is installed or the URL handler is not registered, use **Copy Link** and paste it into TeamSpeak.
+
 ## Links in Chat
 
 In XMPP, **PAP Link** appears for broadcast pings with an HTTP or HTTPS PAP URL. In VOIP, HTTP and HTTPS URLs in channel text are clickable. These links open in your default browser.

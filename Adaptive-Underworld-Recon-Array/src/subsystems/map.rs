@@ -529,8 +529,12 @@ impl EveMap {
         let regions = decode_regions(&mut r);
         let (systems, id_to_idx) = decode_systems(&mut r, regions.len());
         let sys_count = systems.len();
-        let sorted_name_indices =
-            decode_index_table(&mut r, sys_count, sys_count, "sorted name index out of bounds");
+        let sorted_name_indices = decode_index_table(
+            &mut r,
+            sys_count,
+            sys_count,
+            "sorted name index out of bounds",
+        );
         let multi_word_count = read_bin_count(&mut r, "multi-word count overflow");
         let multi_word_indices = decode_index_table(
             &mut r,
@@ -1150,14 +1154,7 @@ mod tests {
                 .cmp(&systems[b as usize].name_lower)
         });
 
-        let undirected: &[(u16, u16)] = &[
-            (0, 1),
-            (1, 2),
-            (2, 3),
-            (0, 4),
-            (4, 5),
-            (5, 3),
-        ];
+        let undirected: &[(u16, u16)] = &[(0, 1), (1, 2), (2, 3), (0, 4), (4, 5), (5, 3)];
         let mut lists = vec![Vec::<u16>::new(); systems.len()];
         for &(u, v) in undirected {
             lists[usize::from(u)].push(v);
@@ -1186,7 +1183,10 @@ mod tests {
     #[test]
     fn sanitize_and_lookup_handle_html_and_ids() {
         let map = sample_map();
-        assert_eq!(sanitize_system_query("<url=showinfo:5//30000001>Alpha</url>"), "Alpha");
+        assert_eq!(
+            sanitize_system_query("<url=showinfo:5//30000001>Alpha</url>"),
+            "Alpha"
+        );
         assert_eq!(sanitize_system_query("  (Beta)! "), "Beta");
         assert_eq!(map.lookup_id("alpha"), Some(3000_0001));
         assert_eq!(map.lookup_id("30000004"), Some(3000_0004));
@@ -1217,7 +1217,10 @@ mod tests {
         let via_low_null = map
             .find_route("Alpha", "Delta", &avoided, RouteMode::Shortest)
             .expect("fallback low/null route");
-        assert_eq!(via_low_null.hops, vec!["Alpha", "LowGate", "NullPipe", "Delta"]);
+        assert_eq!(
+            via_low_null.hops,
+            vec!["Alpha", "LowGate", "NullPipe", "Delta"]
+        );
         assert_eq!(via_low_null.lowsec_count, 1);
         assert_eq!(via_low_null.nullsec_count, 1);
 
@@ -1271,9 +1274,18 @@ mod tests {
     #[test]
     fn route_edge_cost_matches_security_policies() {
         assert_eq!(route_edge_cost(RouteMode::Shortest, -1.0, false), Some(1));
-        assert_eq!(route_edge_cost(RouteMode::PreferHighsec, 0.5, false), Some(1));
-        assert_eq!(route_edge_cost(RouteMode::PreferHighsec, 0.2, false), Some(25));
-        assert_eq!(route_edge_cost(RouteMode::PreferHighsec, 0.0, false), Some(60));
+        assert_eq!(
+            route_edge_cost(RouteMode::PreferHighsec, 0.5, false),
+            Some(1)
+        );
+        assert_eq!(
+            route_edge_cost(RouteMode::PreferHighsec, 0.2, false),
+            Some(25)
+        );
+        assert_eq!(
+            route_edge_cost(RouteMode::PreferHighsec, 0.0, false),
+            Some(60)
+        );
         assert_eq!(route_edge_cost(RouteMode::AvoidLowNull, 0.2, false), None);
         assert_eq!(route_edge_cost(RouteMode::AvoidLowNull, 0.2, true), Some(1));
     }

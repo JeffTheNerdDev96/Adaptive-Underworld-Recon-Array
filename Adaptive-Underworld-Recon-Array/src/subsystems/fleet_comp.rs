@@ -992,8 +992,16 @@ mod tests {
         assert!(m.primary_order[1].starts_with("2. Logistics"));
         assert!(m.primary_order[2].starts_with("3. Interdictors / Tackle"));
         assert!(m.primary_order[3].starts_with("4. Mainline DPS"));
-        assert!(m.tactical_notes.iter().any(|n| n.contains("Numbers Advantage")));
-        assert!(m.tactical_notes.iter().any(|n| n.contains("T2 Recon / EWAR Threat")));
+        assert!(
+            m.tactical_notes
+                .iter()
+                .any(|n| n.contains("Numbers Advantage"))
+        );
+        assert!(
+            m.tactical_notes
+                .iter()
+                .any(|n| n.contains("T2 Recon / EWAR Threat"))
+        );
 
         let rows = preformat_matchup_role_rows(&m);
         assert_eq!(rows.len(), FLEET_ROLE_ORDER.len());

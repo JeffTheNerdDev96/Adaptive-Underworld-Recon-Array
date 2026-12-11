@@ -2001,8 +2001,9 @@ fn xmpp_handle_iq_set(
             meta.to_attr,
             xml_escape(meta.iq_id)
         );
-        tls_write_and_flush(tls, ack.as_bytes())
-            .map_err(|e| SessionOutcome::TransientError(format!("Roster ack write failed: {}", e)))?;
+        tls_write_and_flush(tls, ack.as_bytes()).map_err(|e| {
+            SessionOutcome::TransientError(format!("Roster ack write failed: {}", e))
+        })?;
     } else if !meta.iq_id.is_empty() {
         let err_reply = format!(
             "<iq{} id='{}' type='error'><error type='auth'><forbidden xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/></error></iq>",
@@ -2103,8 +2104,7 @@ fn xmpp_handle_iq_result_or_error(
     if meta.iq_id == "bm_init" || elem_has_xmlns(elem, "storage:bookmarks") {
         xmpp_handle_bookmarks_result(tls, elem, ctx, session_rooms, emitter)?;
     }
-    if meta.iq_id == "disco_muc" || elem_has_xmlns(elem, "http://jabber.org/protocol/disco#items")
-    {
+    if meta.iq_id == "disco_muc" || elem_has_xmlns(elem, "http://jabber.org/protocol/disco#items") {
         let rooms = parse_directory_rooms(elem);
         if !rooms.is_empty() {
             emitter.emit(XmppEvent::DirectoryDiscovered(rooms), false);
@@ -2445,11 +2445,26 @@ mod tests {
 
     #[test]
     fn classify_ping_urgency_priority_order() {
-        assert_eq!(classify_ping_urgency("just saying hello"), PingUrgency::Normal);
-        assert_eq!(classify_ping_urgency("Hostile cyno in 1DQ1-A"), PingUrgency::Intel);
-        assert_eq!(classify_ping_urgency("Formup in staging now"), PingUrgency::Formup);
-        assert_eq!(classify_ping_urgency("Armor timer stratop"), PingUrgency::StratOp);
-        assert_eq!(classify_ping_urgency("MAX DUDES CTA formup"), PingUrgency::Cta);
+        assert_eq!(
+            classify_ping_urgency("just saying hello"),
+            PingUrgency::Normal
+        );
+        assert_eq!(
+            classify_ping_urgency("Hostile cyno in 1DQ1-A"),
+            PingUrgency::Intel
+        );
+        assert_eq!(
+            classify_ping_urgency("Formup in staging now"),
+            PingUrgency::Formup
+        );
+        assert_eq!(
+            classify_ping_urgency("Armor timer stratop"),
+            PingUrgency::StratOp
+        );
+        assert_eq!(
+            classify_ping_urgency("MAX DUDES CTA formup"),
+            PingUrgency::Cta
+        );
         assert_eq!(
             classify_ping_urgency("CTA cancelled - stand down"),
             PingUrgency::StandDown
@@ -2523,10 +2538,16 @@ mod tests {
         );
 
         let leave = build_muc_leave_stanza("fleet@conf.ex", "Pilot");
-        assert_eq!(leave, "<presence to='fleet@conf.ex/Pilot' type='unavailable'/>");
+        assert_eq!(
+            leave,
+            "<presence to='fleet@conf.ex/Pilot' type='unavailable'/>"
+        );
 
         let msg = build_chat_message_stanza("peer@ex", "1 < 2", false);
-        assert_eq!(msg, "<message to='peer@ex' type='chat'><body>1 &lt; 2</body></message>");
+        assert_eq!(
+            msg,
+            "<message to='peer@ex' type='chat'><body>1 &lt; 2</body></message>"
+        );
 
         let ping = build_keepalive_ping_iq("ex.com", 7);
         assert!(ping.contains("id='aura_ping_7'"));
@@ -2572,11 +2593,17 @@ mod tests {
 
         let s2 = "<proceed xmlns='urn:ietf:params:xml:ns:xmpp-tls'/>trailing";
         let end = find_handshake_match_end(s2, &["<proceed", "<failure"]).expect("matches proceed");
-        assert_eq!(&s2[..end], "<proceed xmlns='urn:ietf:params:xml:ns:xmpp-tls'/>");
+        assert_eq!(
+            &s2[..end],
+            "<proceed xmlns='urn:ietf:params:xml:ns:xmpp-tls'/>"
+        );
 
         let s3 = "<success xmlns='urn:ietf:params:xml:ns:xmpp-sasl'>abc</success>next";
         let end3 = find_handshake_match_end(s3, &["<success"]).expect("matches success");
-        assert_eq!(&s3[..end3], "<success xmlns='urn:ietf:params:xml:ns:xmpp-sasl'>abc</success>");
+        assert_eq!(
+            &s3[..end3],
+            "<success xmlns='urn:ietf:params:xml:ns:xmpp-sasl'>abc</success>"
+        );
     }
 
     #[test]
@@ -2631,7 +2658,10 @@ mod tests {
         assert_eq!(rooms[0], ("ops@conf.ex".to_string(), "Pilot".to_string()));
         assert_eq!(
             rooms[1],
-            ("broadcasts@conference.ex.com".to_string(), "Pilot".to_string())
+            (
+                "broadcasts@conference.ex.com".to_string(),
+                "Pilot".to_string()
+            )
         );
 
         apply_room_cmd_to_state(

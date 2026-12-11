@@ -21,6 +21,17 @@ This edition is in active development as **`v1.0.0-beta`** for launch alongside 
 
 - **GitHub Issue Templates (`.github/ISSUE_TEMPLATE/`):**
   - Added structured Bug report, Feature request, and Question / support issue forms, plus a config that links to SECURITY.md, USER_GUIDE.md, and CONTRIBUTING.md.
+- **TeamSpeak Launch Shortcut (`src/core/links.rs`, `src/ui/tabs/voip_tab.rs`):**
+  - Added an **Open in TeamSpeak...** button and dialog to the VOIP tab. It builds a `ts3server://`, `tsserver://`, or `teamspeak://` join link from the server host, port, and optional channel, then opens it with the installed TeamSpeak client. A.U.R.A. does not connect to TeamSpeak or store server credentials.
+
+#### Tooling
+
+- **Rust 1.100.1 Compliance & Repository Cleanup (`rust-toolchain.toml`, `Adaptive-Underworld-Recon-Array/Cargo.toml`, `.github/workflows/ci.yml`, `tools/ci/`):**
+  - Pinned Rust 1.100.1 and set `rust-version = "1.100.1"`; Rust 1.100.0 is not supported because 1.100.1 fixes the Iterator inference regression ([rust-lang/rust#166229](https://github.com/rust-lang/rust/issues/166229)).
+  - Applied rustfmt 1.100.1 formatting and added test-only clippy allow attributes so the production crate passes public formatting and clippy checks without private tooling configs.
+  - Added a basic public CI workflow at `.github/workflows/ci.yml` that runs fmt, clippy, build check, and unit tests on Rust 1.100.1 without a `tools/` dependency.
+  - Moved the in-depth CI, lint, format, and debug tooling to the git-ignored `tools/` tree (`tools/ci/check.ps1`, `tools/ci/clippy.toml`, `tools/ci/rustfmt.toml`, and the full `tools/ci/ci.yml`).
+  - Updated README, developer guide, and installers to require Rust 1.100.1+.
 
 ### 2026-12-10
 
