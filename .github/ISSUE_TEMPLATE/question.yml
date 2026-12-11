@@ -1,0 +1,80 @@
+name: Question / support
+description: Ask for help using A.U.R.A. Standard Edition.
+title: "[Question]: "
+labels: ["question"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before opening a question, check the [User Guide](https://github.com/JeffTheNerdDev96/Adaptive-Underworld-Recon-Array/blob/main/USER_GUIDE.md), the [Troubleshooting](https://github.com/JeffTheNerdDev96/Adaptive-Underworld-Recon-Array/blob/main/USER_GUIDE.md#troubleshooting) section, and existing issues.
+
+        Do not post passwords, tokens, JIDs, character names, or other personal data.
+
+  - type: input
+    id: version
+    attributes:
+      label: A.U.R.A. version
+      placeholder: "1.0.0-beta"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Operating system
+      options:
+        - Windows 11
+        - Windows 10
+        - Linux (X11)
+        - Linux (Wayland)
+        - macOS
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Live Intel Radar
+        - Combat Threat HUD
+        - D-Scan
+        - Composition
+        - Map
+        - Anokis
+        - Utilities
+        - Fitting
+        - XMPP
+        - VOIP
+        - Settings / UI
+        - Build / install
+        - Documentation
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: question
+    attributes:
+      label: Your question
+      description: What are you trying to do?
+    validations:
+      required: true
+
+  - type: textarea
+    id: tried
+    attributes:
+      label: What have you tried?
+      description: Settings, docs, or workarounds you have already checked.
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or screenshots
+      description: Sanitize any personal data first.
+      render: text
+    validations:
+      required: false

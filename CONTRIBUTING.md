@@ -31,7 +31,7 @@ Test on Windows, Linux, and macOS. Report:
 - Log parsing errors, with a sanitized sample line.
 - Audio or TLS failures, with the server type and error message.
 
-Open reports in [GitHub Issues](https://github.com/JeffTheNerdDev96/Adaptive-Underworld-Recon-Array/issues).
+Open reports in [GitHub Issues](https://github.com/JeffTheNerdDev96/Adaptive-Underworld-Recon-Array/issues) using the Bug report, Feature request, or Question / support template.
 
 ### 2. Parser Samples
 

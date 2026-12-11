@@ -1,0 +1,87 @@
+name: Feature request
+description: Suggest an improvement for A.U.R.A. Standard Edition.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the suggestion. Please describe the problem first, then the proposed solution.
+
+        This repository is the **Standard Edition**: offline-first, no ESI calls, no telemetry, and no AI/LLM features. Any network feature must use only the XMPP or Mumble clients the user starts, and credentials must never be written to disk. See [CONTRIBUTING.md](https://github.com/JeffTheNerdDev96/Adaptive-Underworld-Recon-Array/blob/main/CONTRIBUTING.md).
+
+  - type: checkboxes
+    id: preflight
+    attributes:
+      label: Pre-flight checklist
+      options:
+        - label: I searched existing issues and this is not a duplicate.
+          required: true
+        - label: I read the scope rules in CONTRIBUTING.md.
+          required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Live Intel Radar
+        - Combat Threat HUD
+        - D-Scan
+        - Composition
+        - Map
+        - Anokis
+        - Utilities
+        - Fitting
+        - XMPP
+        - VOIP
+        - Settings / UI
+        - Build / install
+        - Documentation
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What are you trying to do, and what gets in the way?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the behavior or UI you would like.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Other tools, workarounds, or designs you have tried.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: Scope confirmation
+      options:
+        - label: This feature does not require ESI, telemetry, or AI/LLM services.
+          required: true
+        - label: If this feature uses the network, it uses only a user-started XMPP or Mumble TLS connection.
+          required: true
+        - label: This feature does not require writing credentials to disk.
+          required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Mockups, examples from other tools, or implementation notes.
+    validations:
+      required: false

@@ -17,6 +17,11 @@ This edition is in active development as **`v1.0.0-beta`** for launch alongside 
   - Standardized license references to `AGPL-3.0-or-later` in `LEGAL.md` and `CREDITS.md`, and merged the duplicate `LEGAL.md` H1 into a single heading with subtitle.
   - Tightened the `README.md` intro and roadmap, clarified the clone/build paths, and added `CODE_OF_CONDUCT.md` to the documentation list.
 
+#### Added
+
+- **GitHub Issue Templates (`.github/ISSUE_TEMPLATE/`):**
+  - Added structured Bug report, Feature request, and Question / support issue forms, plus a config that links to SECURITY.md, USER_GUIDE.md, and CONTRIBUTING.md.
+
 ### 2026-12-10
 
 #### Changed

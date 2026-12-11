@@ -1,0 +1,139 @@
+name: Bug report
+description: Report a reproducible bug in A.U.R.A. Standard Edition.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. Please fill in as much detail as you can.
+
+        Before you continue:
+        - Search existing issues to avoid duplicates.
+        - Read the [User Guide](https://github.com/JeffTheNerdDev96/Adaptive-Underworld-Recon-Array/blob/main/USER_GUIDE.md) and [Troubleshooting](https://github.com/JeffTheNerdDev96/Adaptive-Underworld-Recon-Array/blob/main/USER_GUIDE.md#troubleshooting) sections.
+        - Remove passwords, tokens, JIDs, character names, and other personal data from logs and screenshots.
+        - Do not report security vulnerabilities here. Follow [SECURITY.md](https://github.com/JeffTheNerdDev96/Adaptive-Underworld-Recon-Array/blob/main/SECURITY.md).
+
+  - type: checkboxes
+    id: preflight
+    attributes:
+      label: Pre-flight checklist
+      options:
+        - label: I searched existing issues and this is not a duplicate.
+          required: true
+        - label: I am using the Standard Edition (Rust) and not the Python/AI edition.
+          required: true
+        - label: I removed credentials and personal data from everything I pasted.
+          required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: A.U.R.A. version
+      description: Shown in the top bar or the About & Credits window.
+      placeholder: "1.0.0-beta"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Operating system
+      options:
+        - Windows 11
+        - Windows 10
+        - Linux (X11)
+        - Linux (Wayland)
+        - macOS
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install
+    attributes:
+      label: Install method
+      options:
+        - Installer script
+        - Portable mode (AURA_PORTABLE=1)
+        - Built from source
+        - Prebuilt release binary
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Which tab or part of the app is affected?
+      options:
+        - Live Intel Radar
+        - Combat Threat HUD
+        - D-Scan
+        - Composition
+        - Map
+        - Anokis
+        - Utilities
+        - Fitting
+        - XMPP
+        - VOIP
+        - Settings / UI
+        - Build / install
+        - Documentation
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Give the shortest reliable sequence.
+      placeholder: |
+        1. Open the ...
+        2. Click ...
+        3. Paste ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs, errors, or sample input
+      description: |
+        Paste sanitized output. For parser issues, include a sample line or block.
+        For crashes, include `crash.log` from `%LOCALAPPDATA%\JeffTheNerdDev96\AURA\data\logs\` on Windows (or the equivalent platform path).
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: Screenshots or recordings
+      description: Drag and drop images here if they help explain the problem.
+    validations:
+      required: false
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Anything else that might help, such as window size, settings, or whether log monitoring was on.
+    validations:
+      required: false

@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/JeffTheNerdDev96/Adaptive-Underworld-Recon-Array/blob/main/SECURITY.md
+    about: Do not open a public issue with exploit details. Follow the security policy.
+  - name: User guide and troubleshooting
+    url: https://github.com/JeffTheNerdDev96/Adaptive-Underworld-Recon-Array/blob/main/USER_GUIDE.md
+    about: Setup, settings, tab usage, and common fixes.
+  - name: Contributing and scope rules
+    url: https://github.com/JeffTheNerdDev96/Adaptive-Underworld-Recon-Array/blob/main/CONTRIBUTING.md
+    about: Scope rules, testing, parser samples, and pull requests.
