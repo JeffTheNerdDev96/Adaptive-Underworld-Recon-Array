@@ -1,11 +1,11 @@
 # Adaptive Underworld Recon Array (A.U.R.A.) — Standard Edition
 
 > [!NOTE]
-> This Rust build is the most advanced, stable, and feature-complete version of A.U.R.A. At this point it will often lead the Python edition and is, in my opinion, the better project overall. The Python edition ([A.U.R.A-eve-tool](https://github.com/JeffTheNerdDev96/A.U.R.A-eve-tool)) is still being developed and expanded, though around full release it may evolve into an optional sidecar add-on that attaches to this Rust application rather than remaining a full standalone app.
+> This Rust build is the most advanced, stable, and feature-complete edition of A.U.R.A. It usually leads the Python edition, which is still in development and may eventually become an optional sidecar add-on to this app instead of a standalone application.
 
 A.U.R.A. is an unofficial desktop tool for EVE Online, written in Rust with `eframe`/`egui`. Version 1.0.0-beta.
 
-This is the **Standard Edition**. It has no AI, LLM, or local model features. The Python edition with an AI copilot is a separate project: [A.U.R.A-eve-tool](https://github.com/JeffTheNerdDev96/A.U.R.A-eve-tool).
+This is the **Standard Edition**: no AI, LLM, or local model features. The Python edition with an AI copilot is a separate project: [A.U.R.A-eve-tool](https://github.com/JeffTheNerdDev96/A.U.R.A-eve-tool).
 
 A.U.R.A. is not affiliated with, endorsed by, or sponsored by Fenris Creations, FC Games, or CCP. EVE Online and related marks are trademarks of Fenris Creations.
 
@@ -92,12 +92,12 @@ Use the current stable Rust toolchain. See [build requirements](DEVELOPER.md#bui
 
 ```bash
 git clone https://github.com/JeffTheNerdDev96/Adaptive-Underworld-Recon-Array.git
-cd Adaptive-Underworld-Recon-Array/Adaptive-Underworld-Recon-Array
+cd Adaptive-Underworld-Recon-Array/Adaptive-Underworld-Recon-Array  # repo root -> crate folder
 
 cargo run --release
 ```
 
-The binary is written to `Adaptive-Underworld-Recon-Array/target/release/`. On Windows it is `aura.exe`.
+The binary is written to the crate's `target/release/` folder. On Windows it is `aura.exe`.
 
 Linux and macOS build requirements are listed in [DEVELOPER.md](DEVELOPER.md). Programs needed at run time on Linux (clipboard, notifications) are listed in [USER_GUIDE.md](USER_GUIDE.md#requirements).
 
@@ -141,14 +141,14 @@ The separate integration-test crate is local and is not included in a fresh clon
 
 ### Rust & Python Direction
 
-- This Standard Edition (written in Rust) excludes AI by design and serves as the core heuristic and deterministic base application, whereas the Python edition grew out of earlier experiments and AI integrations.
-- Full betas of both editions will be released so AI development stays independent and does not affect the Rust application.
-- The long-term setup is not set in stone yet. The Rust Standard Edition and the Python AI-assisted edition may simply remain two separate standalone applications. Another option under consideration is turning the Python repository into an optional sidecar add-on extension that bolts onto this Rust framework, giving AI features a more robust and stable base. Which direction this takes will depend on user feedback, support, and how development progresses.
+- The Rust Standard Edition excludes AI by design and is the core deterministic base application. The Python edition grew out of earlier experiments and AI integrations.
+- Both editions will ship full betas, so AI development stays independent of the Rust application.
+- The two editions may remain separate standalone apps. The Python edition may also become an optional sidecar add-on to the Rust application. User feedback, support, and development progress will decide the direction.
 
-### Platform Support & Linux Repo Discontinuation
+### Platform Support
 
-- The separate Linux repository has been discontinued. Both the Rust and Python editions now support **Windows** and **Linux**, and this Rust edition also includes **macOS** support.
-- **macOS note:** macOS is not actively tested yet. Support is currently focused on ensuring the build and packaging paths exist in theory. If you are a macOS user and want to help test, any feedback or error reports are welcome. Once full production release gets closer, macOS builds will be tested more heavily alongside the three primary bare-metal test environments (**Windows 11**, **Fedora**, and **Ubuntu**).
+- Both editions support **Windows** and **Linux**. This Rust edition also supports **macOS**. The separate Linux repository has been discontinued.
+- **macOS note:** macOS builds are not actively tested yet; only the build and packaging paths are in place. Testing will expand as full production release approaches, alongside **Windows 11**, **Fedora**, and **Ubuntu**. macOS users are welcome to report issues.
 
 ### Release Timeline & Versioning
 
@@ -165,6 +165,7 @@ The separate integration-test crate is local and is not included in a fresh clon
 - [SECURITY.md](SECURITY.md): security and privacy behavior
 - [LEGAL.md](LEGAL.md): license, trademarks, and disclaimers
 - [CONTRIBUTING.md](CONTRIBUTING.md): how to contribute
+- [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md): community standards
 - [CHANGELOG.md](CHANGELOG.md): release history
 - [CREDITS.md](CREDITS.md): data sources, libraries, and acknowledgements
 

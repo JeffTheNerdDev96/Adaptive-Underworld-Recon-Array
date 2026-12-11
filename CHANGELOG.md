@@ -7,6 +7,16 @@ This edition is in active development as **`v1.0.0-beta`** for launch alongside 
 
 ## [v1.0.0-beta] — In Development
 
+### 2026-12-11
+
+#### Documentation
+
+- **Documentation Clarity & Accuracy Pass (`README.md`, `USER_GUIDE.md`, `DEVELOPER.md`, `LEGAL.md`, `CREDITS.md`):**
+  - Corrected `USER_GUIDE.md` Settings: **Alert Hops** is `0–20`, added the missing **Auto-Scale to Window** row, and clarified the Multibox and UI Scale descriptions.
+  - Updated `DEVELOPER.md` to match the current code: repository-root layout, async audio-device enumeration, 50 Hz PTT poller, reactive repaint cadence, zeroized credentials, and the committed `Cargo.lock` MSRV (Rust 1.88; 1.89 on Linux via `rfd`/`ashpd`).
+  - Standardized license references to `AGPL-3.0-or-later` in `LEGAL.md` and `CREDITS.md`, and merged the duplicate `LEGAL.md` H1 into a single heading with subtitle.
+  - Tightened the `README.md` intro and roadmap, clarified the clone/build paths, and added `CODE_OF_CONDUCT.md` to the documentation list.
+
 ### 2026-12-10
 
 #### Changed

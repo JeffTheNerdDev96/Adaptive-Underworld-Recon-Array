@@ -9,13 +9,15 @@ The Standard Edition is a Rust application built with `eframe`/`egui`. It makes 
 ## Repository Layout
 
 ```text
-AURA-RUST/                          # Repository root
+<repo-root>/                        # Repository root (clone folder: Adaptive-Underworld-Recon-Array)
 ├── README.md, USER_GUIDE.md, ...   # Documentation
 ├── release/
 │   ├── installers/                 # Platform install scripts (Windows, Linux, macOS)
 │   └── builds/                     # Signed release binaries, archives & checksums (git-ignored)
 ├── docs/assets/                    # Screenshots used in README.md
-├── tools/                          # Local build, release, and test/debug tooling (git-ignored)
+├── tools/                          # Local build, release, screenshot, and test/debug tooling (git-ignored)
+│   ├── build_release.ps1           # Windows build, Authenticode signing, packaging, and checksums
+│   ├── capture_screenshots.ps1     # Regenerates README screenshots in docs/assets/
 │   └── test-debug/                 # Standalone test suite and debug CLI (`aura-debug`)
 └── Adaptive-Underworld-Recon-Array/
     ├── Cargo.toml                  # Crate manifest (package: aura-rust, binary: aura)
@@ -23,7 +25,7 @@ AURA-RUST/                          # Repository root
     ├── assets/
     │   ├── brand/                  # app_icon.png, app_icon.ico, aura_mark.png
     │   └── fonts/                  # Orbitron-wght.ttf and its OFL license
-    ├── data/                       # Source SDE JSON datasets compiled at build time (see below)
+    ├── data/                       # Source JSON datasets embedded at build time (see below)
     ├── src/
     │   ├── main.rs                 # Binary entry point: window setup, app icon, log cleanup
     │   ├── lib.rs                  # Library crate (aura_rust) exposing core, subsystems, ui
@@ -32,14 +34,14 @@ AURA-RUST/                          # Repository root
     │   │   ├── config.rs           # AppConfig: atomic settings persistence (no credentials)
     │   │   ├── error_handler.rs    # AURA-ERR-xxxx codes, crash.log rotation, redaction, panic hook
     │   │   ├── events.rs           # Typed bounded EventBus for communication between tabs
-    │   │   ├── eve_data.rs         # Split lazy SDE loaders (ships, modules, market, PI, wormholes)
+    │   │   ├── eve_data.rs         # Split lazy SDE loaders (ships, modules, descriptions, market, PI, wormholes)
     │   │   ├── fast_hash.rs        # Zero-dependency FxHasher/FxHashMap/FxHashSet for internal tables
     │   │   ├── input_safety.rs     # Log file checks, incremental UTF-8/UTF-16 decoder
     │   │   ├── paths.rs            # Config, data, and log directories; portable mode
     │   │   ├── version.rs          # App name, version (from Cargo.toml), and upstream URLs
     │   │   └── xml_parser.rs       # Streaming XML parser for XMPP (rejects DOCTYPE/ENTITY)
     │   ├── subsystems/
-    │   │   ├── combat.rs           # Gamelog tailer, DPS windows, damage profile, EWAR
+    │   │   ├── combat.rs           # Gamelog tailer, DPS windows, damage profile, EWAR, repairs, cap, mining
     │   │   ├── dogma_engine.rs     # Dogma attribute and effect engine (eve_dogma.json)
     │   │   ├── dscan.rs            # D-Scan parser, class grouping, snapshot diff
     │   │   ├── fitting.rs          # EFT parser, fit validation, fit calculations
@@ -76,7 +78,7 @@ Every dataset is lazily initialized on first use via independent `OnceLock`s—c
 
 Other deferred work:
 
-- Audio device enumeration runs off the UI thread when the VOIP tab is opened or `connect()` is called.
+- Audio device enumeration runs asynchronously off the UI thread (`request_refresh_audio_devices`) when the VOIP tab is opened or `connect()` is called.
 - The Map subgraph is built on demand when the Map tab is opened (pilot jumps while on another tab record a pending focus instead of computing layout eagerly).
 - Full module descriptions (`module_descriptions.bin`) load lazily on first Fitting tab hover tooltip.
 
@@ -110,11 +112,11 @@ On Windows, notifications and clipboard access call Win32 directly and start no 
 
 ## Threading and Data Flow
 
-- A background log worker thread reads the Chatlogs and Gamelogs. It receives configuration changes from the UI and sends batches of results back through `crossbeam-channel`. The UI applies them about every 250 ms (`poll_subsystems` in `ui/app.rs`).
-- The XMPP and Mumble clients each run a session thread and send events to the UI through channels. Credentials are passed in as values and overwritten when the thread exits.
+- A background log worker thread polls the Chatlogs and Gamelogs about every 250 ms, receives configuration changes from the UI, and sends batches of results back through `crossbeam-channel`. The UI drains those batches each frame in `poll_subsystems` (`ui/app.rs`).
+- The XMPP and Mumble clients each run a session thread and send events to the UI through channels. Credentials are wrapped in `zeroize::Zeroizing` and zeroized when the thread exits.
 - The Mumble client uses `cpal` audio streams for capture and playback.
-- Global push-to-talk polling runs in the UI thread, in `ui/app.rs` (when another tab is open) and in `ui/tabs/voip_tab.rs`.
-- The app requests a repaint every 250 ms while monitoring is on or a connection is open.
+- Global push-to-talk polling runs on a 50 Hz background thread (`spawn_ptt_poller` in `ui/app.rs`) while connected in PTT mode. `ui/tabs/voip_tab.rs` also checks the key for the on-screen Hold to Talk button.
+- The app repaints on demand: the log worker requests a repaint when it sends a batch, and `schedule_periodic_repaints` schedules 2 s intel expiry/refresh, 80 ms VOIP level meters while the VOIP tab is open, and toast-expiry repaints.
 
 ---
 
@@ -122,7 +124,7 @@ On Windows, notifications and clipboard access call Win32 directly and start no 
 
 | Platform | Requirements |
 | :--- | :--- |
-| All | Current stable Rust. The crate uses edition 2024; dependencies can require a newer compiler than the edition minimum. The Windows lockfile includes dependencies that require Rust 1.88 or newer. |
+| All | Current stable Rust. The crate uses edition 2024. The committed `Cargo.lock` includes dependencies that require Rust 1.88 or newer (1.89 on Linux via `rfd`/`ashpd`). |
 | Windows | MSVC build tools. TLS uses the Windows SChannel API, so no OpenSSL is needed. |
 | Linux | `pkg-config` and development packages for OpenSSL (`libssl-dev`) and ALSA (`libasound2-dev`). `release/installers/install-linux.sh --install-deps` installs these on apt, dnf, pacman, and zypper systems. It also installs GTK 3, xkbcommon, Wayland, and XCB headers. |
 | macOS | Xcode command line tools. TLS uses Security.framework. |

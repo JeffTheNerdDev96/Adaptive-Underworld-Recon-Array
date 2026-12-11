@@ -101,7 +101,7 @@ A.U.R.A. synthesizes and unifies core concepts from the most trusted tools in th
 
 ## 7. License & Open Source Compliance
 
-A.U.R.A. is free and open-source software distributed under the terms of the **[GNU Affero General Public License Version 3 (AGPL-3.0)](LICENSE)**.
+A.U.R.A. is free and open-source software distributed under the terms of the **[GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later)](LICENSE)**.
 
 All third-party crates, libraries, and fonts remain the property of their respective copyright holders and are distributed under compatible open-source licenses (MIT, Apache-2.0, BSD-3-Clause, and SIL Open Font License 1.1).
 

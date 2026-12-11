@@ -1,5 +1,6 @@
 # Legal, Terms of Use, Regulatory Compliance & Operational Disclaimers
-# Adaptive Underworld Recon Array (A.U.R.A.) — Standard Edition
+
+**Adaptive Underworld Recon Array (A.U.R.A.) — Standard Edition**
 
 Product Version: `v1.0.0-beta` (Native Rust — Base Standard Edition, Zero AI)  
 Lead Architect & Maintainer: **JeffTheNerdDev96**
@@ -10,9 +11,9 @@ Lead Architect & Maintainer: **JeffTheNerdDev96**
 
 ## 1. Third-Party Licenses & Asset Boundaries
 
-A.U.R.A. source code is licensed under the **[GNU Affero General Public License Version 3 (AGPL-3.0)](LICENSE)**. Specific bundled assets and dependencies are governed by their respective independent licenses:
+A.U.R.A. source code is licensed under the **[GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later)](LICENSE)**. Specific bundled assets and dependencies are governed by their respective independent licenses:
 
-* **Application Core:** Licensed under **GNU AGPLv3**.
+* **Application Core:** Licensed under **GNU AGPL-3.0-or-later**.
 * **Third-Party Rust Crates:** Libraries compiled into this binary (e.g., `eframe`, `egui`, `serde`, `serde_json`, `native-tls`, `cpal`, `rusty-opus`, `crossbeam-channel`, `regex`, `chrono`, `directories`, `rfd`, `base64`, `zeroize`, plus build-time `image`) are governed by their respective upstream licenses. The full list is in `Adaptive-Underworld-Recon-Array/Cargo.toml` and `Cargo.lock`.
 * **Typography Assets:** Typefaces bundled within this application (including the Orbitron Font Family) are distributed under the **SIL Open Font License 1.1 (OFL-1.1)**. The original OFL license text and copyright notices are preserved intact within the repository (`Adaptive-Underworld-Recon-Array/assets/fonts/Orbitron-OFL.txt`).
 * **Zero AI Models or Weights:** The Standard Edition contains **no** machine learning models, neural network weights, LLM runtimes, or OCR binaries.
@@ -67,7 +68,7 @@ A.U.R.A. is designed and engineered strictly as an **out-of-process, passive des
 
 ## 7. MMO Virtual Asset Loss Clarification
 
-This section supplements the standard general disclaimer of warranty and limitation of liability under the GNU Affero General Public License Version 3 by clarifying risks inherent to MMO gameplay:
+This section supplements the standard general disclaimer of warranty and limitation of liability under the GNU Affero General Public License v3.0 or later by clarifying risks inherent to MMO gameplay:
 
 * **Complete and Unconditional In-Game Loss Waiver:** EVE Online is a non-consensual, permanent-loss sandbox environment where tactical miscalculations, software latency, heuristic inaccuracies, or situational awareness failures result in irreversible virtual property destruction. Under no circumstances and under no legal theory shall the authors, maintainers, contributors, or distributors of A.U.R.A. be held liable for any in-game destruction, tactical compromise, character penalty, asset forfeiture, or financial deficit occurring prior to, during, or subsequent to the use of this software.
 * **Scope of Excluded Virtual Assets:** This waiver explicitly covers the damage, unanchoring, reinforcement, destruction, theft, entrapment, or loss of any and all in-game items, currencies, and tactical positions, including without limitation supercapitals, capitals, subcapitals, modules, Upwell structures, wormhole chains, bookmarks, ISK, PLEX, implants, and sovereignty infrastructure.

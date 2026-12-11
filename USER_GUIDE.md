@@ -47,8 +47,8 @@ Open **Settings** in the top bar. Click **Save Settings** to save your changes.
 | :--- | :--- | :--- | :--- |
 | EVE Logs Directory | Auto-detected | Any folder | Folder that contains `Chatlogs/` and `Gamelogs/` |
 | Intel TTL (minutes) | 15 | 1–120 | How long an intel report stays active |
-| Alert Hops | 5 | 1–15 | Jump range for hostile alerts |
-| Multibox Clients | 4 | 1–32 | Maximum number of characters tracked |
+| Alert Hops | 5 | 0–20 | Jump range for hostile alerts (same as Alert Range in Radar Options) |
+| Multibox Clients | 4 | 1–32 | Maximum number of EVE clients (gamelogs) monitored at once |
 | Channel Filter | Intel Channels | See Radar Options | Which chat channels feed the radar |
 | Character | `Auto` | Character name, or `Auto` | Which character the radar tracks. `Auto` uses logs from multiple characters, subject to the multibox limit. |
 | Custom Keywords | `imperium, delve, horde, frt, winter, init, brave, snuff, standing, dock, recon, defense, scout, pvp` | Comma-separated | Channel-name keywords |
@@ -59,7 +59,8 @@ Open **Settings** in the top bar. Click **Save Settings** to save your changes.
 | Audio Alert Chimes | On | On / Off | Play alert sounds |
 | Alert Volume | 75% | 0–100% | Alert sound volume. **Test Chime** plays a sample. |
 | Desktop Notifications | On | On / Off | Show operating system notifications |
-| UI Scale | 1.0 | 0.75–1.75 | Interface size |
+| Auto-Scale to Window | On | On / Off | Scales the interface to the window size. UI Scale then acts as a multiplier. |
+| UI Scale | 1.0 | 0.75–1.75 | Interface scaling multiplier |
 | Global VOIP PTT Key | RightCtrl | See [VOIP](#voip) | Hotkey for push-to-talk |
 
 Some settings are saved as soon as you change them: Ansiblex bridges, and the VOIP transmit mode, VAD threshold, volume sliders, and PTT key. Radar Options are saved when you click **Done**. The Map **Avoid** list is stored when you plot a route and is written to disk the next time settings are saved or the app closes.
