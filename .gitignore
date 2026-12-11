@@ -9,6 +9,7 @@ aura_config.json
 logs/
 
 # OS & Editor files
+.opencode/
 .DS_Store
 Thumbs.db
 desktop.ini
