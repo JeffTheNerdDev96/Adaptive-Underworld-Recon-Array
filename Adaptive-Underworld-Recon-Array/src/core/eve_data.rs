@@ -616,9 +616,20 @@ pub struct MarketDataset {
     pub hauler_capacities: Vec<(String, f64)>,
 }
 
+/// Bundled Jita 4-4 market price snapshot covering published EVE item types.
+#[derive(Debug, Clone, Deserialize)]
+pub struct MarketPriceSnapshot {
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub retrieved: String,
+    pub prices: HashMap<String, f64>,
+}
+
 /// Indexed view over [`MarketDataset`] supporting fast case-insensitive ore and price lookups.
 pub struct MarketIndex {
     pub dataset: MarketDataset,
+    pub item_price_snapshot: MarketPriceSnapshot,
     ore_lower_index: FxHashMap<String, String>,
     ore_names_sorted: Vec<String>,
     ore_names_desc: Vec<(String, String)>, // (lower, canonical), sorted by len desc then canonical asc
@@ -668,19 +679,27 @@ fn build_ore_indexes(ore_table: &HashMap<String, HashMap<String, f64>>) -> OreIn
     (ore_lower_index, ore_names_sorted, ore_names_desc)
 }
 
-/// Builds the combined lowercase price map and sorted price list from baseline items and minerals.
-fn build_item_price_indexes(market: &MarketDataset) -> ItemPriceIndexBundle {
-    let price_cap = market.baseline_item_prices.len() + market.mineral_prices.len();
+/// Builds the combined lowercase price map and sorted price list from the Jita price
+/// snapshot (lowest precedence), minerals, and baseline items (highest precedence).
+fn build_item_price_indexes(
+    market: &MarketDataset,
+    snapshot: &HashMap<String, f64>,
+) -> ItemPriceIndexBundle {
+    let price_cap =
+        market.baseline_item_prices.len() + market.mineral_prices.len() + snapshot.len();
     let mut item_price_lower_index =
         FxHashMap::with_capacity_and_hasher(price_cap, Default::default());
 
-    for (name, &price) in &market.baseline_item_prices {
-        item_price_lower_index.insert(name.to_lowercase(), (name.clone(), price, 1.0));
+    for (name, &price) in snapshot {
+        if price.is_finite() && price > 0.0 {
+            item_price_lower_index.insert(name.to_lowercase(), (name.clone(), price, 1.0));
+        }
     }
     for (name, &price) in &market.mineral_prices {
-        item_price_lower_index
-            .entry(name.to_lowercase())
-            .or_insert_with(|| (name.clone(), price, 0.01));
+        item_price_lower_index.insert(name.to_lowercase(), (name.clone(), price, 0.01));
+    }
+    for (name, &price) in &market.baseline_item_prices {
+        item_price_lower_index.insert(name.to_lowercase(), (name.clone(), price, 1.0));
     }
 
     let mut item_price_sorted: Vec<(String, String, f64, f64)> = item_price_lower_index
@@ -715,12 +734,20 @@ impl MarketIndex {
         market.baseline_item_prices.shrink_to_fit();
         market.hauler_capacities.shrink_to_fit();
 
+        let mut item_price_snapshot: MarketPriceSnapshot = parse_json_sde(
+            "data/market_prices.json",
+            include_str!("../../data/market_prices.json"),
+        );
+        item_price_snapshot.prices.shrink_to_fit();
+
         let (ore_lower_index, ore_names_sorted, ore_names_desc) =
             build_ore_indexes(&market.ore_reprocessing_table);
-        let (item_price_lower_index, item_price_sorted) = build_item_price_indexes(&market);
+        let (item_price_lower_index, item_price_sorted) =
+            build_item_price_indexes(&market, &item_price_snapshot.prices);
 
         Self {
             dataset: market,
+            item_price_snapshot,
             ore_lower_index,
             ore_names_sorted,
             ore_names_desc,
@@ -1169,6 +1196,11 @@ impl EveData {
         market_data().lookup_item_price(query)
     }
 
+    /// Returns the bundled Jita 4-4 price snapshot prices keyed by item name.
+    pub fn item_price_snapshot(&self) -> &HashMap<String, f64> {
+        &market_data().item_price_snapshot.prices
+    }
+
     /// Returns all canonical ship names sorted by length descending, then lexicographically.
     pub fn sorted_ship_names_desc(&self) -> &[String] {
         ships_data().sorted_ship_names_desc()
@@ -1478,6 +1510,45 @@ mod tests {
         assert_close(
             EveData::estimate_tier_fallback_price("Standard Unknown Item"),
             100_000.0,
+        );
+    }
+
+    #[test]
+    fn market_price_snapshot_covers_common_items() {
+        let data = eve_data();
+        assert!(data.item_price_snapshot().len() > 15_000);
+        for name in [
+            "Burned Logic Circuit",
+            "Scourge Heavy Missile",
+            "Hobgoblin II",
+            "Damage Control II",
+            "Mobile Depot",
+        ] {
+            let (_, price, _) = data.lookup_item_price(name).expect(name);
+            assert!(
+                price > 0.0,
+                "expected positive price for {name}, got {price}"
+            );
+        }
+    }
+
+    #[test]
+    fn market_price_snapshot_precedence_keeps_curated_mineral_and_ore() {
+        let data = eve_data();
+        let (_, price, vol) = data.lookup_item_price("Tritanium").expect("Tritanium");
+        assert_close(price, 3.88);
+        assert_close(vol, 0.01);
+        let (_, price, vol) = data.lookup_item_price("Veldspar").expect("Veldspar");
+        assert_close(price, 14.5);
+        assert_close(vol, 1.0);
+    }
+
+    #[test]
+    fn market_price_snapshot_does_not_price_unknowns() {
+        let data = eve_data();
+        assert!(
+            data.lookup_item_price("Totally Not A Real Item 9000")
+                .is_none()
         );
     }
 }

@@ -91,10 +91,11 @@ The following files in `Adaptive-Underworld-Recon-Array/data/` are compiled into
 - `ships.json`: ship profiles and role doctrines
 - `modules.json`: 4,065 modules, rigs, and subsystems
 - `market.json`: baseline prices and ore reprocessing table
+- `market_prices.json`: 19,247-item Jita 4-4 price snapshot used by cargo/loot appraisal (Fuzzwork aggregates, 2026-12-12)
 - `pi.json`: planetary industry recipes
 - `wormhole.json`: wormhole types, weather, and canonical wormhole systems
 
-The embedded data is a snapshot. It does not update from live market data or patch changes.
+The embedded data is a snapshot. It does not update from live market data or patch changes. In particular, the market price snapshot is a point-in-time capture and is not live market data.
 
 ---
 

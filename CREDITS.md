@@ -28,7 +28,7 @@ Ship, module, item, and stellar mechanics in the tactical database are compiled 
 | Source | Author / Team | Role in A.U.R.A. |
 | :--- | :--- | :--- |
 | **[CCP Games Static Data Export (SDE)](https://developers.eveonline.com)** | CCP hf | Foundational data for New Eden solar systems, stargate jump graphs, item types, dogma attributes, and dogmatic modifiers |
-| **[Fuzzwork](https://www.fuzzwork.co.uk)** | Steve Ronuken | SQLite and CSV conversions of the CCP SDE, used to build the offline stargate graph (`data/eve_map.json`) and system lookup indexes |
+| **[Fuzzwork](https://www.fuzzwork.co.uk)** | Steve Ronuken | SQLite and CSV conversions of the CCP SDE, used to build the offline stargate graph (`data/eve_map.json`) and system lookup indexes, and market aggregates used for the bundled Jita market price snapshot (`data/market_prices.json`) |
 | **[EVE University Wiki](https://wiki.eveuniversity.org)** | EVE University | Authoritative community documentation for ship mechanics, fitting guides, weapon formulas, electronic warfare rules, and alliance / coalition references |
 | **[zKillboard](https://zkillboard.com)** | Squizz Caphinator | Killmail telemetry, ship loss patterns, and fittings metadata used to inform tactical dossiers and threat classification profiles |
 | **[DOTLAN EveMaps](https://www.dotlan.net)** | Wollari | Jump route algorithms, regional map layouts, sovereignty reference maps, and visual graph inspirations |

@@ -288,14 +288,14 @@ Choose a sub-tab at the top.
 
 | Sub-tab | How to use it |
 | :--- | :--- |
-| **Cargo & Loot Valuation** | Paste inventory, cargo, or loot. Results update as you paste. **Appraise Cargo** runs it again. The result shows total ISK, volume, and a recommended hauler. Unknown items show as "Unpriced". **Estimate Unknown Tiers** prices them with a fallback estimate. |
+| **Cargo & Loot Valuation** | Paste inventory, cargo, or loot. Results update as you paste. **Appraise Cargo** runs it again. The result shows total ISK, volume, and a recommended hauler. Prices resolve against the bundled baseline and mineral prices and the bundled Jita market price snapshot. Only items with no bundled price show as "Unpriced". **Estimate Unknown Tiers** prices those remaining items with a fallback estimate. |
 | **Reprocessing & Refining** | Pick an ore, or type its name (including `Compressed ...` names). Enter units, yield %, and tax %, then click **Calculate**. The result shows the minerals produced, gross value, tax, and net value. It also shows whether refining beats selling the raw ore. |
 | **Survey Scan & Mining Ledger** | Left side: enter m³ per cycle, cycle time, and number of lasers, paste survey results, and click **Analyze Survey**. It shows total volume, m³/hr, time to clear, and cycles per rock. Right side: a live ledger of mining cycles read from your gamelogs. It fills only while gamelog monitoring is on in the Combat tab. **Reset Ledger** clears it. |
 | **Killmail Importer & EFT** | Paste a killmail. It parses as you paste. **Parse Killmail** runs it again. The result shows the victim, ship, system, value, and damage, and an editable EFT fit. **📋 Copy EFT** copies it. **Open in Fitting ->** loads it in the Fitting tab. |
 | **Planetary Industry (PI)** | Pick a commodity and enter daily units and POCO tax %. The result shows output volume, export tax, import tax, and the P0 to P4 inputs required. |
-| **Item & Price Index** | Search the built-in price list. |
+| **Item & Price Index** | Search the built-in baseline, mineral, and Jita snapshot prices. |
 
-All prices are baseline values from the built-in data. They are not live market prices.
+All prices are bundled baseline and Jita snapshot values from the built-in data; they are not live market prices. The Jita snapshot was captured on 2026-12-12.
 
 ---
 
@@ -321,7 +321,7 @@ If the ship has no room, a "Fitting Limit Reached" window explains why.
 - Right-click for a menu: **Load Charge / Ammo**, **Unload Charge**, **Overheat Module** or **Stop Overheat**, **Online (Inactive)** or **Activate Module (Active)**, **Offline Module** or **Online Module**, and **Remove Module**.
 - Hover over a module for its CPU, powergrid, calibration, capacitor, range, and DPS.
 
-**Drones and cargo.** Below the slots, type a name and click **+ Drone** or **+ Cargo**. Add a quantity with ` x`, for example `Valkyrie II x5`. Click **×** to remove an entry.
+**Drones and cargo.** In the **DRONES** column, type in **Search drone...** and pick a real drone from the dropdown (for example `Hobgoblin II`), set the quantity, then click **+ Add Drone**. The dropdown lists real CCP SDE drones, matches their canonical names, merges duplicate stacks, and includes the drones' DPS in the Offense & Tank summary; unknown names show an inline error. Cargo is still free text: type a name and click **+ Cargo**, adding a quantity with ` x` when needed (for example `Nanite Repair Paste x50`). Click **×** to remove an entry.
 
 **Settings for the fit**
 
@@ -429,7 +429,7 @@ Connections use TLS. The password and tokens are cleared from the fields when yo
 
 **TeamSpeak shortcut.** Prefer TeamSpeak? Click **Open in TeamSpeak...**, choose the client version, enter the server host, port (default `9987`), and an optional channel name or numeric ID, then click **Open TeamSpeak**. A.U.R.A. builds a `ts3server://`, `tsserver://`, or `teamspeak://` join link and hands it to the TeamSpeak client installed on your system. It does not connect to TeamSpeak or store server credentials. If no TeamSpeak client is installed or the URL handler is not registered, use **Copy Link** and paste it into TeamSpeak.
 
-**Discord shortcut.** Click **Open Discord** to launch the Discord desktop client installed on your system via `discord://-/`. A.U.R.A. does not connect to Discord or store Discord credentials. If Discord is not installed or its URL handler is not registered, install Discord or open it directly.
+**Discord shortcut.** Click **Open Discord** to open `https://discord.com/` in your default web browser. A.U.R.A. does not connect to Discord or store Discord credentials.
 
 ## Links in Chat
 

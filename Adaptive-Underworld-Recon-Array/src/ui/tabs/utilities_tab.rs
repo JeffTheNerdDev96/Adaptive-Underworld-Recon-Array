@@ -11,6 +11,7 @@
 
 use crate::core::eve_data::eve_data;
 use crate::core::events::{AppEvent, EventBus};
+use crate::core::fast_hash::FxHashSet;
 use crate::subsystems::combat::{CombatService, MiningLedgerSummary};
 use crate::subsystems::utilities::{
     KillmailReport, PiCalculation, ReprocessingReport, SurveyScanReport, ValuationReport,
@@ -157,22 +158,38 @@ impl UtilitiesTabState {
         let market = &eve_data().market;
 
         self.cached_market_rows.clear();
+        let mut seen: FxHashSet<String> = FxHashSet::default();
         for (name, &price) in &market.mineral_prices {
-            if q.is_empty()
+            if (q.is_empty()
                 || name.to_ascii_lowercase().contains(&q)
-                || "refined mineral".contains(&q)
+                || "refined mineral".contains(&q))
+                && seen.insert(name.to_ascii_lowercase())
             {
                 self.cached_market_rows
                     .push((name.as_str(), price, "Refined Mineral"));
             }
         }
         for (name, &price) in &market.baseline_item_prices {
-            if q.is_empty()
+            if (q.is_empty()
                 || name.to_ascii_lowercase().contains(&q)
-                || "standard market".contains(&q)
+                || "standard market".contains(&q))
+                && seen.insert(name.to_ascii_lowercase())
             {
                 self.cached_market_rows
                     .push((name.as_str(), price, "Standard Market"));
+            }
+        }
+        if !q.is_empty() {
+            for (name, &price) in eve_data().item_price_snapshot() {
+                let lower = name.to_ascii_lowercase();
+                if seen.contains(&lower) {
+                    continue;
+                }
+                if lower.contains(&q) || "market snapshot".contains(&q) {
+                    seen.insert(lower);
+                    self.cached_market_rows
+                        .push((name.as_str(), price, "Market Snapshot"));
+                }
             }
         }
         self.cached_market_rows.sort_by(|a, b| a.0.cmp(b.0));
@@ -1079,11 +1096,14 @@ fn show_pi_demand_row(
 /// Renders the searchable offline SDE Item & Price Index sub-tab.
 fn show_market_index(ui: &mut egui::Ui, state: &mut UtilitiesTabState) {
     ui.horizontal(|ui| {
-        ui.label("Search Offline SDE Price Index:");
+        ui.label(format!(
+            "Search Offline Price Index ({} bundled prices):",
+            eve_data().item_price_snapshot().len()
+        ));
         ui.add(
             egui::TextEdit::singleline(&mut state.market_search)
                 .desired_width(260.0)
-                .hint_text("Search item name or 'mineral'..."),
+                .hint_text("Search item name, 'mineral', 'salvage'..."),
         );
     });
     state.ensure_market_rows_cached();
@@ -1103,7 +1123,7 @@ fn show_market_index(ui: &mut egui::Ui, state: &mut UtilitiesTabState) {
             );
             ui.add_sized(
                 [c_price, 18.0],
-                egui::Label::new(RichText::new("Baseline ISK").strong()),
+                egui::Label::new(RichText::new("Est. ISK").strong()),
             );
             ui.add_sized(
                 [c_cat, 18.0],
@@ -1137,4 +1157,71 @@ fn show_market_index(ui: &mut egui::Ui, state: &mut UtilitiesTabState) {
                 }
             });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn market_index_search_finds_snapshot_items() {
+        let mut state = UtilitiesTabState {
+            market_search: "contaminated nanite compound".to_string(),
+            ..Default::default()
+        };
+        state.ensure_market_rows_cached();
+        let matches: Vec<(&'static str, f64, &'static str)> = state
+            .cached_market_rows
+            .iter()
+            .copied()
+            .filter(|(name, _, _)| name.eq_ignore_ascii_case("Contaminated Nanite Compound"))
+            .collect();
+        assert_eq!(
+            matches.len(),
+            1,
+            "expected exactly one Contaminated Nanite Compound row, got {matches:?}"
+        );
+        let (_name, price, category) = matches[0];
+        assert!(price > 0.0, "expected positive snapshot price, got {price}");
+        assert_eq!(category, "Market Snapshot");
+    }
+
+    #[test]
+    fn market_index_empty_query_excludes_snapshot_bulk() {
+        let mut state = UtilitiesTabState::default();
+        state.ensure_market_rows_cached();
+        assert!(
+            !state.cached_market_rows.is_empty(),
+            "expected curated rows for empty query"
+        );
+        assert!(
+            state
+                .cached_market_rows
+                .iter()
+                .all(|(_, _, category)| *category != "Market Snapshot"),
+            "empty query must not include Market Snapshot rows"
+        );
+    }
+
+    #[test]
+    fn market_index_search_dedupes_curated_items() {
+        let mut state = UtilitiesTabState {
+            market_search: "tritanium".to_string(),
+            ..Default::default()
+        };
+        state.ensure_market_rows_cached();
+        let matches: Vec<(&'static str, f64, &'static str)> = state
+            .cached_market_rows
+            .iter()
+            .copied()
+            .filter(|(name, _, _)| name.eq_ignore_ascii_case("Tritanium"))
+            .collect();
+        assert_eq!(
+            matches.len(),
+            1,
+            "expected exactly one Tritanium row, got {matches:?}"
+        );
+        let (_name, _price, category) = matches[0];
+        assert_eq!(category, "Refined Mineral");
+    }
 }

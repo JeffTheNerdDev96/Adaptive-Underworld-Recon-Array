@@ -15,7 +15,7 @@
 use crate::core::alerts::{PTT_KEY_OPTIONS, is_global_ptt_key_pressed};
 use crate::core::config::{AppConfig, VoipTxMode};
 use crate::core::fast_hash::{FxHashMap, FxHashSet};
-use crate::core::links::{DISCORD_LAUNCH_URL, TeamspeakScheme, build_teamspeak_url};
+use crate::core::links::{DISCORD_WEB_URL, TeamspeakScheme, build_teamspeak_url};
 use crate::subsystems::voip_mumble::{
     MumbleChannel, MumbleTextMsg, MumbleUser, VoipConnectionState, VoipService,
 };
@@ -486,7 +486,7 @@ fn show_session_actions_row(ui: &mut egui::Ui, state: &mut VoipTabState, voip: &
     });
 }
 
-/// Renders the shortcut row for opening an external VOIP client (TeamSpeak or Discord).
+/// Renders the shortcut row for opening an external VOIP client (TeamSpeak) or Discord in the default web browser.
 fn show_external_client_shortcut_row(ui: &mut egui::Ui, state: &mut VoipTabState) {
     ui.horizontal(|ui| {
         ui.label(
@@ -505,11 +505,10 @@ fn show_external_client_shortcut_row(ui: &mut egui::Ui, state: &mut VoipTabState
         }
         if ui
             .add(theme::slate_button("Open Discord"))
-            .on_hover_text("Launch the Discord desktop client installed on this system.")
+            .on_hover_text("Open Discord in your default web browser.")
             .clicked()
         {
-            ui.ctx()
-                .open_url(egui::OpenUrl::new_tab(DISCORD_LAUNCH_URL));
+            ui.ctx().open_url(egui::OpenUrl::new_tab(DISCORD_WEB_URL));
         }
     });
 }

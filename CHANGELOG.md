@@ -7,6 +7,22 @@ This edition is in active development as **`v1.0.0-beta`** for launch alongside 
 
 ## [v1.0.0-beta] — In Development
 
+### 2026-12-12
+
+#### Changed
+
+- **Discord Shortcut Opens Web Browser (`src/core/links.rs`, `src/ui/tabs/voip_tab.rs`, `USER_GUIDE.md`):**
+  - Changed the **Open Discord** button on the VOIP tab to open `https://discord.com/` in the default web browser instead of using the `discord://-/` deep link to launch the installed Discord desktop client. A.U.R.A. still does not connect to Discord or store Discord credentials.
+- **SDE-Matched Drone Selector & Drone DPS (`src/subsystems/fitting.rs`, `src/ui/tabs/fitting_tab.rs`, `USER_GUIDE.md`):**
+  - Replaced the free-text drone add box with a searchable dropdown populated from the real CCP SDE `CAT_DRONE` catalog (same search/list pattern as the ship picker), plus a quantity field and **+ Add Drone** button. Selected drones are canonicalized, duplicate stacks merge, quantities clamp to the existing 10,000-drone limit, and invalid names show an inline error.
+  - Imported EFT drone names are now canonicalized against the SDE. Added regression tests covering drone DPS inclusion in total DPS, Drone Damage Amplifier bonuses, active-drone bandwidth capping, and the SDE-backed dropdown index.
+
+#### Fixed
+
+- **Cargo & Loot Valuation Unknown Prices (`src/core/eve_data.rs`, `src/ui/tabs/utilities_tab.rs`, `src/subsystems/utilities.rs`, `data/market_prices.json`, `README.md`, `USER_GUIDE.md`, `DEVELOPER.md`):**
+  - Added a bundled 19,247-item Jita 4-4 price snapshot (`data/market_prices.json`, retrieved 2026-12-12 from Fuzzwork market aggregates for published SDE market types) and merged it into the offline `MarketIndex`. Curated minerals and the 113 baseline prices still take precedence. Cargo and loot appraisal now prices common modules, drones, ammo, salvage, deployables, and other published items instead of showing `Unpriced`.
+  - Extended the Item & Price Index search to include the snapshot with case-insensitive dedupe, and added loot-line parsing for `Item, Qty: 1,000 (Cargo)` / `(Drone Bay)` formats.
+
 ### 2026-12-11
 
 #### Changed

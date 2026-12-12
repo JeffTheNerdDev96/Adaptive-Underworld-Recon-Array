@@ -115,6 +115,7 @@ struct CargoLineRegexes {
     lead_x: Regex,
     lead_bare: Regex,
     caliber: Regex,
+    qty_suffix: Regex,
 }
 
 /// Returns lazily compiled regular expressions for parsing unstructured cargo lines.
@@ -124,6 +125,8 @@ fn cargo_line_regexes() -> &'static CargoLineRegexes {
         lead_x: Regex::new(r"^([\d,.\s]+?)\s*[xX*]\s+(.+)$").expect("valid static regex"),
         lead_bare: Regex::new(r"^([\d,.]+)\s+(.+)$").expect("valid static regex"),
         caliber: Regex::new(r"(?i)^(?:mm|mn|gj|km|m3|w|kw|mw)\b").expect("valid static regex"),
+        qty_suffix: Regex::new(r"(?i)^(.+?),\s*qty:\s*([\d,.]+)(?:\s*\([^)]*\))*\s*$")
+            .expect("valid static regex"),
     })
 }
 
@@ -196,6 +199,19 @@ fn parse_tabbed_cargo_line(cols: &[&str]) -> ParsedCargoLine {
 /// Parses a non-tabbed cargo line supporting leading (`10x Item`, `10 Item`) and trailing (`Item x10`, `Item 10`) quantities.
 fn parse_unstructured_cargo_line(trimmed: &str) -> ParsedCargoLine {
     let rx = cargo_line_regexes();
+    if let Some(cap) = rx.qty_suffix.captures(trimmed) {
+        let name = cap[1].trim();
+        if !name.is_empty()
+            && let Some(q) = parse_u64_safe(&cap[2])
+        {
+            return ParsedCargoLine {
+                name: name.to_string(),
+                quantity: q.max(1),
+                explicit_m3: None,
+                category: String::new(),
+            };
+        }
+    }
     let (name, quantity) = if let Some(cap) = rx.lead_x.captures(trimmed) {
         let q = parse_u64_safe(&cap[1]).unwrap_or(1).max(1);
         (cap[2].trim().to_string(), q)
@@ -1342,6 +1358,80 @@ Tritanium 25
         assert!(fallback.items[0].estimated_tier);
         assert_eq!(fallback.items[0].category, "Tier Estimate");
         assert!(fallback.total_isk > 0.0);
+    }
+
+    #[test]
+    fn appraise_cargo_prices_common_snapshot_items() {
+        let raw = "\
+Scourge Heavy Missile\t100
+Hobgoblin II\t5
+Mobile Depot\t1
+Contaminated Nanite Compound\t100
+";
+        let report = appraise_cargo_with_options(raw, false);
+        assert_eq!(report.items.len(), 4);
+        assert_eq!(report.unpriced_count, 0);
+        for item in &report.items {
+            assert!(item.priced, "expected priced item: {}", item.name);
+            assert!(item.unit_price_isk > 0.0, "unit price for {}", item.name);
+            assert!(item.total_isk > 0.0, "total isk for {}", item.name);
+        }
+        assert!(report.total_isk > 0.0);
+    }
+
+    #[test]
+    fn appraise_cargo_prices_unstructured_snapshot_items() {
+        let raw = "\
+100x Scourge Heavy Missile
+Hobgoblin II x5
+10 Mobile Depot
+";
+        let report = appraise_cargo_with_options(raw, false);
+        assert_eq!(report.items.len(), 3);
+        assert_eq!(report.items[0].quantity, 100);
+        assert_eq!(report.items[1].quantity, 5);
+        assert_eq!(report.items[2].quantity, 10);
+        assert_eq!(report.unpriced_count, 0);
+        for item in &report.items {
+            assert!(item.priced, "expected priced item: {}", item.name);
+        }
+    }
+
+    #[test]
+    fn appraise_cargo_keeps_curated_mineral_prices() {
+        let raw = "Tritanium\t1000\n";
+        let report = appraise_cargo_with_options(raw, false);
+        assert_eq!(report.items.len(), 1);
+        assert!(report.items[0].priced);
+        assert!((report.items[0].unit_price_isk - 3.88).abs() < 1e-9);
+        assert!((report.items[0].total_isk - 3880.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn appraise_cargo_loot_qty_suffix_lines() {
+        let raw = "\
+Scourge Heavy Missile, Qty: 1,000 (Cargo)
+Hobgoblin II, Qty: 5 (Drone Bay)
+";
+        let report = appraise_cargo_with_options(raw, false);
+        assert_eq!(report.items.len(), 2);
+        assert_eq!(report.items[0].quantity, 1000);
+        assert_eq!(report.items[1].quantity, 5);
+        assert_eq!(report.items[0].name, "Scourge Heavy Missile");
+        assert_eq!(report.items[1].name, "Hobgoblin II");
+        assert_eq!(report.unpriced_count, 0);
+        assert!(report.items[0].priced);
+        assert!(report.items[1].priced);
+    }
+
+    #[test]
+    fn appraise_cargo_snapshot_respects_explicit_volume() {
+        let raw = "Scourge Heavy Missile\t10\tAmmo\t1 m3\n";
+        let report = appraise_cargo_with_options(raw, false);
+        assert_eq!(report.items.len(), 1);
+        assert!(report.items[0].priced);
+        assert!((report.total_m3 - 1.0).abs() < 1e-6);
+        assert!((report.items[0].total_m3 - 1.0).abs() < 1e-6);
     }
 
     #[test]

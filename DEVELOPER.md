@@ -63,7 +63,7 @@ The Standard Edition is a Rust application built with `eframe`/`egui`. It makes 
 
 ## Embedded Data
 
-The larger datasets (`eve_map.json`, `eve_dogma.json`, `ships.json`, `modules.json`) are compiled at build time by `build.rs` into compact binary tables in `OUT_DIR` and embedded via `include_bytes!`, while the small datasets (`market.json`, `pi.json`, `wormhole.json`) are embedded via `include_str!`. The binary needs no data files at runtime, and all source `data/*.json` files remain untouched in the repository.
+The larger datasets (`eve_map.json`, `eve_dogma.json`, `ships.json`, `modules.json`) are compiled at build time by `build.rs` into compact binary tables in `OUT_DIR` and embedded via `include_bytes!`, while the JSON tables (`market.json`, `market_prices.json`, `pi.json`, `wormhole.json`) are embedded via `include_str!`. The binary needs no data files at runtime, and all source `data/*.json` files remain untouched in the repository.
 
 | File | Size of contents | Loaded by | Source |
 | :--- | :--- | :--- | :--- |
@@ -71,9 +71,12 @@ The larger datasets (`eve_map.json`, `eve_dogma.json`, `ships.json`, `modules.js
 | `ships.json` | 436 ship entries (`ship_database`) | `core/eve_data.rs` | Project data (see CREDITS.md) |
 | `modules.json` | 4,065 canonical modules, rigs, and subsystems (descriptions split for lazy hover load) | `core/eve_data.rs` | Project data, CCP descriptions |
 | `market.json` | 48 ore reprocessing entries, 113 baseline prices | `core/eve_data.rs` | Project baseline values |
+| `market_prices.json` | 19,247 Jita 4-4 prices for published market types (retrieved 2026-12-12) | `core/eve_data.rs` | Fuzzwork market aggregates (CCP SDE type list) |
 | `pi.json` | P0 to P4 recipes and tier volumes | `core/eve_data.rs` | Project data (see CREDITS.md) |
 | `wormhole.json` | 19 wormhole types, 6 weather types, 8 canonical systems | `core/eve_data.rs` | Project data (see CREDITS.md) |
 | `eve_dogma.json` | 7,585 types, 391 groups, 2,929 attributes, 2,899 effects (flat arena binary table) | `subsystems/dogma_engine.rs` | CCP SDE, Tranquility |
+
+**Market price snapshot:** `market_prices.json` is generated offline, not at build time or at runtime. Its source is Fuzzwork market aggregates at station 60003760 (Jita 4-4) for published SDE types with a market group. Selection uses the Jita sell 5th-percentile price, then the sell minimum, then a buy-order fallback. To refresh it, replace the `prices` object in `data/market_prices.json` and update `retrieved`. No runtime network calls are added; the snapshot is merged into `MarketIndex` in `core/eve_data.rs` with curated minerals and the 113 baseline prices taking precedence. The type list comes from the CCP SDE `types.jsonl` at `https://sde.evetech.net/tranquility/latest/types.jsonl`; prices come from `https://market.fuzzwork.co.uk/aggregates/?station=60003760&types=<comma-separated type IDs>` (batches of 500 work well).
 
 Every dataset is lazily initialized on first use via independent `OnceLock`s—cold startup on the default Intel tab does not load Dogma, modules, ships, market, PI, or wormhole tables until a tab or parser needs them.
 

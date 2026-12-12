@@ -13,10 +13,10 @@
 
 use crate::core::eve_data::{CanonicalModule, eve_data, module_description};
 use crate::core::fast_hash::FxHashMap;
-use crate::subsystems::dogma_engine::{ModuleDogmaSummary, dogma_sde};
+use crate::subsystems::dogma_engine::{CAT_DRONE, ModuleDogmaSummary, dogma_sde};
 use crate::subsystems::fitting::{
-    DroneStack, FitStats, FittedModule, ShipFit, booster_slot, calculate_fit_stats, export_eft,
-    parse_eft, standard_booster_options, validate_module_addition,
+    FitStats, FittedModule, ShipFit, add_drone_stack, booster_slot, calculate_fit_stats,
+    export_eft, parse_eft, standard_booster_options, validate_module_addition,
 };
 use crate::ui::theme;
 use crossbeam_channel::{Receiver, bounded};
@@ -196,6 +196,12 @@ pub struct FittingTabState {
     pub selected_module: Option<String>,
     /// Input buffer for adding drone stacks.
     pub drone_input: String,
+    /// Filter text for the drone dropdown.
+    pub drone_search: String,
+    /// Quantity of drones to add.
+    pub drone_qty: usize,
+    /// Inline error message for invalid drone additions.
+    pub drone_error: Option<String>,
     /// Input buffer for adding cargo stacks.
     pub cargo_input: String,
     /// Active fitting-limit warning message displayed in the modal dialog.
@@ -210,6 +216,9 @@ pub struct FittingTabState {
     all_modules: Vec<CachedModuleMeta>,
     ship_list: Vec<usize>,
     last_ship_search: Option<String>,
+    all_drones: Vec<(&'static str, String)>,
+    drone_list: Vec<usize>,
+    last_drone_search: Option<String>,
     module_list: Vec<usize>,
     last_mod_search: Option<String>,
     last_slot_filter: Option<String>,
@@ -231,6 +240,9 @@ impl Default for FittingTabState {
             slot_filter: "All slots".to_string(),
             selected_module: None,
             drone_input: String::new(),
+            drone_search: String::new(),
+            drone_qty: 1,
+            drone_error: None,
             cargo_input: String::new(),
             fitting_alert: None,
             saved_fits: Vec::new(),
@@ -241,6 +253,9 @@ impl Default for FittingTabState {
             all_modules: Vec::new(),
             ship_list: Vec::new(),
             last_ship_search: None,
+            all_drones: Vec::new(),
+            drone_list: Vec::new(),
+            last_drone_search: None,
             module_list: Vec::new(),
             last_mod_search: None,
             last_slot_filter: None,
@@ -255,7 +270,8 @@ impl Default for FittingTabState {
 impl FittingTabState {
     /// Populate sorted master ship and module search indices from static EVE data.
     fn populate_master_indices(&mut self) {
-        if !self.all_ships.is_empty() && !self.all_modules.is_empty() {
+        if !self.all_ships.is_empty() && !self.all_modules.is_empty() && !self.all_drones.is_empty()
+        {
             return;
         }
         let data = eve_data();
@@ -279,6 +295,14 @@ impl FittingTabState {
             })
             .collect();
         self.all_modules.sort_by(|a, b| a.name.cmp(b.name));
+
+        self.all_drones = dogma_sde()
+            .types
+            .iter()
+            .filter(|t| t.category_id == CAT_DRONE)
+            .map(|t| (t.name.as_str(), t.name.to_ascii_lowercase()))
+            .collect();
+        self.all_drones.sort_by(|a, b| a.0.cmp(b.0));
     }
 
     /// Lazily initialize indices and saved fits on first open.
@@ -313,6 +337,9 @@ impl FittingTabState {
         self.fit.weather_effect = weather;
         self.fit.weather_class = wclass;
         self.ship_search = self.fit.hull.clone();
+        self.drone_input.clear();
+        self.drone_search.clear();
+        self.drone_error = None;
         self.fitting_alert = None;
         self.stats = calculate_fit_stats(&self.fit);
         self.est_isk = estimate_fit_isk(&self.fit);
@@ -366,6 +393,21 @@ impl FittingTabState {
         for (idx, (_, lower)) in self.all_ships.iter().enumerate() {
             if ship_q.is_empty() || lower.contains(&ship_q) {
                 self.ship_list.push(idx);
+            }
+        }
+    }
+
+    /// Refresh the filtered drone index list when `drone_search` changes.
+    fn ensure_drone_list_cached(&mut self) {
+        if self.last_drone_search.as_deref() == Some(self.drone_search.as_str()) {
+            return;
+        }
+        self.last_drone_search = Some(self.drone_search.clone());
+        let drone_q = self.drone_search.trim().to_ascii_lowercase();
+        self.drone_list.clear();
+        for (idx, (_, lower)) in self.all_drones.iter().enumerate() {
+            if drone_q.is_empty() || lower.contains(&drone_q) {
+                self.drone_list.push(idx);
             }
         }
     }
@@ -1811,22 +1853,110 @@ fn parse_stack_input(raw: &str, max_qty: usize) -> (String, usize) {
     }
 }
 
-/// Render the drone bay input and virtualized drone stack list.
-fn show_drone_bay_column(ui: &mut egui::Ui, state: &mut FittingTabState) {
+/// Render the SDE-backed drone selector, quantity field, add button, and errors.
+fn show_drone_selector(ui: &mut egui::Ui, state: &mut FittingTabState) {
+    ui.label(
+        RichText::new("DRONES")
+            .color(theme::BONE_MUTED)
+            .small()
+            .strong(),
+    );
     ui.horizontal(|ui| {
         ui.add(
-            egui::TextEdit::singleline(&mut state.drone_input)
+            egui::TextEdit::singleline(&mut state.drone_search)
                 .desired_width((ui.available_width() - 80.0).max(100.0))
-                .hint_text("Add drone (e.g. Valkyrie II x5)"),
+                .hint_text("Search drone..."),
         );
-        if ui.add(theme::slate_button("+ Drone")).clicked() && !state.drone_input.trim().is_empty()
+        ui.add(
+            egui::DragValue::new(&mut state.drone_qty)
+                .range(1..=10_000)
+                .speed(1.0),
+        )
+        .on_hover_text("Quantity to add");
+    });
+
+    state.ensure_drone_list_cached();
+    let mut picked_drone: Option<&'static str> = None;
+    let selected_text = if state.drone_input.is_empty() {
+        "Select drone...".to_string()
+    } else {
+        state.drone_input.clone()
+    };
+    egui::ComboBox::from_id_salt("fit_drone_selector_cb")
+        .selected_text(selected_text)
+        .width(ui.available_width())
+        .show_ui(ui, |ui| {
+            if state.drone_list.is_empty() {
+                ui.label(
+                    RichText::new("No matching drones")
+                        .color(theme::BONE_MUTED)
+                        .small(),
+                );
+            }
+            ScrollArea::vertical()
+                .id_salt("fit_drone_cb_scroll")
+                .max_height(260.0)
+                .show_rows(ui, 20.0, state.drone_list.len(), |ui, range| {
+                    for idx in range {
+                        let Some(&drone_idx) = state.drone_list.get(idx) else {
+                            continue;
+                        };
+                        let Some(&(drone_name, _)) = state.all_drones.get(drone_idx) else {
+                            continue;
+                        };
+                        if ui
+                            .selectable_label(state.drone_input == drone_name, drone_name)
+                            .clicked()
+                        {
+                            picked_drone = Some(drone_name);
+                        }
+                    }
+                });
+        });
+    if let Some(drone_name) = picked_drone {
+        state.drone_input = drone_name.to_string();
+        state.drone_error = None;
+    }
+
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(
+                !state.drone_input.trim().is_empty(),
+                theme::slate_button("+ Add Drone"),
+            )
+            .clicked()
         {
-            let (name, qty) = parse_stack_input(&state.drone_input, 10_000);
-            state.fit.drones.push(DroneStack { name, qty });
-            state.drone_input.clear();
-            state.sync_from_fit();
+            match add_drone_stack(
+                &mut state.fit,
+                &state.drone_input,
+                state.drone_qty.clamp(1, 10_000),
+            ) {
+                Ok(_) => {
+                    state.drone_input.clear();
+                    state.drone_search.clear();
+                    state.drone_qty = 1;
+                    state.drone_error = None;
+                    state.sync_from_fit();
+                }
+                Err(e) => state.drone_error = Some(e),
+            }
+        }
+        if !state.drone_input.trim().is_empty() {
+            ui.label(
+                RichText::new(format!("Selected: {}", state.drone_input))
+                    .color(theme::BONE_MUTED)
+                    .small(),
+            );
         }
     });
+    if let Some(error) = &state.drone_error {
+        ui.label(RichText::new(error).color(theme::CARTEL_ALERT).small());
+    }
+}
+
+/// Render the drone bay selector and virtualized drone stack list.
+fn show_drone_bay_column(ui: &mut egui::Ui, state: &mut FittingTabState) {
+    show_drone_selector(ui, state);
     let mut del_drone: Option<usize> = None;
     ScrollArea::vertical()
         .id_salt("fit_drones_scroll")
@@ -1964,4 +2094,58 @@ pub fn show(ui: &mut egui::Ui, state: &mut FittingTabState) {
     show_right_panel(ui, state, right_w);
     show_center_racks_and_defense(ui, state);
     show_limit_alert_modal(ui.ctx(), state);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drone_selector_index_uses_real_sde_drones_and_filters() {
+        let mut state = FittingTabState::default();
+        state.populate_master_indices();
+
+        // The dropdown must be populated from real CAT_DRONE SDE types, not a hardcoded list.
+        assert!(
+            state.all_drones.len() > 100,
+            "expected the full SDE drone catalog, got {}",
+            state.all_drones.len()
+        );
+        assert!(
+            state
+                .all_drones
+                .iter()
+                .any(|(name, _)| *name == "Hobgoblin II"),
+            "Hobgoblin II must be present in the SDE drone dropdown"
+        );
+        assert!(
+            state
+                .all_drones
+                .iter()
+                .all(|(name, _)| dogma_sde().resolve_type(name, Some(CAT_DRONE)).is_some()),
+            "every dropdown entry must resolve to a real CAT_DRONE SDE type"
+        );
+
+        // Search filtering must narrow to canonical real drone names.
+        state.drone_search = "hobgoblin".to_string();
+        state.ensure_drone_list_cached();
+        assert!(!state.drone_list.is_empty());
+        assert!(state.drone_list.iter().all(|&i| {
+            state.all_drones[i]
+                .0
+                .to_ascii_lowercase()
+                .contains("hobgoblin")
+        }));
+        assert!(
+            state
+                .drone_list
+                .iter()
+                .any(|&i| state.all_drones[i].0 == "Hobgoblin II")
+        );
+
+        // Empty search restores the full list after the cache key changes.
+        state.drone_search.clear();
+        state.ensure_drone_list_cached();
+        assert_eq!(state.drone_list.len(), state.all_drones.len());
+    }
 }

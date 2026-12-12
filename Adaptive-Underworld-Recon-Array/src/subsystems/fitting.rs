@@ -470,9 +470,9 @@ fn process_eft_entry(sde: &DogmaSde, fit: &mut ShipFit, line: &str, section_idx:
 
     // Check for "Item xN" (drones or cargo) using real CCP SDE category
     if let Some((item_name, qty)) = parse_quantity_line(cleaned_line) {
-        if sde.resolve_type(item_name, Some(CAT_DRONE)).is_some() {
+        if let Some(dt) = sde.resolve_type(item_name, Some(CAT_DRONE)) {
             fit.drones.push(DroneStack {
-                name: item_name.to_string(),
+                name: dt.name.clone(),
                 qty: qty.min(MAX_DRONE_QTY),
             });
         } else {
@@ -484,10 +484,10 @@ fn process_eft_entry(sde: &DogmaSde, fit: &mut ShipFit, line: &str, section_idx:
     // Single-quantity drone without `xN` in drone/cargo sections
     if section_idx >= 4
         && !cleaned_line.contains(',')
-        && sde.resolve_type(cleaned_line, Some(CAT_DRONE)).is_some()
+        && let Some(dt) = sde.resolve_type(cleaned_line, Some(CAT_DRONE))
     {
         fit.drones.push(DroneStack {
-            name: cleaned_line.to_string(),
+            name: dt.name.clone(),
             qty: 1,
         });
         return;
@@ -1252,6 +1252,48 @@ fn validate_max_group_fitted(
     Ok(())
 }
 
+/// Resolve a user-entered drone name to its canonical CCP SDE name.
+pub fn resolve_drone_name(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    dogma_sde()
+        .resolve_type(trimmed, Some(CAT_DRONE))
+        .map(|t| t.name.clone())
+}
+
+/// Canonicalize `raw_name` against the SDE and append or merge a drone stack on `fit`.
+/// Returns the canonical drone name on success, or a descriptive error for unknown drones.
+/// Quantity is clamped to `MAX_DRONE_QTY`; an existing stack of the same canonical drone
+/// is merged (case-insensitive match), otherwise a new `DroneStack` is pushed.
+pub fn add_drone_stack(fit: &mut ShipFit, raw_name: &str, qty: usize) -> Result<String, String> {
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty() {
+        return Err("Drone name is empty".to_string());
+    }
+    let Some(canonical) = resolve_drone_name(trimmed) else {
+        return Err(format!("Unrecognized EVE Online drone: {}", trimmed));
+    };
+    let clamped_qty = qty.clamp(1, MAX_DRONE_QTY);
+    if let Some(existing) = fit
+        .drones
+        .iter_mut()
+        .find(|d| d.name.eq_ignore_ascii_case(&canonical))
+    {
+        existing.qty = existing
+            .qty
+            .saturating_add(clamped_qty)
+            .clamp(1, MAX_DRONE_QTY);
+    } else {
+        fit.drones.push(DroneStack {
+            name: canonical.clone(),
+            qty: clamped_qty,
+        });
+    }
+    Ok(canonical)
+}
+
 /// Validates whether `mod_name` can be fitted onto `fit` given its current Dogma-evaluated
 /// `stats`: exact SDE unrecognized module check, rack slot counts, Turret/Launcher hardpoints,
 /// Rig size matching (`ATTR_RIG_SIZE`), and `maxGroupFitted` (`ATTR_MAX_GROUP_FITTED`).
@@ -1596,5 +1638,112 @@ Rapid Light Missile Launcher II, Scourge Light Missile
         );
         assert!(expand_booster("None").is_empty());
         assert!(expand_booster("").is_empty());
+    }
+
+    #[test]
+    fn add_drone_stack_canonicalizes_merges_and_rejects_unknown() {
+        let mut fit = ShipFit {
+            hull: "Vexor".into(),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            resolve_drone_name("hobgoblin ii"),
+            Some("Hobgoblin II".to_string())
+        );
+        assert_eq!(resolve_drone_name(""), None);
+
+        assert_eq!(
+            add_drone_stack(&mut fit, "hobgoblin ii", 3),
+            Ok("Hobgoblin II".to_string())
+        );
+        assert_eq!(
+            add_drone_stack(&mut fit, "Hobgoblin II", 2),
+            Ok("Hobgoblin II".to_string())
+        );
+        assert_eq!(fit.drones.len(), 1);
+        assert_eq!(fit.drones[0].name, "Hobgoblin II");
+        assert_eq!(fit.drones[0].qty, 5);
+
+        let err = add_drone_stack(&mut fit, "Totally Fake Drone 9000", 1).unwrap_err();
+        assert!(err.contains("Unrecognized EVE Online drone"));
+        assert_eq!(fit.drones.len(), 1);
+
+        assert_eq!(
+            add_drone_stack(&mut fit, "", 1).unwrap_err(),
+            "Drone name is empty"
+        );
+        assert_eq!(fit.drones.len(), 1);
+
+        // Quantity clamping: 0 clamps up to 1 (merged), a huge value clamps down to the max.
+        add_drone_stack(&mut fit, "Hobgoblin II", 0).unwrap();
+        assert!(fit.drones[0].qty >= 1);
+        assert!(fit.drones[0].qty <= MAX_DRONE_QTY);
+
+        add_drone_stack(&mut fit, "hobgoblin ii", usize::MAX).unwrap();
+        assert!(fit.drones[0].qty >= 1);
+        assert!(fit.drones[0].qty <= MAX_DRONE_QTY);
+        assert_eq!(fit.drones[0].qty, MAX_DRONE_QTY);
+    }
+
+    #[test]
+    fn parse_eft_canonicalizes_drone_names_from_any_case() {
+        let fit = parse_eft("[Vexor, Canon]\n\nhobgoblin ii x2\n");
+        assert_eq!(fit.drones.len(), 1);
+        assert_eq!(fit.drones[0].name, "Hobgoblin II");
+        assert_eq!(fit.drones[0].qty, 2);
+
+        // Single-quantity drone in a proper drone section (blank-line separated
+        // racks advance `section_idx` past the subsystem threshold).
+        let fit = parse_eft(
+            "[Vexor, Canon]\n\nDrone Damage Amplifier II\n\n[Empty Med slot]\n\n[Empty High slot]\n\n[Empty Rig slot]\n\nhobgoblin ii\n",
+        );
+        assert_eq!(fit.drones.len(), 1);
+        assert_eq!(fit.drones[0].name, "Hobgoblin II");
+        assert_eq!(fit.drones[0].qty, 1);
+    }
+
+    #[test]
+    fn calculate_fit_stats_counts_drone_dps_and_dda_bonus() {
+        let fit = parse_eft("[Vexor, Drone DPS]\n\nHobgoblin II x5\n");
+        let base = calculate_fit_stats(&fit);
+        assert!(base.hull_found);
+        assert!(base.drone_dps > 0.0, "base drone_dps = {}", base.drone_dps);
+        assert_eq!(base.active_drones_count, 5);
+        assert!(
+            (base.total_dps - (base.turret_dps + base.missile_dps + base.drone_dps)).abs() < 1e-9,
+            "total_dps {} != turret {} + missile {} + drone {}",
+            base.total_dps,
+            base.turret_dps,
+            base.missile_dps,
+            base.drone_dps
+        );
+
+        let dda_fit =
+            parse_eft("[Vexor, Drone DPS]\nDrone Damage Amplifier II\n\nHobgoblin II x5\n");
+        let dda = calculate_fit_stats(&dda_fit);
+        assert!(dda.hull_found);
+        assert!(
+            dda.drone_dps > base.drone_dps,
+            "Drone Damage Amplifier II should boost drone DPS: base drone_dps = {}, dda drone_dps = {}",
+            base.drone_dps,
+            dda.drone_dps
+        );
+    }
+
+    #[test]
+    fn calculate_fit_stats_caps_active_drones_by_bandwidth() {
+        let fit = parse_eft("[Vexor, Bandwidth]\n\nOgre II x5\n");
+        let stats = calculate_fit_stats(&fit);
+        assert!(stats.hull_found);
+        assert!(
+            stats.active_drones_count < 5,
+            "active_drones_count = {} (drone_bw_used = {}, drone_bw_max = {})",
+            stats.active_drones_count,
+            stats.drone_bw_used,
+            stats.drone_bw_max
+        );
+        assert!(stats.drone_bw_used <= stats.drone_bw_max + 0.01);
+        assert!(stats.drone_dps > 0.0, "drone_dps = {}", stats.drone_dps);
     }
 }
