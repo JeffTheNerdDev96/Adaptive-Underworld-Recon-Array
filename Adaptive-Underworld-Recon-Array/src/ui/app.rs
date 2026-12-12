@@ -6,7 +6,7 @@
 // ==============================================================================
 
 //! Main Desktop Application Shell:
-//! - Top status pill bar (`System · Region · Hull · Edition`) + Settings / Credits
+//! - Top status pill bar (`Current System: ...`) + Settings / Credits
 //! - Connected 10-tab strip with crimson top accent bar
 //! - Burnt-iron framed central content pane
 //! - Bottom Orbitron brand footer with GitHub / issue links
@@ -25,6 +25,7 @@ use crate::subsystems::intel::{
 };
 use crate::subsystems::map::eve_map;
 use crate::subsystems::voip_mumble::{VoipConnectionState, VoipService};
+use crate::subsystems::wormhole::WormholeChain;
 use crate::subsystems::xmpp_chat::{PingUrgency, XmppService};
 use crate::ui::tabs::{
     combat_tab::{self, CombatTabState},
@@ -52,11 +53,15 @@ pub const BASE_WINDOW_WIDTH: f32 = 1360.0;
 /// Reference window height (in OS logical points) that the UI layout is designed around.
 pub const BASE_WINDOW_HEIGHT: f32 = 840.0;
 /// Lower bound for automatic window-size scaling before user multiplier.
-const MIN_WINDOW_SCALE: f32 = 0.55;
+///
+/// This is a readability floor so text does not get microscopic at the minimum window size.
+const MIN_WINDOW_SCALE: f32 = 0.62;
 /// Upper bound for automatic window-size scaling before user multiplier.
 const MAX_WINDOW_SCALE: f32 = 1.85;
 /// Lower bound for final effective `egui` zoom factor.
-const MIN_EFFECTIVE_ZOOM: f32 = 0.55;
+///
+/// This is a readability floor so text does not get microscopic at the minimum window size.
+const MIN_EFFECTIVE_ZOOM: f32 = 0.62;
 /// Upper bound for final effective `egui` zoom factor.
 const MAX_EFFECTIVE_ZOOM: f32 = 2.25;
 
@@ -557,10 +562,55 @@ pub struct AuraApp {
     ptt_poller: Option<PttPollerHandle>,
     bus_scratch: Vec<AppEvent>,
     cached_header_sys: String,
-    cached_header_hull: String,
-    cached_header_fit: String,
     cached_header_text: String,
     zoom_sync_pending: bool,
+}
+
+/// Formats the top-bar telemetry string (`Current System: ...`) for a pilot system name.
+fn current_system_header_text(system_name: &str) -> String {
+    let name = system_name.trim();
+    if name.is_empty() {
+        return "Current System: Unknown".to_string();
+    }
+    let (metadata_class, _, _) = WormholeChain::lookup_system_metadata(name);
+    let view = eve_map().lookup_system_view(name);
+    let security = view.as_ref().map(|(_, v)| v.security);
+    let is_thera = name.eq_ignore_ascii_case("Thera");
+    let bytes = name.as_bytes();
+    let is_j_system = bytes.len() == 7
+        && matches!(bytes[0], b'J' | b'j')
+        && bytes[1..].iter().all(|b| b.is_ascii_digit());
+    let sec_label = match metadata_class.as_str() {
+        "Highsec" => Some("High Sec"),
+        "Lowsec" => Some("Low Sec"),
+        "Nullsec" => Some("Null Sec"),
+        "C1" | "C2" | "C3" | "C4" | "C5" | "C6" | "Thera" => Some("Anokis"),
+        _ if is_j_system || is_thera => Some("Anokis"),
+        _ => security.map(|sec| {
+            if sec >= 0.45 {
+                "High Sec"
+            } else if sec > 0.0 {
+                "Low Sec"
+            } else {
+                "Null Sec"
+            }
+        }),
+    };
+    let display_name = if is_thera {
+        "Thera:".to_string()
+    } else if let Some((_, view)) = &view {
+        view.name.to_string()
+    } else {
+        name.to_string()
+    };
+    if let (Some(security), Some(sec_label)) = (security, sec_label) {
+        format!("Current System: {display_name} {security:.1} {sec_label}")
+    } else if sec_label == Some("Anokis") && (is_j_system || is_thera) {
+        let security = -1.0;
+        format!("Current System: {display_name} {security:.1} Anokis")
+    } else {
+        format!("Current System: {display_name}")
+    }
 }
 
 impl AuraApp {
@@ -660,8 +710,6 @@ impl AuraApp {
             ptt_poller: None,
             bus_scratch: Vec::new(),
             cached_header_sys: String::new(),
-            cached_header_hull: String::new(),
-            cached_header_fit: String::new(),
             cached_header_text: String::new(),
             zoom_sync_pending: false,
         }
@@ -865,11 +913,7 @@ impl AuraApp {
                     desktop_enabled: self.config.desktop_alerts_enabled,
                 });
             }
-            AppEvent::FittingCalculated { ship_name, .. } => {
-                if !ship_name.is_empty() {
-                    self.cached_header_text.clear();
-                }
-            }
+            AppEvent::FittingCalculated { .. } => {}
             AppEvent::IntelStaleExpired { system_name } => {
                 self.intel.active_threats.remove(&system_name);
             }
@@ -996,46 +1040,18 @@ impl AuraApp {
         }
     }
 
-    /// Returns the cached top-bar telemetry string (`System · Hull · Edition`), rebuilding on change.
+    /// Returns the cached top-bar telemetry string (`Current System: ...`), rebuilding on change.
     fn header_telemetry_text(&mut self) -> &str {
-        let hull = if self.fit_ui.fit.hull.is_empty() {
-            "Unspecified"
-        } else {
-            &self.fit_ui.fit.hull
-        };
-        let fit_name = self.fit_ui.fit.fit_name.as_str();
-        if self.cached_header_text.is_empty()
-            || self.cached_header_sys != self.intel.pilot_system
-            || self.cached_header_hull != hull
-            || self.cached_header_fit != fit_name
-        {
+        if self.cached_header_text.is_empty() || self.cached_header_sys != self.intel.pilot_system {
             self.cached_header_sys.clone_from(&self.intel.pilot_system);
-            self.cached_header_hull.clear();
-            self.cached_header_hull.push_str(hull);
-            self.cached_header_fit.clear();
-            self.cached_header_fit.push_str(fit_name);
-            let sys_info = eve_map()
-                .lookup_system_view(&self.intel.pilot_system)
-                .map(|(_, s)| format!("{} {:.1} · {}", s.name, s.security, s.region))
-                .unwrap_or_else(|| self.intel.pilot_system.clone());
-            let hull_display = if fit_name.is_empty() {
-                hull.to_string()
-            } else {
-                format!("{} ({})", hull, fit_name)
-            };
-            self.cached_header_text = format!(
-                "System: {}  ·  Hull: {}  ·  Standard Edition v{} (Offline-First · No ESI · No AI)",
-                sys_info,
-                hull_display,
-                version::APP_VERSION
-            );
+            self.cached_header_text = current_system_header_text(&self.intel.pilot_system);
         }
         &self.cached_header_text
     }
 }
 
 impl AuraApp {
-    /// Renders the top status pill bar (`System · Region · Hull · Edition`) and Settings/Credits buttons.
+    /// Renders the top status pill bar (`Current System: ...`) and Settings/Credits buttons.
     fn show_header_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("aura_header_bar")
             .frame(
@@ -1058,7 +1074,7 @@ impl AuraApp {
                                 egui::Label::new(
                                     RichText::new(self.header_telemetry_text())
                                         .color(theme::BONE_IVORY)
-                                        .size(12.0),
+                                        .size(13.0),
                                 )
                                 .truncate(),
                             );
@@ -1068,7 +1084,7 @@ impl AuraApp {
                         let credits_btn = egui::Button::new(
                             RichText::new("Credits")
                                 .family(theme::orbitron_family().clone())
-                                .size(11.5)
+                                .size(12.5)
                                 .color(theme::BONE_WHITE)
                                 .strong(),
                         )
@@ -1082,7 +1098,7 @@ impl AuraApp {
                         let settings_btn = egui::Button::new(
                             RichText::new("Settings")
                                 .family(theme::orbitron_family().clone())
-                                .size(11.5)
+                                .size(12.5)
                                 .color(theme::BONE_WHITE)
                                 .strong(),
                         )
@@ -1134,29 +1150,35 @@ impl AuraApp {
                     ui.label(
                         RichText::new("Adaptive Underworld Recon Array (A.U.R.A.)")
                             .family(theme::orbitron_family().clone())
-                            .size(13.5)
+                            .size(14.0)
                             .color(theme::BONE_WHITE)
                             .strong(),
                     );
                     ui.add_space(10.0);
                     ui.label(
+                        RichText::new(format!("Standard Edition v{}", version::APP_VERSION))
+                            .color(theme::HUD_AMBER)
+                            .size(12.5),
+                    );
+                    ui.add_space(10.0);
+                    ui.label(
                         RichText::new("By JeffTheNerdDev96")
                             .color(theme::BONE_MUTED)
-                            .size(11.5),
+                            .size(12.5),
                     );
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.hyperlink_to(
                             RichText::new("Report a bug")
                                 .color(theme::CARTEL_VERMILION)
-                                .size(11.5),
+                                .size(12.5),
                             format!("{}/issues", version::REPO_URL),
                         );
                         ui.add_space(10.0);
                         ui.hyperlink_to(
                             RichText::new("GitHub")
                                 .color(theme::CARTEL_VERMILION)
-                                .size(11.5),
+                                .size(12.5),
                             version::REPO_URL,
                         );
                     });
@@ -1232,7 +1254,7 @@ impl AuraApp {
                             theme::BONE_IVORY
                         };
                         let btn = egui::Button::new(
-                            RichText::new(label).color(text_col).size(12.5).strong(),
+                            RichText::new(label).color(text_col).size(13.0).strong(),
                         )
                         .fill(fill)
                         .stroke(stroke)
@@ -1629,5 +1651,47 @@ impl eframe::App for AuraApp {
         self.sync_ptt_poller(ctx);
 
         self.schedule_periodic_repaints(ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn current_system_header_text_highsec() {
+        assert_eq!(
+            current_system_header_text("Jita"),
+            "Current System: Jita 0.9 High Sec"
+        );
+    }
+
+    #[test]
+    fn current_system_header_text_nullsec() {
+        assert_eq!(
+            current_system_header_text("1DQ1-A"),
+            "Current System: 1DQ1-A -0.4 Null Sec"
+        );
+    }
+
+    #[test]
+    fn current_system_header_text_j_system() {
+        assert_eq!(
+            current_system_header_text("J222222"),
+            "Current System: J222222 -1.0 Anokis"
+        );
+    }
+
+    #[test]
+    fn current_system_header_text_thera() {
+        assert_eq!(
+            current_system_header_text("Thera"),
+            "Current System: Thera: -1.0 Anokis"
+        );
+    }
+
+    #[test]
+    fn current_system_header_text_empty() {
+        assert_eq!(current_system_header_text(""), "Current System: Unknown");
     }
 }

@@ -8,7 +8,8 @@
 //! Angel Cartel tactical color tokens, Orbitron font setup, and reusable `egui` widgets.
 
 use egui::{
-    Color32, CornerRadius, FontData, FontDefinitions, FontFamily, RichText, Stroke, Visuals,
+    Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, RichText, Stroke,
+    TextStyle, Visuals,
 };
 use std::sync::{Arc, OnceLock};
 
@@ -139,6 +140,17 @@ fn build_angel_cartel_visuals() -> Visuals {
 pub fn apply_angel_cartel_theme(ctx: &egui::Context) {
     configure_orbitron_fonts(ctx);
     ctx.set_visuals(build_angel_cartel_visuals());
+    ctx.all_styles_mut(|style| {
+        style.text_styles = [
+            (TextStyle::Small, FontId::proportional(11.5)),
+            (TextStyle::Body, FontId::proportional(15.0)),
+            (TextStyle::Monospace, FontId::monospace(14.0)),
+            (TextStyle::Button, FontId::proportional(14.5)),
+            (TextStyle::Heading, FontId::proportional(21.0)),
+        ]
+        .into_iter()
+        .collect();
+    });
 }
 
 /// Uppercase Orbitron section header (e.g. `D-SCAN`, `COMPOSITION`, `ANOKIS`, `FITTING`).
@@ -195,10 +207,10 @@ pub fn status_pill(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32, bord
     egui::Frame::NONE
         .fill(bg)
         .stroke(Stroke::new(1.0_f32, border))
-        .inner_margin(egui::Margin::symmetric(8, 3))
+        .inner_margin(egui::Margin::symmetric(9, 4))
         .corner_radius(CornerRadius::same(4))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).color(fg).strong().small());
+            ui.label(RichText::new(text).color(fg).strong().size(12.0));
         });
 }
 

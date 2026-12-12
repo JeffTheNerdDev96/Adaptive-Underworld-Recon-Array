@@ -22,7 +22,7 @@ desktop.ini
 # Local dev, test, CI, lint, and diagnostic tooling (not part of production source)
 tools/
 artifacts/
-release/builds/
+dist/
 *.profraw
 *.profdata
 *.lcov

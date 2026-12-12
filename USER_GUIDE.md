@@ -301,7 +301,7 @@ All prices are baseline values from the built-in data. They are not live market 
 
 ## Fitting
 
-The first time you open the tab, it loads the Dogma data. This can take a moment.
+The first time you open the tab, it loads the Dogma data. This can take a moment. The tab starts empty, with no preloaded sample ship or fit and a blank EFT import/export box. Choose a hull, or paste or import an EFT fit, to get started.
 
 The ship picker searches the bundled ship catalog. The module browser has 4,065 entries. The fitting engine uses a separate Dogma dataset; see [Embedded Data](DEVELOPER.md#embedded-data).
 
@@ -326,17 +326,17 @@ If the ship has no room, a "Fitting Limit Reached" window explains why.
 **Settings for the fit**
 
 - The skills list sets all skills to **All V**, **All IV**, or **All 0**.
-- **Implants**: None, or one of six High-grade sets.
-- **Booster**: None, Blue Pill (Improved), Exile (Improved), Drop (Improved), or Quafe Zero.
+- **Implants**: None, a High-grade, Mid-grade, or Low-grade set (Amulet, Nirvana, Crystal, Asklepian, Snake, or Nomad), or Genolution Core Augmentation.
+- **Boosters**: Use **Add Booster...** to select from every booster available in standard booster slots 1, 2, 3, and 11 (including families such as Blue Pill, Exile, Mindflood, X-Instinct, Drop, Frentix, Sooth Sayer, Crash, Antipharmakon, Quafe, and Agency), grouped by slot. Multiple boosters can be added, and each selected booster appears as a removable row (**×**).
 - **Weather**: None, Wolf-Rayet, Pulsar, Magnetar, Black Hole, Cataclysmic Variable, or Red Giant. A second list sets the wormhole class (C1–C6).
 
 **Output**
 
 - CPU, powergrid, and calibration use.
-- Shield, armor, and hull HP, and the resistance table.
+- **E/HP CALCULATIONS** (center column): Shield, armor, and hull HP, and the resistance table.
 - Omni EHP and lowest-resist EHP.
-- DPS and volley, split into turret, missile, and drone.
-- Tank in EHP/s.
+- **Offense & Tank** summary (center column, below the defense card): DPS and volley, split into turret, missile, and drone, Tank in EHP/s, and drone bandwidth/bay use.
+- Drones/Cargo section, below the Offense & Tank summary.
 - Capacitor: stable, or time until empty.
 - Speed, align time, warp speed, signature radius, lock range, and scan resolution.
 - Warnings when the fit breaks a rule. Otherwise "Fit legal" and the free CPU and powergrid.
@@ -428,6 +428,8 @@ Connections use TLS. The password and tokens are cleared from the fields when yo
 - **Demo Msg** adds a sample message.
 
 **TeamSpeak shortcut.** Prefer TeamSpeak? Click **Open in TeamSpeak...**, choose the client version, enter the server host, port (default `9987`), and an optional channel name or numeric ID, then click **Open TeamSpeak**. A.U.R.A. builds a `ts3server://`, `tsserver://`, or `teamspeak://` join link and hands it to the TeamSpeak client installed on your system. It does not connect to TeamSpeak or store server credentials. If no TeamSpeak client is installed or the URL handler is not registered, use **Copy Link** and paste it into TeamSpeak.
+
+**Discord shortcut.** Click **Open Discord** to launch the Discord desktop client installed on your system via `discord://-/`. A.U.R.A. does not connect to Discord or store Discord credentials. If Discord is not installed or its URL handler is not registered, install Discord or open it directly.
 
 ## Links in Chat
 

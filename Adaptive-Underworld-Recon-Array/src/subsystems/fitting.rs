@@ -17,12 +17,14 @@
 
 use crate::core::eve_data::{ResistProfile, modules_data, ships_data};
 use crate::subsystems::dogma_engine::{
-    ATTR_MAX_GROUP_FITTED, ATTR_RIG_SIZE, ATTR_SIG_RADIUS, CAT_DRONE, CAT_SHIP, DogmaFitResult,
-    DogmaSde, EngineDroneInput, EngineModuleInput, EveDogmaType, FitBuildInputs, ModState,
-    ModuleDogmaSummary, WeatherCapScale, dogma_sde, evaluate_dogma_fit_with_weather,
+    ATTR_BOOSTER_SLOT, ATTR_MAX_GROUP_FITTED, ATTR_RIG_SIZE, ATTR_SIG_RADIUS, CAT_DRONE,
+    CAT_IMPLANT, CAT_SHIP, DogmaFitResult, DogmaSde, EngineDroneInput, EngineModuleInput,
+    EveDogmaType, FitBuildInputs, ModState, ModuleDogmaSummary, WeatherCapScale, dogma_sde,
+    evaluate_dogma_fit_with_weather,
 };
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 /// A single module, rig, or subsystem fitted onto a [`ShipFit`].
 #[derive(Debug, Clone)]
@@ -79,8 +81,8 @@ pub struct ShipFit {
     pub implant_set: String,
     /// Additional individual implant names.
     pub custom_implants: Vec<String>,
-    /// Selected combat booster preset name (or `"None"`).
-    pub booster: String,
+    /// Selected combat booster preset names.
+    pub boosters: Vec<String>,
     /// Active wormhole weather phenomenon name (or `"None"`).
     pub weather_effect: String,
     /// Wormhole class tier (`"C1"` through `"C6"`).
@@ -103,7 +105,7 @@ impl Default for ShipFit {
             skill_overrides: HashMap::new(),
             implant_set: "None".to_string(),
             custom_implants: Vec::new(),
-            booster: "None".to_string(),
+            boosters: Vec::new(),
             weather_effect: "None".to_string(),
             weather_class: "C3".to_string(),
         }
@@ -245,31 +247,95 @@ fn scale_resist_profile(r: &mut ResistProfile, delta: f64) {
     r.explosive = scale_one(r.explosive);
 }
 
-/// Expand a High-grade pirate implant set name into its 6 official CCP SDE `CAT_IMPLANT` names.
+/// Expand a pirate implant set name into its official CCP SDE `CAT_IMPLANT` names.
 fn expand_implant_set(set_name: &str) -> Vec<String> {
-    let base = match set_name {
-        "High-grade Amulet" => "High-grade Amulet",
-        "High-grade Nirvana" => "High-grade Nirvana",
-        "High-grade Crystal" => "High-grade Crystal",
-        "High-grade Asklepian" => "High-grade Asklepian",
-        "High-grade Snake" => "High-grade Snake",
-        "High-grade Nomad" => "High-grade Nomad",
-        _ => return Vec::new(),
+    if set_name == "Genolution Core Augmentation" {
+        return vec![
+            "Genolution Core Augmentation CA-1".to_string(),
+            "Genolution Core Augmentation CA-2".to_string(),
+            "Genolution Core Augmentation CA-3".to_string(),
+            "Genolution Core Augmentation CA-4".to_string(),
+            "Genolution 'Auroral' AU-79".to_string(),
+        ];
+    }
+    let Some((grade, base_set)) = set_name.split_once(' ') else {
+        return Vec::new();
     };
+    let grade_ok = matches!(grade, "High-grade" | "Mid-grade" | "Low-grade");
+    let base_ok = matches!(
+        base_set,
+        "Amulet" | "Nirvana" | "Crystal" | "Asklepian" | "Snake" | "Nomad"
+    );
+    if !grade_ok || !base_ok {
+        return Vec::new();
+    }
     ["Alpha", "Beta", "Gamma", "Delta", "Epsilon", "Omega"]
         .iter()
-        .map(|slot| format!("{} {}", base, slot))
+        .map(|slot| format!("{} {}", set_name, slot))
         .collect()
 }
 
-/// Map UI combat booster preset name to official CCP SDE `CAT_IMPLANT` name.
+/// Returns every standard-slot booster from the embedded SDE, sorted by slot then name.
+///
+/// Includes all `CAT_IMPLANT` types whose `ATTR_BOOSTER_SLOT` value rounds to
+/// `1`, `2`, `3`, or `11`, as `(slot, name)` pairs de-duplicated case-insensitively
+/// by name. The list is built once and cached for the lifetime of the process.
+pub fn standard_booster_options() -> &'static [(u8, String)] {
+    static CACHE: OnceLock<Vec<(u8, String)>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let sde = dogma_sde();
+            let mut options: Vec<(u8, String)> = Vec::new();
+            for t in &sde.types {
+                if t.category_id != CAT_IMPLANT {
+                    continue;
+                }
+                let Some(value) = sde.type_attr_opt(t, ATTR_BOOSTER_SLOT) else {
+                    continue;
+                };
+                let slot = value.round() as i32;
+                if matches!(slot, 1 | 2 | 3 | 11)
+                    && let Ok(slot) = u8::try_from(slot)
+                {
+                    options.push((slot, t.name.clone()));
+                }
+            }
+            options.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let mut seen: HashSet<String> = HashSet::new();
+            options.retain(|(_, name)| seen.insert(name.to_lowercase()));
+            options
+        })
+        .as_slice()
+}
+
+/// Returns the standard booster slot (`1`, `2`, `3`, or `11`) occupied by `name`, if any.
+///
+/// Resolves `name` against `CAT_IMPLANT` types in the embedded SDE and reads
+/// `ATTR_BOOSTER_SLOT`, rounded; returns `None` for non-boosters and non-standard slots.
+pub fn booster_slot(name: &str) -> Option<u8> {
+    let sde = dogma_sde();
+    let t = sde.resolve_type(name, Some(CAT_IMPLANT))?;
+    let slot = sde.type_attr_opt(t, ATTR_BOOSTER_SLOT)?.round() as i32;
+    match slot {
+        1 | 2 | 3 | 11 => u8::try_from(slot).ok(),
+        _ => None,
+    }
+}
+
+/// Expand a booster name into the official CCP SDE `CAT_IMPLANT` name(s) to apply.
+///
+/// Legacy friendly UI presets (e.g. `"Blue Pill (Improved)"`) map to their SDE
+/// booster names. Any other non-empty name — including exact SDE booster names
+/// such as `"Standard Blue Pill Booster"` — passes through unchanged. The empty
+/// string and `"None"` expand to no boosters.
 fn expand_booster(booster: &str) -> Vec<String> {
     match booster {
+        "" | "None" => Vec::new(),
         "Blue Pill (Improved)" => vec!["Improved Blue Pill Booster".to_string()],
         "Exile (Improved)" => vec!["Improved Exile Booster".to_string()],
         "Drop (Improved)" => vec!["Improved Drop Booster".to_string()],
         "Quafe Zero" => vec!["Quafe Zero Classic".to_string()],
-        _ => Vec::new(),
+        _ => vec![booster.to_string()],
     }
 }
 
@@ -981,7 +1047,14 @@ pub fn calculate_fit_stats(fit: &ShipFit) -> FitStats {
     // Expand implant sets + custom implants + boosters into real SDE `CAT_IMPLANT` names
     let mut implants = expand_implant_set(&fit.implant_set);
     implants.extend(fit.custom_implants.iter().cloned());
-    let boosters = expand_booster(&fit.booster);
+    let mut boosters: Vec<String> = Vec::new();
+    for booster in &fit.boosters {
+        for expanded in expand_booster(booster) {
+            if !boosters.contains(&expanded) {
+                boosters.push(expanded);
+            }
+        }
+    }
 
     // Fetch Wormhole weather once so capacitor simulation runs in a single pass
     let weather_mods = lookup_weather_mods(fit);
@@ -1441,5 +1514,87 @@ Rapid Light Missile Launcher II, Scourge Light Missile
                 .iter()
                 .any(|w| w.contains("Low slots exceeded"))
         );
+    }
+
+    #[test]
+    fn expand_implant_set_mid_grade_snake() {
+        let expanded = expand_implant_set("Mid-grade Snake");
+        assert_eq!(expanded.len(), 6);
+        assert!(expanded.iter().any(|n| n == "Mid-grade Snake Omega"));
+    }
+
+    #[test]
+    fn expand_implant_set_low_grade_crystal() {
+        let expanded = expand_implant_set("Low-grade Crystal");
+        assert_eq!(expanded.len(), 6);
+        assert!(expanded.iter().any(|n| n == "Low-grade Crystal Alpha"));
+    }
+
+    #[test]
+    fn expand_implant_set_genolution() {
+        let expanded = expand_implant_set("Genolution Core Augmentation");
+        assert_eq!(expanded.len(), 5);
+        assert!(
+            expanded
+                .iter()
+                .any(|n| n == "Genolution Core Augmentation CA-1")
+        );
+        assert!(expanded.iter().any(|n| n == "Genolution 'Auroral' AU-79"));
+    }
+
+    #[test]
+    fn standard_booster_options_cover_standard_slots() {
+        let options = standard_booster_options();
+        assert!(
+            options.len() >= 90,
+            "expected >= 90 boosters, got {}",
+            options.len()
+        );
+        assert!(
+            options
+                .iter()
+                .all(|(slot, _)| matches!(slot, 1 | 2 | 3 | 11))
+        );
+        for slot in [1u8, 2, 3, 11] {
+            assert!(
+                options.iter().any(|(s, _)| *s == slot),
+                "missing slot {slot}"
+            );
+        }
+        for expected in [
+            "Standard Blue Pill Booster",
+            "Standard Drop Booster",
+            "Standard Crash Booster",
+        ] {
+            assert!(
+                options.iter().any(|(_, name)| name == expected),
+                "missing {expected}"
+            );
+        }
+        assert!(
+            options.iter().any(|(_, name)| name.contains("Agency")),
+            "missing an Agency booster"
+        );
+        let sde = dogma_sde();
+        for (_, name) in options {
+            assert!(
+                sde.resolve_type(name, Some(CAT_IMPLANT)).is_some(),
+                "unresolvable booster: {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn expand_booster_accepts_sde_names_and_legacy_presets() {
+        assert_eq!(
+            expand_booster("Standard Blue Pill Booster"),
+            vec!["Standard Blue Pill Booster".to_string()]
+        );
+        assert_eq!(
+            expand_booster("Blue Pill (Improved)"),
+            vec!["Improved Blue Pill Booster".to_string()]
+        );
+        assert!(expand_booster("None").is_empty());
+        assert!(expand_booster("").is_empty());
     }
 }

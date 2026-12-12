@@ -8,15 +8,15 @@
 //! Tab 8: Fitting Lab & CCP SDE Dogma Engine.
 //!
 //! Renders a 3-column ship-fitting workspace: a left hull and module browser, a
-//! center slot-rack/defense/drone/cargo view, and a right telemetry, implant,
-//! EFT import/export, A/B comparison, and saved-fits library sidebar.
+//! center slot-rack/defense/offense-&-tank/drone/cargo view, and a right telemetry,
+//! implant, EFT import/export, A/B comparison, and saved-fits library sidebar.
 
 use crate::core::eve_data::{CanonicalModule, eve_data, module_description};
 use crate::core::fast_hash::FxHashMap;
 use crate::subsystems::dogma_engine::{ModuleDogmaSummary, dogma_sde};
 use crate::subsystems::fitting::{
-    DroneStack, FitStats, FittedModule, ShipFit, calculate_fit_stats, export_eft, parse_eft,
-    validate_module_addition,
+    DroneStack, FitStats, FittedModule, ShipFit, booster_slot, calculate_fit_stats, export_eft,
+    parse_eft, standard_booster_options, validate_module_addition,
 };
 use crate::ui::theme;
 use crossbeam_channel::{Receiver, bounded};
@@ -28,8 +28,6 @@ use std::path::{Path, PathBuf};
 use std::thread;
 
 const MAX_CACHED_CHARGE_ENTRIES: usize = 128;
-
-const DEFAULT_SAMPLE_FIT: &str = "[Cynabal, Angel Recon]\n\nDamage Control II\nGyrostabilizer II\nGyrostabilizer II\nNanofiber Internal Structure II\n\n50MN Quad LiF Restrained Microwarpdrive\nWarp Disruptor II\nLarge Shield Extender II\nMultispectrum Shield Hardener II\n\n425mm AutoCannon II, Hail M\n425mm AutoCannon II, Hail M\n425mm AutoCannon II, Hail M\n425mm AutoCannon II, Hail M\n\nValkyrie II x5";
 
 /// Persisted fit entry stored in the user's local saved-fits library.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -223,17 +221,10 @@ pub struct FittingTabState {
 
 impl Default for FittingTabState {
     fn default() -> Self {
-        // Defer parsing the multi-MB Dogma SDE JSON until the Fitting tab is actually opened
-        // or a fit is imported, keeping cold boot instant and lightweight.
-        let fit = ShipFit {
-            hull: "Cynabal".to_string(),
-            fit_name: "Angel Recon".to_string(),
-            ..Default::default()
-        };
         Self {
-            eft_input: DEFAULT_SAMPLE_FIT.to_string(),
-            ship_search: "Cynabal".to_string(),
-            fit,
+            eft_input: String::new(),
+            ship_search: String::new(),
+            fit: ShipFit::default(),
             stats: FitStats::default(),
             est_isk: 0.0,
             module_search: String::new(),
@@ -290,7 +281,7 @@ impl FittingTabState {
         self.all_modules.sort_by(|a, b| a.name.cmp(b.name));
     }
 
-    /// Lazily initialize indices, saved fits, and the default sample fit on first open.
+    /// Lazily initialize indices and saved fits on first open.
     pub fn ensure_initialized(&mut self) {
         if self.initialized {
             return;
@@ -298,8 +289,6 @@ impl FittingTabState {
         self.initialized = true;
         self.populate_master_indices();
         self.saved_fits = load_saved_fits();
-        self.fit = parse_eft(DEFAULT_SAMPLE_FIT);
-        self.ship_search = self.fit.hull.clone();
         self.stats = calculate_fit_stats(&self.fit);
         self.est_isk = estimate_fit_isk(&self.fit);
     }
@@ -314,13 +303,13 @@ impl FittingTabState {
         self.eft_input = eft.to_string();
         let skill_level = self.fit.skill_level;
         let impl_set = self.fit.implant_set.clone();
-        let booster = self.fit.booster.clone();
+        let boosters = self.fit.boosters.clone();
         let weather = self.fit.weather_effect.clone();
         let wclass = self.fit.weather_class.clone();
         self.fit = parse_eft(eft);
         self.fit.skill_level = skill_level;
         self.fit.implant_set = impl_set;
-        self.fit.booster = booster;
+        self.fit.boosters = boosters;
         self.fit.weather_effect = weather;
         self.fit.weather_class = wclass;
         self.ship_search = self.fit.hull.clone();
@@ -875,7 +864,7 @@ fn show_ship_selector(ui: &mut egui::Ui, state: &mut FittingTabState) {
     let r_ship = ui.add(
         egui::TextEdit::singleline(&mut state.ship_search)
             .desired_width(f32::INFINITY)
-            .hint_text("Search hull (e.g. Cynabal, Loki)..."),
+            .hint_text("Search hull..."),
     );
     if r_ship.changed()
         && let Some((canon, _)) = eve_data().lookup_ship(&state.ship_search)
@@ -1062,14 +1051,14 @@ fn show_fitting_resource_bars(ui: &mut egui::Ui, s: &FitStats) {
     ] {
         let frac = finite_ratio(used, max.max(1.0));
         ui.horizontal(|ui| {
-            ui.label(RichText::new(lbl).small());
+            ui.label(RichText::new(lbl).size(12.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let txt = if unit.is_empty() {
                     format!("{:.0} / {:.0}", used, max)
                 } else {
                     format!("{:.1} / {:.1}{}", used, max, unit)
                 };
-                ui.label(RichText::new(txt).small());
+                ui.label(RichText::new(txt).size(12.0));
             });
         });
         ui.add(ProgressBar::new(frac).desired_height(5.0));
@@ -1091,7 +1080,7 @@ fn show_offense_and_tank_summary(ui: &mut egui::Ui, s: &FitStats) {
         ))
         .color(theme::HUD_AMBER)
         .strong()
-        .small(),
+        .size(14.0),
     );
     ui.label(
         RichText::new(format!(
@@ -1099,7 +1088,7 @@ fn show_offense_and_tank_summary(ui: &mut egui::Ui, s: &FitStats) {
             s.turret_dps, s.missile_dps, s.drone_dps
         ))
         .color(theme::BONE_MUTED)
-        .small(),
+        .size(12.5),
     );
     ui.label(
         RichText::new(format!(
@@ -1107,7 +1096,7 @@ fn show_offense_and_tank_summary(ui: &mut egui::Ui, s: &FitStats) {
             s.total_tank_ehps, s.active_shield_ehps, s.active_armor_ehps, s.passive_shield_ehps
         ))
         .color(theme::HUD_CYAN)
-        .small(),
+        .size(12.5),
     );
     ui.label(
         RichText::new(format!(
@@ -1119,7 +1108,7 @@ fn show_offense_and_tank_summary(ui: &mut egui::Ui, s: &FitStats) {
             s.drone_bay_max
         ))
         .color(theme::BONE_MUTED)
-        .small(),
+        .size(12.5),
     );
 }
 
@@ -1206,12 +1195,11 @@ fn show_navigation_and_warnings(ui: &mut egui::Ui, s: &FitStats) {
     }
 }
 
-/// Render the top telemetry sections of the right sidebar.
+/// Render the top telemetry sections of the right sidebar (fitting resources,
+/// capacitor, and navigation).
 fn show_right_telemetry_stats(ui: &mut egui::Ui, state: &FittingTabState) {
     let s = &state.stats;
     show_fitting_resource_bars(ui, s);
-    ui.add_space(8.0);
-    show_offense_and_tank_summary(ui, s);
     ui.add_space(8.0);
     show_capacitor_summary(ui, s);
     ui.add_space(8.0);
@@ -1227,6 +1215,13 @@ fn show_implants_boosters_weather(ui: &mut egui::Ui, state: &mut FittingTabState
             .small()
             .strong(),
     );
+    show_implant_set_selector(ui, state);
+    show_booster_selector(ui, state);
+    show_weather_selectors(ui, state);
+}
+
+/// Render the implant-set selector and recalculate stats on change.
+fn show_implant_set_selector(ui: &mut egui::Ui, state: &mut FittingTabState) {
     let implants = [
         "None",
         "High-grade Amulet",
@@ -1235,6 +1230,19 @@ fn show_implants_boosters_weather(ui: &mut egui::Ui, state: &mut FittingTabState
         "High-grade Asklepian",
         "High-grade Snake",
         "High-grade Nomad",
+        "Mid-grade Amulet",
+        "Mid-grade Nirvana",
+        "Mid-grade Crystal",
+        "Mid-grade Asklepian",
+        "Mid-grade Snake",
+        "Mid-grade Nomad",
+        "Low-grade Amulet",
+        "Low-grade Nirvana",
+        "Low-grade Crystal",
+        "Low-grade Asklepian",
+        "Low-grade Snake",
+        "Low-grade Nomad",
+        "Genolution Core Augmentation",
     ];
     egui::ComboBox::from_id_salt("fit_implants_cb")
         .selected_text(&state.fit.implant_set)
@@ -1250,24 +1258,79 @@ fn show_implants_boosters_weather(ui: &mut egui::Ui, state: &mut FittingTabState
                 }
             }
         });
-    let boosters = [
-        "None",
-        "Blue Pill (Improved)",
-        "Exile (Improved)",
-        "Drop (Improved)",
-        "Quafe Zero",
-    ];
+}
+
+/// Render the booster selector, selected booster rows, and removal controls.
+fn show_booster_selector(ui: &mut egui::Ui, state: &mut FittingTabState) {
+    let options = standard_booster_options();
+    let mut picked_booster: Option<String> = None;
+    let mut last_slot: Option<u8> = None;
     egui::ComboBox::from_id_salt("fit_booster_cb")
-        .selected_text(format!("Booster: {}", state.fit.booster))
+        .selected_text("Add Booster...")
         .width(ui.available_width())
+        .height(420.0)
         .show_ui(ui, |ui| {
-            for b in boosters {
-                if ui.selectable_label(state.fit.booster == b, b).clicked() {
-                    state.fit.booster = b.to_string();
-                    state.stats = calculate_fit_stats(&state.fit);
+            for (slot, name) in options {
+                if state
+                    .fit
+                    .boosters
+                    .iter()
+                    .any(|sel| sel.eq_ignore_ascii_case(name))
+                {
+                    continue;
+                }
+                if last_slot != Some(*slot) {
+                    ui.label(
+                        RichText::new(format!("Slot {}", slot))
+                            .color(theme::BONE_MUTED)
+                            .strong()
+                            .small(),
+                    );
+                    ui.separator();
+                    last_slot = Some(*slot);
+                }
+                if ui.selectable_label(false, name).clicked() {
+                    picked_booster = Some(name.clone());
                 }
             }
         });
+    if let Some(name) = picked_booster {
+        state.fit.boosters.push(name);
+        state.stats = calculate_fit_stats(&state.fit);
+    }
+    if state.fit.boosters.is_empty() {
+        ui.label(
+            RichText::new("No boosters")
+                .color(theme::BONE_MUTED)
+                .small(),
+        );
+    } else {
+        let mut remove_booster_idx: Option<usize> = None;
+        for (idx, booster_name) in state.fit.boosters.iter().enumerate() {
+            let label = match booster_slot(booster_name) {
+                Some(slot) => format!("Slot {} · {}", slot, booster_name),
+                None => booster_name.clone(),
+            };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(label).small());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("✕").clicked() {
+                        remove_booster_idx = Some(idx);
+                    }
+                });
+            });
+        }
+        if let Some(idx) = remove_booster_idx
+            && idx < state.fit.boosters.len()
+        {
+            state.fit.boosters.remove(idx);
+            state.stats = calculate_fit_stats(&state.fit);
+        }
+    }
+}
+
+/// Render the wormhole weather-effect and weather-class selectors.
+fn show_weather_selectors(ui: &mut egui::Ui, state: &mut FittingTabState) {
     let weathers = [
         "None",
         "Wolf-Rayet",
@@ -1498,7 +1561,8 @@ fn show_right_eft_and_library(ui: &mut egui::Ui, state: &mut FittingTabState) {
     show_saved_fits_library(ui, state);
 }
 
-/// Render the right sidebar panel wrapping telemetry stats and EFT/library controls.
+/// Render the right sidebar panel wrapping telemetry stats (fitting resources,
+/// capacitor, and navigation) and EFT/library controls.
 fn show_right_panel(ui: &mut egui::Ui, state: &mut FittingTabState, right_w: f32) {
     egui::SidePanel::right("fit_right_telemetry")
         .resizable(false)
@@ -1617,7 +1681,7 @@ fn resist_color(v: f64) -> Color32 {
 /// Render Shield, Armor, and Hull raw HP progress bars and Omni/Lowest EHP summary.
 fn show_structure_hp_bars(ui: &mut egui::Ui, s: &FitStats) {
     ui.label(
-        RichText::new("STRUCTURE")
+        RichText::new("E/HP CALCULATIONS")
             .color(theme::BONE_MUTED)
             .small()
             .strong(),
@@ -1630,14 +1694,14 @@ fn show_structure_hp_bars(ui: &mut egui::Ui, s: &FitStats) {
     ] {
         let safe_hp = if hp.is_finite() { hp } else { 0.0 };
         ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("{:<7}", lbl)).small());
+            ui.label(RichText::new(format!("{:<7}", lbl)).size(12.5));
             ui.add(
                 ProgressBar::new(finite_ratio(safe_hp, max_hp))
-                    .desired_width((ui.available_width() - 68.0).max(80.0))
+                    .desired_width((ui.available_width() - 88.0).max(80.0))
                     .desired_height(8.0)
                     .fill(col),
             );
-            ui.label(RichText::new(format!("{:.0}", safe_hp)).small());
+            ui.label(RichText::new(format!("{:.0}", safe_hp)).size(12.5).strong());
         });
     }
 
@@ -1648,7 +1712,8 @@ fn show_structure_hp_bars(ui: &mut egui::Ui, s: &FitStats) {
             s.total_ehp, s.lowest_ehp
         ))
         .color(theme::BONE_WHITE)
-        .strong(),
+        .strong()
+        .size(14.0),
     );
 }
 
@@ -1656,27 +1721,32 @@ fn show_structure_hp_bars(ui: &mut egui::Ui, s: &FitStats) {
 fn show_resist_matrix(ui: &mut egui::Ui, s: &FitStats) {
     egui::Grid::new("fit_resist_matrix")
         .striped(true)
-        .min_col_width(64.0)
+        .min_col_width(72.0)
         .show(ui, |ui| {
             ui.label("");
-            ui.label(RichText::new("EM").color(theme::HUD_CYAN).strong().small());
+            ui.label(
+                RichText::new("EM")
+                    .color(theme::HUD_CYAN)
+                    .strong()
+                    .size(12.5),
+            );
             ui.label(
                 RichText::new("THM")
                     .color(theme::CARTEL_ALERT)
                     .strong()
-                    .small(),
+                    .size(12.5),
             );
             ui.label(
                 RichText::new("KIN")
                     .color(theme::HULL_GRAY)
                     .strong()
-                    .small(),
+                    .size(12.5),
             );
             ui.label(
                 RichText::new("EXP")
                     .color(theme::HUD_AMBER)
                     .strong()
-                    .small(),
+                    .size(12.5),
             );
             ui.end_row();
 
@@ -1685,13 +1755,13 @@ fn show_resist_matrix(ui: &mut egui::Ui, s: &FitStats) {
                 ("ARMOR", theme::ARMOR_ORANGE, &s.armor_resists),
                 ("HULL", theme::HULL_GRAY, &s.hull_resists),
             ] {
-                ui.label(RichText::new(name).color(col).strong().small());
+                ui.label(RichText::new(name).color(col).strong().size(12.5));
                 for val in [r.em, r.thermal, r.kinetic, r.explosive] {
                     ui.label(
                         RichText::new(format!("{:.0}%", val * 100.0))
                             .color(resist_color(val))
                             .strong()
-                            .small(),
+                            .size(12.5),
                     );
                 }
                 ui.end_row();
@@ -1708,7 +1778,8 @@ fn show_defense_card(ui: &mut egui::Ui, s: &FitStats) {
     });
 }
 
-/// Render the central panel containing slot racks, defense profile, and drone/cargo bays.
+/// Render the central panel containing slot racks, defense profile,
+/// offense & tank summary, and drone/cargo bays.
 fn show_center_racks_and_defense(ui: &mut egui::Ui, state: &mut FittingTabState) {
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE)
@@ -1718,6 +1789,10 @@ fn show_center_racks_and_defense(ui: &mut egui::Ui, state: &mut FittingTabState)
                 .show(ui, |ui| {
                     show_slot_racks_well(ui, state);
                     show_defense_card(ui, &state.stats);
+                    theme::card_frame().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        show_offense_and_tank_summary(ui, &state.stats);
+                    });
                     show_drone_and_cargo_bay(ui, state);
                 });
         });

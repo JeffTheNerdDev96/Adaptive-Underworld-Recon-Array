@@ -15,7 +15,7 @@
 use crate::core::alerts::{PTT_KEY_OPTIONS, is_global_ptt_key_pressed};
 use crate::core::config::{AppConfig, VoipTxMode};
 use crate::core::fast_hash::{FxHashMap, FxHashSet};
-use crate::core::links::{TeamspeakScheme, build_teamspeak_url};
+use crate::core::links::{DISCORD_LAUNCH_URL, TeamspeakScheme, build_teamspeak_url};
 use crate::subsystems::voip_mumble::{
     MumbleChannel, MumbleTextMsg, MumbleUser, VoipConnectionState, VoipService,
 };
@@ -260,7 +260,7 @@ pub fn build_channel_tree_rows(voip: &VoipService) -> Vec<ChannelTreeRow> {
 
 /// Formats a Mumble text message into a cached `LayoutJob` with highlighted URLs.
 fn build_chat_row(msg: &MumbleTextMsg) -> CachedChatRow {
-    let font_id = FontId::proportional(12.0);
+    let font_id = FontId::proportional(13.0);
     let mut job = LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;
 
@@ -486,11 +486,11 @@ fn show_session_actions_row(ui: &mut egui::Ui, state: &mut VoipTabState, voip: &
     });
 }
 
-/// Renders the shortcut row for opening a TeamSpeak join link.
-fn show_teamspeak_shortcut_row(ui: &mut egui::Ui, state: &mut VoipTabState) {
+/// Renders the shortcut row for opening an external VOIP client (TeamSpeak or Discord).
+fn show_external_client_shortcut_row(ui: &mut egui::Ui, state: &mut VoipTabState) {
     ui.horizontal(|ui| {
         ui.label(
-            RichText::new("Prefer TeamSpeak?")
+            RichText::new("Prefer another client?")
                 .small()
                 .color(theme::BONE_MUTED),
         );
@@ -502,6 +502,14 @@ fn show_teamspeak_shortcut_row(ui: &mut egui::Ui, state: &mut VoipTabState) {
             .clicked()
         {
             state.show_teamspeak_dialog = true;
+        }
+        if ui
+            .add(theme::slate_button("Open Discord"))
+            .on_hover_text("Launch the Discord desktop client installed on this system.")
+            .clicked()
+        {
+            ui.ctx()
+                .open_url(egui::OpenUrl::new_tab(DISCORD_LAUNCH_URL));
         }
     });
 }
@@ -523,7 +531,7 @@ fn show_session_header(ui: &mut egui::Ui, state: &mut VoipTabState, voip: &mut V
 
         show_session_credentials_row(ui, state);
         show_session_actions_row(ui, state, voip);
-        show_teamspeak_shortcut_row(ui, state);
+        show_external_client_shortcut_row(ui, state);
 
         if let Some(ref audio_err) = voip.last_audio_error {
             ui.label(

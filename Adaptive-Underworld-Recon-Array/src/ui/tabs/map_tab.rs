@@ -954,7 +954,7 @@ fn draw_map_nodes(
             pos + Vec2::new(radius + 4.0, -5.0),
             egui::Align2::LEFT_TOP,
             &node.name,
-            FontId::proportional(10.0),
+            FontId::proportional(11.5),
             lbl_col,
         );
 

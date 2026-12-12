@@ -9,6 +9,22 @@ This edition is in active development as **`v1.0.0-beta`** for launch alongside 
 
 ### 2026-12-11
 
+#### Changed
+
+- **Header Telemetry, Fitting UX & Readability Polish (`src/ui/app.rs`, `src/ui/theme.rs`, `src/ui/tabs/`, `src/subsystems/fitting.rs`, `USER_GUIDE.md`):**
+  - Replaced the top-bar hull/fit/edition telemetry with a `Current System: <name> <security> <zone>` readout: High Sec / Low Sec / Null Sec for K-space, and `Anokis` for J-space and Thera (Thera shown as `Thera:`), e.g. `Current System: J222222 -1.0 Anokis`. Removed hull tracking from the header and moved `Standard Edition v<version>` to the footer next to the A.U.R.A. brand; removed Offline-First / No ESI / No AI toolbar text.
+  - Fitting tab no longer auto-loads the Cynabal sample fit or pre-fills the EFT import/export box; it starts empty and loads Dogma data/saved fits only when opened.
+  - Expanded implant-set selection to High-grade, Mid-grade, and Low-grade Amulet/Nirvana/Crystal/Asklepian/Snake/Nomad sets plus Genolution Core Augmentation (CA-1..CA-4 and `Genolution 'Auroral' AU-79`), and replaced the single booster selector with a multi-booster `Add Booster...` list with removable rows.
+  - Renamed the fitting structure section to `E/HP CALCULATIONS`, enlarged HP/EHP/resistance/DPS/tank numbers, and moved the Offense & Tank summary into the center column between the defense/resistance card and the Drone/Cargo section (removed from the right sidebar).
+  - Increased global egui text styles (Small 11.5, Body 15.0, Monospace 14.0, Button 14.5, Heading 21.0), enlarged combat/fitting status pills and canvas labels, and raised the responsive auto-scale readability floor from 0.55 to 0.62 for small windows.
+  - Updated `USER_GUIDE.md` to document the empty fitting start state, expanded implant sets, multi-booster support, and the new center-column layout.
+
+#### Fixed
+
+- **Complete Standard-Slot Booster Dropdown (`src/subsystems/dogma_engine.rs`, `src/subsystems/fitting.rs`, `src/ui/tabs/fitting_tab.rs`, `USER_GUIDE.md`):**
+  - The fitting booster selector now enumerates every embedded SDE booster in standard booster slots 1, 2, 3, and 11 (101 types), grouped by slot and sorted alphabetically, instead of only four hard-coded presets.
+  - Added `ATTR_BOOSTER_SLOT` (1087) filtering and a cached booster-option list; exact SDE booster names now pass through to the Dogma engine while legacy preset names still map correctly.
+
 #### Documentation
 
 - **Documentation Clarity & Accuracy Pass (`README.md`, `USER_GUIDE.md`, `DEVELOPER.md`, `LEGAL.md`, `CREDITS.md`):**
@@ -23,6 +39,8 @@ This edition is in active development as **`v1.0.0-beta`** for launch alongside 
   - Added structured Bug report, Feature request, and Question / support issue forms, plus a config that links to SECURITY.md, USER_GUIDE.md, and CONTRIBUTING.md.
 - **TeamSpeak Launch Shortcut (`src/core/links.rs`, `src/ui/tabs/voip_tab.rs`):**
   - Added an **Open in TeamSpeak...** button and dialog to the VOIP tab. It builds a `ts3server://`, `tsserver://`, or `teamspeak://` join link from the server host, port, and optional channel, then opens it with the installed TeamSpeak client. A.U.R.A. does not connect to TeamSpeak or store server credentials.
+- **Discord Launch Shortcut (`src/core/links.rs`, `src/ui/tabs/voip_tab.rs`):**
+  - Added an **Open Discord** button to the VOIP tab shortcut row that launches the installed Discord desktop client via `discord://-/`. A.U.R.A. does not connect to Discord or store Discord credentials.
 
 #### Tooling
 

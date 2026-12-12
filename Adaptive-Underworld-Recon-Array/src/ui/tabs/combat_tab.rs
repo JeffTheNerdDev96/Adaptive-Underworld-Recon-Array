@@ -134,7 +134,7 @@ fn draw_dps_sparkline(
             "60s DPS Sparkline (Peak {:.0} DPS) — Red: IN | Green: OUT",
             max_val
         ),
-        egui::FontId::proportional(10.0),
+        egui::FontId::proportional(12.0),
         theme::BONE_MUTED,
     );
 }

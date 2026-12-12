@@ -112,6 +112,8 @@ pub const ATTR_SPEED_BOOST_FACTOR: i32 = 567;
 pub const ATTR_WARP_SPEED_MULT: i32 = 600;
 pub const ATTR_REACTIVATION_DELAY: i32 = 669;
 pub const ATTR_MASS_ADDITION: i32 = 796;
+/// Dogma attribute ID (`boosterSlot`) identifying the slot a combat booster occupies.
+pub const ATTR_BOOSTER_SLOT: i32 = 1087;
 pub const ATTR_UPGRADE_CAPACITY: i32 = 1132;
 pub const ATTR_RIG_SLOTS: i32 = 1137;
 pub const ATTR_UPGRADE_COST: i32 = 1153;

@@ -5,9 +5,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // ==============================================================================
 //
-// External application deep links (TeamSpeak join URLs).
+// External application deep links (TeamSpeak join URLs and Discord launch links).
 
-//! Builds external application links, including TeamSpeak join URLs.
+//! Builds external application links, including TeamSpeak join URLs and
+//! Discord launch links.
+
+/// Deep link that opens the Discord desktop client on its home view.
+pub const DISCORD_LAUNCH_URL: &str = "discord://-/";
 
 /// TeamSpeak URI scheme to target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -269,5 +273,10 @@ mod tests {
     #[test]
     fn rejects_zero_port() {
         assert!(build_teamspeak_url(TeamspeakScheme::Ts3, "ts.example.com", 0, "").is_err());
+    }
+
+    #[test]
+    fn discord_launch_url_opens_discord_home() {
+        assert_eq!(DISCORD_LAUNCH_URL, "discord://-/");
     }
 }

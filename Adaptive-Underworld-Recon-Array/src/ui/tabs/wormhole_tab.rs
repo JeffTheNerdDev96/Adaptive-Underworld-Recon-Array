@@ -677,7 +677,7 @@ fn handle_wh_canvas_pan_zoom(ui: &egui::Ui, state: &mut WormholeTabState, resp: 
 
 /// Draw viewport-culled parent-child wormhole edges and cross-link loop edges.
 fn draw_chain_edges(ctx: &WhCanvasCtx<'_>, state: &WormholeTabState) {
-    let edge_font = FontId::proportional((10.0 * ctx.zoom).clamp(7.0, 14.0));
+    let edge_font = FontId::proportional((11.0 * ctx.zoom).clamp(7.0, 16.0));
     for n in &state.chain.nodes {
         if let Some(pid) = n.parent_id
             && let (Some(&pr_w), Some(&cr_w)) =
@@ -736,8 +736,8 @@ fn format_node_subtitle(node: &WormholeNode) -> String {
 
 /// Draw viewport-culled wormhole system node cards and update `selected_node_id` on click.
 fn draw_chain_nodes(ctx: &WhCanvasCtx<'_>, state: &mut WormholeTabState, click_pos: Option<Pos2>) {
-    let title_font = FontId::proportional((12.0 * ctx.zoom).clamp(8.0, 16.0));
-    let sub_font = FontId::proportional((10.0 * ctx.zoom).clamp(7.0, 14.0));
+    let title_font = FontId::proportional((13.0 * ctx.zoom).clamp(8.0, 18.0));
+    let sub_font = FontId::proportional((11.0 * ctx.zoom).clamp(7.0, 16.0));
     for n in &state.chain.nodes {
         let Some(&nr_w) = state.world_rects.get(&n.id) else {
             continue;
