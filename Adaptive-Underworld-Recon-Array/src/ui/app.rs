@@ -534,6 +534,7 @@ pub enum ActiveTab {
 
 /// Root `eframe` application state owning all subsystems, tab UI states, and worker handles.
 pub struct AuraApp {
+    footer_logo: egui::TextureHandle,
     active_tab: ActiveTab,
     config: AppConfig,
     bus: EventBus,
@@ -647,6 +648,14 @@ impl AuraApp {
     /// config, and starts background workers when monitoring is enabled.
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::apply_angel_cartel_theme(&cc.egui_ctx);
+        let footer_logo = cc.egui_ctx.load_texture(
+            "aura_footer_logo",
+            egui::ColorImage::from_rgba_unmultiplied(
+                [64, 64],
+                include_bytes!(concat!(env!("OUT_DIR"), "/footer_logo_64.rgba")),
+            ),
+            egui::TextureOptions::LINEAR,
+        );
         let config = AppConfig::load();
         let intel = IntelService::new(
             &config.current_system,
@@ -682,6 +691,7 @@ impl AuraApp {
             };
 
         Self {
+            footer_logo,
             active_tab: ActiveTab::Intel,
             config,
             bus: EventBus::new(),
@@ -1123,7 +1133,7 @@ impl AuraApp {
     }
 
     /// Renders the bottom Orbitron brand footer with GitHub and issue-tracker links.
-    fn show_footer_bar(ctx: &egui::Context) {
+    fn show_footer_bar(&self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("aura_footer_bar")
             .frame(
                 egui::Frame::NONE
@@ -1141,12 +1151,10 @@ impl AuraApp {
                 );
 
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("┃")
-                            .color(theme::CARTEL_VERMILION)
-                            .size(16.0)
-                            .strong(),
-                    );
+                    ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                        self.footer_logo.id(),
+                        egui::vec2(26.0, 26.0),
+                    )));
                     ui.label(
                         RichText::new("Adaptive Underworld Recon Array (A.U.R.A.)")
                             .family(theme::orbitron_family().clone())
@@ -1640,7 +1648,7 @@ impl eframe::App for AuraApp {
         self.poll_subsystems(ctx);
 
         self.show_header_bar(ctx);
-        Self::show_footer_bar(ctx);
+        self.show_footer_bar(ctx);
         self.show_central_tabs(ctx);
         self.show_toast_overlay(ctx);
         self.show_settings_modal(ctx);

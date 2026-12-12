@@ -7,6 +7,7 @@
 //
 // Compile-time asset and binary SDE compiler:
 //   - OUT_DIR/app_icon_64.rgba
+//   - OUT_DIR/footer_logo_64.rgba
 //   - OUT_DIR/eve_map.bin
 //   - OUT_DIR/eve_dogma.bin
 //   - OUT_DIR/ships.bin
@@ -25,6 +26,7 @@ use std::path::{Path, PathBuf};
 fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=assets/brand/app_icon.png");
+    println!("cargo:rerun-if-changed=assets/brand/aura_mark.png");
     println!("cargo:rerun-if-changed=data/eve_map.json");
     println!("cargo:rerun-if-changed=data/eve_dogma.json");
     println!("cargo:rerun-if-changed=data/ships.json");
@@ -33,6 +35,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let out_dir = PathBuf::from(env::var("OUT_DIR")?);
 
     compile_app_icon(&out_dir)?;
+    compile_footer_logo(&out_dir)?;
     compile_eve_map(&out_dir)?;
     compile_eve_dogma(&out_dir)?;
     compile_ships(&out_dir)?;
@@ -66,6 +69,18 @@ fn compile_app_icon(out_dir: &Path) -> Result<(), Box<dyn Error>> {
         return Err("resized app icon RGBA byte length mismatch".into());
     }
     fs::write(out_dir.join("app_icon_64.rgba"), &raw)?;
+    Ok(())
+}
+
+fn compile_footer_logo(out_dir: &Path) -> Result<(), Box<dyn Error>> {
+    let png_bytes = fs::read("assets/brand/aura_mark.png")?;
+    let img = image::load_from_memory(&png_bytes)?;
+    let resized = img.resize_exact(64, 64, FilterType::Lanczos3).to_rgba8();
+    let raw = resized.into_raw();
+    if raw.len() != 64 * 64 * 4 {
+        return Err("resized footer logo RGBA byte length mismatch".into());
+    }
+    fs::write(out_dir.join("footer_logo_64.rgba"), &raw)?;
     Ok(())
 }
 

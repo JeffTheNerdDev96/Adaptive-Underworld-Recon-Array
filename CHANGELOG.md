@@ -18,6 +18,8 @@ This edition is in active development as **`v1.0.0-beta`** for launch alongside 
   - Renamed the fitting structure section to `E/HP CALCULATIONS`, enlarged HP/EHP/resistance/DPS/tank numbers, and moved the Offense & Tank summary into the center column between the defense/resistance card and the Drone/Cargo section (removed from the right sidebar).
   - Increased global egui text styles (Small 11.5, Body 15.0, Monospace 14.0, Button 14.5, Heading 21.0), enlarged combat/fitting status pills and canvas labels, and raised the responsive auto-scale readability floor from 0.55 to 0.62 for small windows.
   - Updated `USER_GUIDE.md` to document the empty fitting start state, expanded implant sets, multi-booster support, and the new center-column layout.
+- **Footer Logo Branding (`build.rs`, `src/ui/app.rs`):**
+  - Replaced the red accent glyph in the bottom footer with the bundled A.U.R.A. logo mark (`assets/brand/aura_mark.png`), compiled at build time into a 64x64 RGBA texture (`OUT_DIR/footer_logo_64.rgba`) and rendered at 26x26. Added `aura_mark.png` to the build script's rerun-if-changed list.
 
 #### Fixed
 
