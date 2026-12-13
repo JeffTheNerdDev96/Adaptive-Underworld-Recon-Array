@@ -1248,7 +1248,8 @@ fn show_capacitor_summary(ui: &mut egui::Ui, s: &FitStats) {
 }
 
 /// Render speed, align, warp, targeting metrics, and fitting legality warnings.
-fn show_navigation_and_warnings(ui: &mut egui::Ui, s: &FitStats) {
+fn show_navigation_and_warnings(ui: &mut egui::Ui, state: &FittingTabState) {
+    let s = &state.stats;
     ui.label(
         RichText::new("NAVIGATION & TARGETING")
             .color(theme::BONE_IVORY)
@@ -1276,6 +1277,9 @@ fn show_navigation_and_warnings(ui: &mut egui::Ui, s: &FitStats) {
         .small(),
     );
 
+    if state.fit.hull.trim().is_empty() {
+        return;
+    }
     if s.warnings.is_empty() {
         ui.label(
             RichText::new(format!(
@@ -1289,7 +1293,7 @@ fn show_navigation_and_warnings(ui: &mut egui::Ui, s: &FitStats) {
     } else {
         for w in &s.warnings {
             ui.label(
-                RichText::new(format!("⚠ {}", w))
+                RichText::new(format!("Warning: {}", w))
                     .color(theme::CARTEL_ALERT)
                     .small(),
             );
@@ -1305,7 +1309,7 @@ fn show_right_telemetry_stats(ui: &mut egui::Ui, state: &FittingTabState) {
     ui.add_space(8.0);
     show_capacitor_summary(ui, s);
     ui.add_space(8.0);
-    show_navigation_and_warnings(ui, s);
+    show_navigation_and_warnings(ui, state);
 }
 
 /// Render implant set, combat booster, and wormhole weather selectors.
@@ -1611,7 +1615,7 @@ fn show_saved_fits_library(ui: &mut egui::Ui, state: &mut FittingTabState) {
                 .strong(),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.small_button("💾 Save Fit").clicked() && !state.fit.hull.is_empty() {
+            if ui.small_button("Save Fit").clicked() && !state.fit.hull.is_empty() {
                 let entry = SavedFitEntry {
                     name: if state.fit.fit_name.is_empty() {
                         format!("{} Fit", state.fit.hull)
@@ -2152,7 +2156,7 @@ fn show_limit_alert_modal(ctx: &egui::Context, state: &mut FittingTabState) {
     };
     let mut open = true;
     let mut dismiss = false;
-    egui::Window::new("⚠ Fitting Limit Reached")
+    egui::Window::new("Fitting Limit Reached")
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
@@ -2294,6 +2298,28 @@ mod tests {
                 }
                 assert_eq!(totals, state.stats.total_ehp);
             }
+        }
+    }
+    #[test]
+    fn only_nonblank_unknown_hulls_show_warnings() {
+        let ctx = egui::Context::default();
+        theme::apply_angel_cartel_theme(&ctx);
+        let mut state = FittingTabState::default();
+        for hull in ["", "  ", "Unknown test hull"] {
+            state.fit.hull = hull.to_owned();
+            state.stats = calculate_fit_stats(&state.fit);
+            let output = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default()
+                    .show(ctx, |ui| show_navigation_and_warnings(ui, &state));
+            });
+            let has_label = |label: &str| {
+                output.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(t) if t.galley.text().contains(label)))
+            };
+            assert_eq!(
+                has_label("Unknown EVE Online ship hull"),
+                !hull.trim().is_empty()
+            );
+            assert!(!has_label("Fit legal"));
         }
     }
     #[test]

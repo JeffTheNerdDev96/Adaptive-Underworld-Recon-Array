@@ -297,13 +297,13 @@ fn urgency_color(u: PingUrgency) -> Color32 {
     }
 }
 
-/// Returns the presence indicator glyph and color for an XMPP roster presence string.
-fn presence_dot(p: &str) -> (&'static str, Color32) {
+/// Returns the presence indicator fill and color for an XMPP roster presence string.
+fn presence_dot(p: &str) -> (bool, Color32) {
     match p.to_ascii_lowercase().as_str() {
-        "available" | "chat" => ("●", theme::STATUS_ONLINE),
-        "away" | "xa" => ("●", theme::HUD_AMBER),
-        "dnd" => ("●", theme::CARTEL_ALERT),
-        _ => ("○", theme::BONE_MUTED),
+        "available" | "chat" => (true, theme::STATUS_ONLINE),
+        "away" | "xa" => (true, theme::HUD_AMBER),
+        "dnd" => (true, theme::CARTEL_ALERT),
+        _ => (false, theme::BONE_MUTED),
     }
 }
 
@@ -330,33 +330,32 @@ fn flatten_single_line(s: &str) -> String {
 /// Renders the right-aligned XMPP connection status pill.
 fn show_connection_status_pill(ui: &mut egui::Ui, state: &XmppConnectionState) {
     let (txt, fg, bg) = match state {
-        XmppConnectionState::Disconnected => (
-            "● Offline".to_string(),
-            theme::BONE_MUTED,
-            theme::VOID_PANEL,
-        ),
+        XmppConnectionState::Disconnected => {
+            ("Offline".to_string(), theme::BONE_MUTED, theme::VOID_PANEL)
+        }
         XmppConnectionState::Connecting => (
-            "● Connecting...".to_string(),
+            "Connecting...".to_string(),
             theme::HUD_AMBER,
             theme::VOID_PANEL,
         ),
         XmppConnectionState::Authenticating => (
-            "● Authenticating...".to_string(),
+            "Authenticating...".to_string(),
             theme::HUD_CYAN,
             theme::VOID_PANEL,
         ),
         XmppConnectionState::Connected => (
-            "● Connected (TLS)".to_string(),
+            "Connected (TLS)".to_string(),
             theme::STATUS_ONLINE,
             theme::STATUS_ONLINE_BG,
         ),
         XmppConnectionState::Error(e) => (
-            format!("● Error: {}", e),
+            format!("Error: {}", e),
             theme::CARTEL_ALERT,
             theme::CARTEL_CRIMSON_DIM,
         ),
     };
     theme::status_pill(ui, &txt, fg, bg, fg);
+    theme::presence_dot(ui, fg, fg != theme::BONE_MUTED);
 }
 
 /// Renders the Pilot JID and password inputs for the XMPP session header.
@@ -487,7 +486,7 @@ fn show_sidebar_channels_section(
         }
         for (bm_jid, bm_name) in &state.cached_bookmarks {
             if ui
-                .selectable_label(false, format!("★ {} (join)", bm_name))
+                .selectable_label(false, format!("{} (join)", bm_name))
                 .clicked()
             {
                 actions.join_room = Some(bm_jid.clone());
@@ -552,7 +551,7 @@ fn show_sidebar_roster_section(
     .show(ui, |ui| {
         for (grp, members) in &state.cached_roster_groups {
             egui::CollapsingHeader::new(
-                RichText::new(format!("📁 {} ({})", grp, members.len()))
+                RichText::new(format!("{} ({})", grp, members.len()))
                     .color(theme::BONE_IVORY)
                     .small(),
             )
@@ -571,7 +570,7 @@ fn show_sidebar_roster_section(
                         contact.name.clone()
                     };
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(dot).color(col).small());
+                        theme::presence_dot(ui, col, dot);
                         if ui
                             .selectable_label(state.active_target == contact.jid, lbl)
                             .on_hover_text(&contact.jid)
@@ -765,7 +764,7 @@ fn show_broadcast_metadata_row(ui: &mut egui::Ui, b: &BroadcastPing, bus: &Event
         }
         if !b.mumble_channel.is_empty()
             && ui
-                .small_button(format!("🎙 Comms: {}", b.mumble_channel))
+                .small_button(format!("Comms: {}", b.mumble_channel))
                 .on_hover_text("Join Mumble channel")
                 .clicked()
         {

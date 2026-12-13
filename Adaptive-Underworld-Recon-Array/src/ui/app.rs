@@ -1271,14 +1271,7 @@ impl AuraApp {
                             theme::BONE_IVORY
                         };
                         let btn = egui::Button::new(
-                            RichText::new(if selected {
-                                format!("▼ {label}")
-                            } else {
-                                label.to_owned()
-                            })
-                            .color(text_col)
-                            .size(13.0)
-                            .strong(),
+                            RichText::new(label).color(text_col).size(13.0).strong(),
                         )
                         .fill(fill)
                         .stroke(stroke)
@@ -1292,12 +1285,13 @@ impl AuraApp {
                         let resp = ui.add(btn);
                         if selected {
                             let r = resp.rect;
-                            ui.painter().line_segment(
-                                [
-                                    egui::pos2(r.left() + 3.0, r.top() + 1.0),
-                                    egui::pos2(r.right() - 3.0, r.top() + 1.0),
-                                ],
-                                Stroke::new(2.5_f32, theme::CARTEL_VERMILION),
+                            ui.painter().rect_filled(
+                                egui::Rect::from_min_max(
+                                    r.min + egui::vec2(4., 0.),
+                                    r.right_top() + egui::vec2(-4., 3.),
+                                ),
+                                1.,
+                                theme::CARTEL_ALERT,
                             );
                         }
                         if resp.clicked() {

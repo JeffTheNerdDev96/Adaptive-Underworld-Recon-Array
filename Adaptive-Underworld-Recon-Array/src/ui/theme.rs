@@ -220,6 +220,17 @@ pub fn status_pill(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32, bord
     );
 }
 
+/// Draw connection indicators independently of font coverage.
+pub fn presence_dot(ui: &mut egui::Ui, color: Color32, online: bool) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(10., CONTROL_HEIGHT), egui::Sense::hover());
+    if online {
+        ui.painter().circle_filled(rect.center(), 3.5, color);
+    } else {
+        ui.painter()
+            .circle_stroke(rect.center(), 3.5, Stroke::new(1.4_f32, color));
+    }
+}
+
 /// Shared log watcher state and action for radar and combat.
 pub fn log_watcher_controls(ui: &mut egui::Ui, active: &mut bool) {
     let (status, fg, bg, action) = if *active {
