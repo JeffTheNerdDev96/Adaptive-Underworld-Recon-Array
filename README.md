@@ -1,11 +1,11 @@
 # Adaptive Underworld Recon Array (A.U.R.A.) — Standard Edition
 
 > [!NOTE]
-> This Rust build is the most advanced, stable, and feature-complete edition of A.U.R.A. It usually leads the Python edition, which is still in development and may eventually become an optional sidecar add-on to this app instead of a standalone application.
+> **Beta 2 is in development.** See the [UI changes](CHANGELOG.md), [screenshot gallery](#screenshots) and [user guide](USER_GUIDE.md).
 
 ## About A.U.R.A.
 
-**Adaptive Underworld Recon Array (A.U.R.A.) — Standard Edition** is an unofficial, offline-first tactical companion for EVE Online, built in Rust with `eframe`/`egui`. Current release: `v1.0.0-beta`.
+**Adaptive Underworld Recon Array (A.U.R.A.) — Standard Edition** is an unofficial, offline-first tactical companion for EVE Online, built in Rust with `eframe`/`egui`. This branch targets `v1.0.0-beta-2`.
 
 This is the **Standard Edition**: no AI, LLM, or local model features. The Python edition with an AI copilot is a separate project: [A.U.R.A-eve-tool](https://github.com/JeffTheNerdDev96/A.U.R.A-eve-tool).
 
@@ -40,14 +40,14 @@ A.U.R.A. is not affiliated with, endorsed by, or sponsored by Fenris Creations, 
 
 | Tab | Function | Input |
 | :--- | :--- | :--- |
-| **Live Intel Radar** | Classifies intel reports by threat level and alerts on hostiles within jump range. | Chat log files, or pasted lines |
+| **Live Intel Radar** | Pairs a threat feed with a one-jump network and configurable alerts. | Chat log files, or pasted lines |
 | **Combat Threat HUD** | Shows incoming and outgoing DPS, damage by type, EWAR, repairs, and cap warfare. | Gamelog files, or pasted lines |
 | **D-Scan** | Groups D-Scan results by ship class, flags threats, and compares snapshots. | Pasted D-Scan |
 | **Composition** | Compares a friendly fleet to a hostile D-Scan by role. | Pasted fleet and D-Scan text |
 | **Map** | 2D stargate map with route planning and an intel overlay. | Built-in map data |
 | **Anokis** | Wormhole chain tracking: mass, lifetime, statics, and weather. Saves and loads chains as JSON. | Manual entry, probe scanner paste |
 | **Utilities** | Cargo valuation, reprocessing, mining ledger, killmail to EFT, planetary industry, and price lookup. | Pasted text, built-in data |
-| **Fitting** | EFT fitting with Dogma calculations for CPU, PG, EHP, DPS, and capacitor. | EFT text, UI |
+| **Fitting** | Full-width EFT editing, layer resistances, EHP, DPS and capacitor statistics. | EFT text, UI |
 | **XMPP** | Alliance chat over TLS. Classifies broadcast pings by urgency. | XMPP account |
 | **VOIP** | Mumble voice and text chat over TLS, plus a TeamSpeak launch shortcut. | Mumble server account, or a TeamSpeak server address |
 
@@ -57,26 +57,36 @@ Details for each tab: [USER_GUIDE.md](USER_GUIDE.md).
 
 ## Screenshots
 
+Select a screenshot to open it at full size. These **Beta 2** captures use fictional reports, fleets, contacts and messages. No chat or voice server was connected. A normal installation starts with monitoring off, an empty Anokis chain and no fitted ship.
+
 <table>
 <tr>
-<td align="center"><b>Live Intel Radar</b><br><img src="docs/assets/live-intel-radar.png" alt="Live Intel Radar" width="420"></td>
-<td align="center"><b>Combat Threat HUD</b><br><img src="docs/assets/combat-hud.png" alt="Combat Threat HUD" width="420"></td>
+<td align="center"><a href="docs/assets/live-intel-radar.png"><img src="docs/assets/live-intel-radar.png" width="440" alt="Twelve sample reports and the local stargate network"><br><b>Live Intel Radar</b></a><br>Twelve sample reports and the local stargate network</td>
+<td align="center"><a href="docs/assets/combat-hud.png"><img src="docs/assets/combat-hud.png" width="440" alt="Simulated gamelog events and a separate engagement warning"><br><b>Combat Threat HUD</b></a><br>Simulated gamelog events and a separate engagement warning</td>
 </tr>
 <tr>
-<td align="center"><b>D-Scan</b><br><img src="docs/assets/dscan-tool.png" alt="D-Scan" width="420"></td>
-<td align="center"><b>Composition</b><br><img src="docs/assets/comp-tool.png" alt="Composition" width="420"></td>
+<td align="center"><a href="docs/assets/dscan-tool.png"><img src="docs/assets/dscan-tool.png" width="440" alt="Scan results grouped by ship class"><br><b>D-Scan</b></a><br>Scan results grouped by ship class</td>
+<td align="center"><a href="docs/assets/comp-tool.png"><img src="docs/assets/comp-tool.png" width="440" alt="Friendly and hostile fleets with side-by-side results"><br><b>Composition</b></a><br>Friendly and hostile fleets with side-by-side results</td>
 </tr>
 <tr>
-<td align="center"><b>Map</b><br><img src="docs/assets/map-tool.png" alt="Map" width="420"></td>
-<td align="center"><b>Anokis</b><br><img src="docs/assets/wh-tool.png" alt="Anokis" width="420"></td>
+<td align="center"><a href="docs/assets/map-tool.png"><img src="docs/assets/map-tool.png" width="440" alt="A route from Jita to Urlen with intel on nearby systems"><br><b>Map</b></a><br>A route from Jita to Urlen with intel on nearby systems</td>
+<td align="center"><a href="docs/assets/wh-tool.png"><img src="docs/assets/wh-tool.png" width="440" alt="An example chain with three probe signatures"><br><b>Anokis</b></a><br>An example chain with three probe signatures</td>
 </tr>
 <tr>
-<td align="center"><b>Utilities</b><br><img src="docs/assets/utilities-tool.png" alt="Utilities" width="420"></td>
-<td align="center"><b>Fitting</b><br><img src="docs/assets/fitting-tool.png" alt="Fitting" width="420"></td>
+<td align="center"><a href="docs/assets/utilities-tool.png"><img src="docs/assets/utilities-tool.png" width="440" alt="Cargo appraisal with seven mineral stacks"><br><b>Utilities</b></a><br>Cargo appraisal with seven mineral stacks</td>
+<td align="center"><a href="docs/assets/fitting-tool.png"><img src="docs/assets/fitting-tool.png" width="440" alt="A loaded fit with effective HP and resistances by layer"><br><b>Fitting</b></a><br>A loaded fit with effective HP and resistances by layer</td>
 </tr>
 <tr>
-<td align="center"><b>XMPP</b><br><img src="docs/assets/xmpp-tool.png" alt="XMPP" width="420"></td>
-<td align="center"><b>VOIP</b><br><img src="docs/assets/voip-tool.png" alt="VOIP" width="420"></td>
+<td align="center"><a href="docs/assets/xmpp-tool.png"><img src="docs/assets/xmpp-tool.png" width="440" alt="Fictional roster and logistics messages"><br><b>XMPP</b></a><br>Fictional roster and logistics messages</td>
+<td align="center"><a href="docs/assets/voip-tool.png"><img src="docs/assets/voip-tool.png" width="440" alt="Sample channels, text chat and push-to-talk controls"><br><b>VOIP</b></a><br>Sample channels, text chat and push-to-talk controls</td>
+</tr>
+<tr>
+<td align="center"><a href="docs/assets/radar-options.png"><img src="docs/assets/radar-options.png" width="440" alt="Log directory, channel filters and proximity settings"><br><b>Radar Options</b></a><br>Log directory, channel filters and proximity settings</td>
+<td align="center"><a href="docs/assets/radar-compact.png"><img src="docs/assets/radar-compact.png" width="440" alt="Radar in a smaller window with monitoring paused"><br><b>Compact Radar</b></a><br>Radar in a smaller window with monitoring paused</td>
+</tr>
+<tr>
+<td align="center"><a href="docs/assets/fitting-eft.png"><img src="docs/assets/fitting-eft.png" width="440" alt="The full-width text editor with an example fit"><br><b>EFT editor</b></a><br>The full-width text editor with an example fit</td>
+<td align="center"><a href="docs/assets/fitting-breakdown.png"><img src="docs/assets/fitting-breakdown.png" width="440" alt="Volley, damage contributions, tank and drone capacity"><br><b>Fitting breakdown</b></a><br>Volley, damage contributions, tank and drone capacity</td>
 </tr>
 </table>
 
@@ -169,7 +179,7 @@ The separate integration-test crate is local and is not included in a fresh clon
 
 - **Full Production Beta:** Expected by the end of December 2026 or early January 2027.
 - **Beta Window:** 3 to 6 months of planned beta development.
-- **Versioning:** Major beta reworks will be released as `v1.0.0-beta2`, `v1.0.0-beta3`, and so on. Version numbering will reset to `v1.0.0` at full production release.
+- **Versioning:** Major beta reworks will be released as `v1.0.0-beta-2`, `v1.0.0-beta-3`, and so on. Version numbering will reset to `v1.0.0` at full production release.
 
 ---
 

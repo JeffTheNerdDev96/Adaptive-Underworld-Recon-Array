@@ -1,7 +1,7 @@
 # Credits & Acknowledgements
 
 **Adaptive Underworld Recon Array (A.U.R.A.) — Standard Edition**  
-Angel Cartel Cybernetics Division | Product Version: `v1.0.0-beta` (Native Rust, AI-Free)  
+Angel Cartel Cybernetics Division | Product Version: `v1.0.0-beta-2` (Native Rust, AI-Free)<br>
 Author & Lead Maintainer: **JeffTheNerdDev96**
 
 A.U.R.A. is an unofficial, fan-made tactical companion for EVE Online. This repository is the **base standard edition** (native Rust, zero AI/LLM) of the same A.U.R.A. project as [A.U.R.A-eve-tool](https://github.com/JeffTheNerdDev96/A.U.R.A-eve-tool). It exists thanks to the open-source community, game data contributors, and third-party developer ecosystem listed below.

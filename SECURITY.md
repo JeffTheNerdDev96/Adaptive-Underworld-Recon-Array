@@ -2,6 +2,8 @@
 
 ## Supported Versions
 
+The current development branch targets `v1.0.0-beta-2`. The table below lists supported releases.
+
 | Version | Supported | Edition | Runtime | Architecture |
 | :--- | :--- | :--- | :--- | :--- |
 | `1.0.0-beta` | Yes | Standard Edition (Rust, no AI) | Native | 64-bit |

@@ -2,7 +2,7 @@
 
 **Adaptive Underworld Recon Array (A.U.R.A.) — Standard Edition**
 
-Product Version: `v1.0.0-beta` (Native Rust — Base Standard Edition, Zero AI)  
+Product Version: `v1.0.0-beta-2` (Native Rust — Base Standard Edition, Zero AI)<br>
 Lead Architect & Maintainer: **JeffTheNerdDev96**
 
 > **Legal Construction Note:** For the purposes of this document, the title *Adaptive Underworld Recon Array* may and will be abbreviated interchangeably as **A.U.R.A.** throughout all terms, conditions, disclaimers, and operational clauses below. This repository is the **standard edition** (native Rust, zero AI/LLM) of the same A.U.R.A. project as [A.U.R.A-eve-tool](https://github.com/JeffTheNerdDev96/A.U.R.A-eve-tool).

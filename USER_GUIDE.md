@@ -1,6 +1,6 @@
 # A.U.R.A. — User Guide
 
-This guide covers Adaptive Underworld Recon Array (A.U.R.A.) Standard Edition, version 1.0.0-beta.
+This guide covers Adaptive Underworld Recon Array (A.U.R.A.) Standard Edition, Beta 2 (`v1.0.0-beta-2`). The [screenshot gallery](README.md#screenshots) uses fictional data to illustrate the controls.
 
 A.U.R.A. reads EVE log files and text you paste. It does not connect to EVE, read game memory, or send input to the game. The only network connections are the XMPP and Mumble servers you connect to yourself.
 
@@ -33,7 +33,9 @@ macOS uses `pbpaste` and `osascript`, which are built in.
 3. Check **EVE Logs Directory**. On Windows it defaults to `Documents\EVE\logs`. On Linux it also checks Steam Proton, Flatpak Steam, and Lutris/Wine locations.
 4. Set **Intel TTL (minutes)** and **Alert Hops**, then click **Save Settings**.
 
-The bar at the top shows your current system, security status, and region, the hull selected in the Fitting tab, and the app version.
+The top bar shows your current system, security status and region. The UTC clock appears when space allows. A red accent marks the selected tab. The footer shows the app version, author, GitHub link and **Report a bug**.
+
+Dim italic text is a hint. It disappears when you type. Long pastes scroll inside the editor so the controls below stay accessible.
 
 Log monitoring is off when the app starts. Turn it on in the Live Intel Radar tab and the Combat Threat HUD tab each time you start the app.
 
@@ -98,7 +100,9 @@ To set the system by hand, use **Pilot System** in Radar Options.
 
 ## Live Intel Radar
 
-Click **Start watching logs** to begin monitoring. Click **Stop watching logs** to pause.
+[Live Intel Radar screenshot](docs/assets/live-intel-radar.png) · [Radar Options screenshot](docs/assets/radar-options.png) · [Compact Radar screenshot](docs/assets/radar-compact.png)
+
+Choose **Start watching logs** to switch from amber **STANDBY** to green **ACTIVE**. Choose **Stop watching logs** to pause. The Combat watcher runs independently.
 
 When monitoring is on, A.U.R.A.:
 
@@ -107,7 +111,7 @@ When monitoring is on, A.U.R.A.:
 - Classifies each report as CLEAR, LOW, ELEVATED, HIGH, or CRITICAL, based on keywords and counts.
 - Removes reports after the **Intel TTL**.
 
-**Reading the feed.** Each entry shows the time, the system name, the range, the threat level, the channel, the number of hostiles, ship classes, flags, and the original message.
+**Reading the feed.** Each row shows the time, threat, system, range, hostile count and report. Wider windows also show the channel.
 
 - Range is `LOCAL` (your system), `Nj` (N jumps away), or `?` (distance unknown).
 - Reports outside **Alert Hops** are dimmed.
@@ -126,7 +130,7 @@ When monitoring is on, A.U.R.A.:
 
 **Radar Options**
 
-- **EVE Logs Directory** and **📁 Browse Folder**.
+- Use **Browse…** to choose the EVE logs directory.
 - **Channel Filter**: Intel Channels, Custom Channel Keywords, All Channels, Alliance Only, Corp Only, or Local Only.
 - **Custom channel keywords**: a comma-separated list of channel-name keywords.
 - **Multibox Clients**: maximum number of gamelogs tracked at once.
@@ -135,11 +139,13 @@ When monitoring is on, A.U.R.A.:
 - **Alert Range (jumps)** (0–20), **Min Alert Level**, **Debounce (s)**, and **Intel TTL (min)**.
 - **Audio alert chimes**, **Desktop threat alerts**, **Show in-range only**, and **Hide System Clear (CLR)**.
 - **Manual Intel Line** and **Ingest**: paste one intel line to add it to the feed.
-- **Done**: saves and closes.
+- **Done** saves the settings and closes the window. It stays visible while you scroll.
 
 ---
 
 ## Combat Threat HUD
+
+[Combat Threat HUD screenshot](docs/assets/combat-hud.png)
 
 Click **Start watching logs** in Combat Threat HUD to monitor gamelogs. Click **Stop watching logs** to pause.
 
@@ -147,9 +153,9 @@ Click **Start watching logs** in Combat Threat HUD to monitor gamelogs. Click **
 
 - The watcher shows amber **STANDBY** when paused and green **ACTIVE** while watching logs. A separate red **HOSTILE ENGAGEMENT** badge appears during combat.
 - **IN DPS** and **OUT DPS**: damage per second over the last 10 seconds, and the peak.
-- **TOTAL**: total damage dealt and taken.
-- **REP (10s)**: remote repair received and applied, in HP/s.
-- **CAP (10s)**: capacitor drained from you and by you, in GJ/s.
+- **Total**: total damage dealt and taken.
+- **Rep** (10 seconds): remote repair received and applied, in HP/s.
+- **Cap** (10 seconds): capacitor drained from you and by you, in GJ/s.
 - A 60-second graph of incoming and outgoing DPS.
 
 **Buttons**
@@ -160,9 +166,9 @@ Click **Start watching logs** in Combat Threat HUD to monitor gamelogs. Click **
 
 **Panels**
 
-- **Incoming damage profile (60s)**: percentage of EM, Thermal, Kinetic, and Explosive damage.
+- **Damage profile (60s)**: percentage of EM, Thermal, Kinetic, and Explosive damage.
 - **Top hostile attackers**: pilot, hull, total damage, and 60-second DPS.
-- **Active incoming EWAR (15s)**: attacker, ship, type, intensity, and age.
+- **Incoming EWAR (15s)**: attacker, ship, type, intensity, and age.
 - **Live event stream**: the last 120 events with time, direction, amount, source or target, weapon, type, and quality.
 
 **Parse Line** parses one pasted gamelog line. It works without monitoring.
@@ -170,6 +176,8 @@ Click **Start watching logs** in Combat Threat HUD to monitor gamelogs. Click **
 ---
 
 ## D-Scan
+
+[D-Scan screenshot](docs/assets/dscan-tool.png)
 
 1. In EVE, open the Directional Scanner, then press `Ctrl+A` and `Ctrl+C`.
 2. Paste into the input box, or click **📋 Paste Clipboard**.
@@ -200,10 +208,12 @@ The result lists **ARRIVED** and **DEPARTED** ships and the time difference.
 
 ## Composition
 
+[Composition screenshot](docs/assets/comp-tool.png)
+
 - Paste your fleet into the left box. Use the fleet window, the overview, intel lines, or a plain list.
 - Paste the hostile D-Scan, overview, or intel lines into the right box.
 
-The comparison updates as you type. **Auto-Analyze Matchup** runs it again.
+The comparison updates as you type. **Tactical breakdown** on the left and **Engagement assessment** on the right share the available space. Scroll within a panel when its results overflow. **Auto-Analyze Matchup** runs it again.
 
 **Results**
 
@@ -216,6 +226,8 @@ These are estimates based on hull type. Check the fleet yourself before you act.
 ---
 
 ## Map
+
+[Map screenshot](docs/assets/map-tool.png)
 
 **Controls**
 
@@ -253,6 +265,8 @@ The Avoid list does not exclude your origin or destination.
 
 ## Anokis (Wormhole Chains)
 
+[Anokis screenshot](docs/assets/wh-tool.png)
+
 New and reset chains start empty. Choose **Set Home**, load a saved chain, or enable **Auto-Track Local** to use the first detected system as Home.
 
 Anokis tracks a wormhole chain: systems, links, mass, lifetime, statics, weather, and signatures.
@@ -287,6 +301,8 @@ Anokis tracks a wormhole chain: systems, links, mass, lifetime, statics, weather
 
 ## Utilities
 
+[Utilities screenshot](docs/assets/utilities-tool.png)
+
 Choose a sub-tab at the top.
 
 | Sub-tab | How to use it |
@@ -304,9 +320,11 @@ All prices are bundled baseline and Jita snapshot values from the built-in data;
 
 ## Fitting
 
+[Fitting screenshot](docs/assets/fitting-tool.png) · [EFT editor screenshot](docs/assets/fitting-eft.png) · [Fitting breakdown screenshot](docs/assets/fitting-breakdown.png)
+
 The first time you open the tab, it loads the Dogma data. This can take a moment. The tab starts empty, with no preloaded sample ship or fit and a blank EFT import/export box. Choose a hull or open **EFT text** to paste or import a fit. In a narrow window, switch between **Stats & library** and **Show modules** to change the sidebar.
 
-The ship picker searches the bundled ship catalog. The module browser has 4,065 entries. The fitting engine uses a separate Dogma dataset; see [Embedded Data](DEVELOPER.md#embedded-data).
+A blank hull has no legality verdict. An unrecognized hull name still triggers a warning. The ship picker searches the bundled ship catalog. The module browser has 4,065 entries. The fitting engine uses a separate Dogma dataset; see [Embedded Data](DEVELOPER.md#embedded-data).
 
 **Choosing a ship.** Type in the **SHIP** box, or open the list. The list shows the first 120 matches.
 
@@ -324,7 +342,7 @@ If the ship has no room, a "Fitting Limit Reached" window explains why.
 - Right-click for a menu: **Load Charge / Ammo**, **Unload Charge**, **Overheat Module** or **Stop Overheat**, **Online (Inactive)** or **Activate Module (Active)**, **Offline Module** or **Online Module**, and **Remove Module**.
 - Hover over a module for its CPU, powergrid, calibration, capacitor, range, and DPS.
 
-**Drones and cargo.** In the **DRONES** column, type in **Search drone...** and pick a real drone from the dropdown (for example `Hobgoblin II`), set the quantity, then click **+ Add Drone**. The dropdown lists real CCP SDE drones, matches their canonical names, merges duplicate stacks, and includes the drones' DPS in the Offense & Tank summary; unknown names show an inline error. Cargo is still free text: type a name and click **+ Cargo**, adding a quantity with ` x` when needed (for example `Nanite Repair Paste x50`). Click **×** to remove an entry.
+**Drones and cargo.** In the **DRONES** column, type in **Search drone...** and pick a real drone from the dropdown (for example `Hobgoblin II`), set the quantity, then click **+ Add Drone**. The dropdown lists real CCP SDE drones, matches their canonical names, merges duplicate stacks, and includes the drones' DPS in the damage breakdown; unknown names show an inline error. Cargo is still free text: type a name and click **+ Cargo**, adding a quantity with ` x` when needed (for example `Nanite Repair Paste x50`). Click **×** to remove an entry.
 
 **Settings for the fit**
 
@@ -337,8 +355,8 @@ If the ship has no room, a "Fitting Limit Reached" window explains why.
 
 - CPU, powergrid, and calibration use.
 - The first row shows omni EHP, lowest EHP against a single damage type, DPS and tank in EHP/s.
-- Compare raw HP, effective HP and the four resistances across shield, armor and hull in the table below.
-- Below the fitted modules, check volley, the damage and tank breakdowns, drone capacity and cargo.
+- Compare raw HP (lavender) and EHP (green) across shield, armor and hull. The four resistance colors identify damage types regardless of percentage. EM is cyan, thermal orange, kinetic gray and explosive red.
+- Below the fitted modules, the amber volley row shows damage contributions, the cyan tank row separates active and passive repairs, and the green drone row shows active drones, bandwidth and bay space.
 - Capacitor: stable, or time until empty.
 - Speed, align time, warp speed, signature radius, lock range, and scan resolution.
 - Warnings when the fit breaks a rule. Otherwise "Fit legal" and the free CPU and powergrid.
@@ -354,11 +372,13 @@ Choose **EFT text** to open the full-width editor. Long fits scroll inside the t
 
 **Comparing fits.** **Pin A/B** saves the current fit as the baseline. The tab then shows the change in EHP, DPS, speed, and cost against it. **Clear A/B** removes the baseline.
 
-**Saved fits.** **💾 Save Fit** adds the fit to the library. Click an entry to load it. Click **×** to delete it.
+**Saved fits.** **Save Fit** adds the fit to the library. Click an entry to load it. Click **×** to delete it.
 
 ---
 
 ## XMPP
+
+[XMPP screenshot](docs/assets/xmpp-tool.png)
 
 The XMPP tab connects to an alliance XMPP server.
 
@@ -391,7 +411,7 @@ The password is sent only after TLS is established. In STARTTLS mode, the connec
 
 - **FC** and **Doctrine** text.
 - **📍 Staging: system**: opens the system on the Map tab.
-- **🎙 Comms: channel**: opens the VOIP tab and attempts to join that channel if you are already connected to Mumble.
+- **Comms: channel**: opens the VOIP tab and attempts to join that channel if you are already connected to Mumble.
 - **🔗 PAP Link**: opens the link in your browser.
 
 **Other buttons.** **Simulate Ping** adds a sample ping. **Clear View** hides the current messages from the view. They are kept in memory. **Disconnect** ends the session.
@@ -399,6 +419,8 @@ The password is sent only after TLS is established. In STARTTLS mode, the connec
 ---
 
 ## VOIP
+
+[VOIP screenshot](docs/assets/voip-tool.png)
 
 The VOIP tab is a built-in Mumble client.
 
@@ -416,7 +438,7 @@ Connections use TLS. The password and tokens are cleared from the fields when yo
 
 **Transmit modes** (**TX Mode**)
 
-- **Push-to-Talk (PTT)**: transmit while you hold the **🎙 Hold to Talk** button or the PTT key.
+- **Push-to-Talk (PTT)**: transmit while you hold the **Hold to Talk** button or the PTT key.
 - **Voice Activity (VAD)**: transmit when your microphone level passes the threshold. Set the threshold with the **VAD** slider.
 - **Open Mic**: transmit whenever you are not muted or deafened.
 

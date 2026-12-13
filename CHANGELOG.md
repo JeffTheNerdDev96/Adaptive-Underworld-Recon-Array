@@ -1,11 +1,34 @@
 # Changelog — A.U.R.A.
 
 All notable changes to **Adaptive Underworld Recon Array (A.U.R.A.) — Standard Edition** are documented here.
-This edition is in active development as **`v1.0.0-beta`** for launch alongside the Python/AI edition ([A.U.R.A-eve-tool](https://github.com/JeffTheNerdDev96/A.U.R.A-eve-tool)).
+The Standard Edition is in **Beta 2** development. The [Python edition](https://github.com/JeffTheNerdDev96/A.U.R.A-eve-tool) has a separate development cycle.
 
 ---
 
-## [v1.0.0-beta] — In Development
+## [v1.0.0-beta-2] — In development
+
+### 2026-12-13
+
+A.U.R.A. has entered **Beta 2**. This phase focuses on reading intel, comparing fits and keeping controls accessible in smaller windows.
+
+#### Changed
+
+- **Workspace** — Added UTC to the system and region bar. The selected tab has a crimson fill and a painted accent. The footer keeps the full name, logo, version, author credit and project links.
+- **Live Intel Radar** — Replaced tall report cards with a compact feed and a one-jump stargate network. Select a row or a node to inspect the latest matching report, or click the system name to open Map. Radar Options adapts to the window and keeps **Done** visible.
+- **Log monitoring** — Radar and Combat now share **Start watching logs** and **Stop watching logs** controls. Amber **STANDBY** and green **ACTIVE** show watcher state. Combat displays **HOSTILE ENGAGEMENT** separately in red.
+- **Combat and Composition** — Aligned the combat metrics, resized charts and tables for smaller displays, and matched the two lower Composition panels. Long pastes scroll inside their fields across the app.
+- **Fitting** — Added a full-width EFT editor, full fitted module and charge names, and a sidebar switch for smaller windows. Grouped headline stats, raw and effective HP, resistances, damage, tank and drone use. Resistance colors match Combat.
+- **Documentation** — Refreshed all ten tab screenshots with example data. Added views of Radar Options, compact Radar, the EFT editor and the lower Fitting panel.
+
+#### Fixed
+
+- Anokis now starts and resets with an empty chain. The first system detected with Auto-Track Local enabled becomes Home if the chain is empty. Loading a saved chain restores its home system.
+- Empty hull fields no longer trigger an unknown-hull warning. Unrecognized names still do.
+- Made field hints translucent and italic, widened the VOIP Tokens field and replaced unsupported tab and connection glyphs with painted indicators.
+
+---
+
+## [v1.0.0-beta] — Previous beta
 
 ### 2026-12-12
 

@@ -6,6 +6,10 @@ The Standard Edition is a Rust application built with `eframe`/`egui`. It makes 
 
 ---
 
+## Screenshot workflow
+
+The local Windows helper `tools/capture_screenshots.ps1` builds a separate copy under `tools/beta-gallery/` with fictional inputs from `tools/gallery_frame.rs`. Both files are local and git-ignored. The production crate contains no screenshot mode. Review the PNGs for personal paths, credentials and real messages before copying the selected captures to `docs/assets/`.
+
 ## Repository Layout
 
 ```text
@@ -17,7 +21,7 @@ The Standard Edition is a Rust application built with `eframe`/`egui`. It makes 
 ├── docs/assets/                    # Screenshots used in README.md
 ├── tools/                          # Local build, release, screenshot, CI, lint, and test/debug tooling (git-ignored; not production source)
 │   ├── build_release.ps1           # Windows build, Authenticode signing, packaging, and checksums
-│   ├── capture_screenshots.ps1     # Regenerates README screenshots in docs/assets/
+│   ├── capture_screenshots.ps1     # Stages screenshots for review in tools/beta-gallery/
 │   └── test-debug/                 # Standalone test suite and debug CLI (`aura-debug`)
 └── Adaptive-Underworld-Recon-Array/
     ├── Cargo.toml                  # Crate manifest (package: aura-rust, binary: aura)
