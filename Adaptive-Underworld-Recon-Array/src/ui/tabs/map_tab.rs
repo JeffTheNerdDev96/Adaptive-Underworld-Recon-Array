@@ -352,7 +352,7 @@ fn show_top_search_bar(
         let r = ui.add(
             egui::TextEdit::singleline(&mut state.search_input)
                 .desired_width(search_w)
-                .hint_text("Search system name or ID..."),
+                .hint_text(theme::placeholder("Search system name or ID...")),
         );
         if (ui.add(theme::slate_button("Go")).clicked()
             || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))))
@@ -564,17 +564,17 @@ fn draw_route_planner_card(
         ui.add(
             egui::TextEdit::singleline(&mut state.center_system)
                 .desired_width(f32::INFINITY)
-                .hint_text("Origin"),
+                .hint_text(theme::placeholder("Origin")),
         );
         ui.add(
             egui::TextEdit::singleline(&mut state.dest_system)
                 .desired_width(f32::INFINITY)
-                .hint_text("Destination (e.g. Amarr)"),
+                .hint_text(theme::placeholder("Destination (e.g. Amarr)")),
         );
         ui.add(
             egui::TextEdit::singleline(&mut state.avoid_csv)
                 .desired_width(f32::INFINITY)
-                .hint_text("Avoid (e.g. Tama, Rancer)"),
+                .hint_text(theme::placeholder("Avoid (e.g. Tama, Rancer)")),
         );
         ui.horizontal(|ui| {
             ui.radio_value(&mut state.route_mode, RouteMode::Shortest, "Short");
@@ -635,12 +635,12 @@ fn draw_ansiblex_bridges_card(ui: &mut egui::Ui, state: &mut MapTabState, config
             ui.add(
                 egui::TextEdit::singleline(&mut state.bridge_from)
                     .desired_width(84.0)
-                    .hint_text("From"),
+                    .hint_text(theme::placeholder("From")),
             );
             ui.add(
                 egui::TextEdit::singleline(&mut state.bridge_to)
                     .desired_width(84.0)
-                    .hint_text("To"),
+                    .hint_text(theme::placeholder("To")),
             );
             if ui.add(theme::slate_button("+")).clicked()
                 && !state.bridge_from.trim().is_empty()

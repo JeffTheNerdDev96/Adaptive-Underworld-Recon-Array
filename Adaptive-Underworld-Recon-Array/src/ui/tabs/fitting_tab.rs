@@ -885,7 +885,7 @@ fn show_header(ui: &mut egui::Ui, state: &mut FittingTabState) {
                 .add(
                     egui::TextEdit::singleline(&mut state.fit.fit_name)
                         .desired_width(180.0)
-                        .hint_text("Custom Fit"),
+                        .hint_text(theme::placeholder("Custom Fit")),
                 )
                 .changed()
             {
@@ -906,7 +906,7 @@ fn show_ship_selector(ui: &mut egui::Ui, state: &mut FittingTabState) {
     let r_ship = ui.add(
         egui::TextEdit::singleline(&mut state.ship_search)
             .desired_width(f32::INFINITY)
-            .hint_text("Search hull..."),
+            .hint_text(theme::placeholder("Search hull...")),
     );
     if r_ship.changed()
         && let Some((canon, _)) = eve_data().lookup_ship(&state.ship_search)
@@ -993,7 +993,7 @@ fn show_module_browser(ui: &mut egui::Ui, state: &mut FittingTabState) {
     ui.add(
         egui::TextEdit::singleline(&mut state.module_search)
             .desired_width(f32::INFINITY)
-            .hint_text("Search 4,065 modules..."),
+            .hint_text(theme::placeholder("Search 4,065 modules...")),
     );
     egui::ComboBox::from_id_salt("fit_slot_filter")
         .selected_text(&state.slot_filter)
@@ -1872,7 +1872,7 @@ fn show_drone_selector(ui: &mut egui::Ui, state: &mut FittingTabState) {
         ui.add(
             egui::TextEdit::singleline(&mut state.drone_search)
                 .desired_width((ui.available_width() - 80.0).max(100.0))
-                .hint_text("Search drone..."),
+                .hint_text(theme::placeholder("Search drone...")),
         );
         ui.add(
             egui::DragValue::new(&mut state.drone_qty)
@@ -1995,7 +1995,7 @@ fn show_cargo_bay_column(ui: &mut egui::Ui, state: &mut FittingTabState) {
         ui.add(
             egui::TextEdit::singleline(&mut state.cargo_input)
                 .desired_width((ui.available_width() - 80.0).max(100.0))
-                .hint_text("Add cargo (e.g. Hail M x2000)"),
+                .hint_text(theme::placeholder("Add cargo (e.g. Hail M x2000)")),
         );
         if ui.add(theme::slate_button("+ Cargo")).clicked() && !state.cargo_input.trim().is_empty()
         {

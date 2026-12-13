@@ -29,8 +29,6 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
-const LAZY_HOME_CHAIN_JSON: &str = r#"{"nodes":[{"id":1,"system_name":"J115405","wh_class":"C3","effect":null,"statics":[],"parent_id":null,"incoming_wh_type":"HOME","mass_state":"Fresh","lifetime_state":"Stable","created_at_utc":0,"max_mass_kg":2000000000,"jump_mass_kg":300000000,"mass_used_kg":0,"lifetime_hours":24,"notes":"","signatures":[]}],"next_id":2,"extra_links":[]}"#;
-
 /// Result message returned from background wormhole chain file dialogs.
 enum WhFileOpResult {
     Loaded {
@@ -62,7 +60,6 @@ pub struct WormholeTabState {
     pub status_msg: String,
     pub canvas_pan: Vec2,
     pub canvas_zoom: f32,
-    initialized: bool,
     status_is_error: bool,
     chain_epoch: u64,
     last_timer_tick: Option<Instant>,
@@ -88,13 +85,11 @@ pub struct WormholeTabState {
 
 impl Default for WormholeTabState {
     fn default() -> Self {
-        let chain = serde_json::from_str::<WormholeChain>(LAZY_HOME_CHAIN_JSON)
-            .unwrap_or_else(|_| WormholeChain::default());
         Self {
-            chain,
-            selected_node_id: 1,
+            chain: WormholeChain::default(),
+            selected_node_id: 0,
             auto_track_local: false,
-            home_sys_input: "J115405".to_string(),
+            home_sys_input: String::new(),
             home_class_override: "Auto".to_string(),
             new_sys_name: String::new(),
             new_wh_type: "K162".to_string(),
@@ -109,7 +104,6 @@ impl Default for WormholeTabState {
             status_msg: String::new(),
             canvas_pan: Vec2::ZERO,
             canvas_zoom: 1.0,
-            initialized: false,
             status_is_error: false,
             chain_epoch: 0,
             last_timer_tick: None,
@@ -136,22 +130,28 @@ impl Default for WormholeTabState {
 }
 
 impl WormholeTabState {
-    /// Lazily hydrate the default home system's metadata and timestamp on first tab open.
-    fn ensure_initialized(&mut self) {
-        if self.initialized {
-            return;
-        }
-        self.initialized = true;
-        if let Some(home) = self.chain.nodes.first_mut()
-            && home.id == 1
-            && home.created_at_utc == 0
-        {
-            let (cls, eff, statics) = WormholeChain::lookup_system_metadata(&home.system_name);
-            home.wh_class = cls;
-            home.effect = eff;
-            home.statics = statics;
-            home.created_at_utc = chrono::Utc::now().timestamp();
-            self.chain_epoch = self.chain_epoch.wrapping_add(1);
+    fn replace_chain(&mut self, chain: WormholeChain) {
+        let home = chain
+            .nodes
+            .iter()
+            .find(|node| node.parent_id.is_none())
+            .or_else(|| chain.nodes.first());
+        self.home_sys_input = home
+            .map(|node| node.system_name.clone())
+            .unwrap_or_default();
+        self.home_class_override = "Auto".to_owned();
+        self.selected_node_id = home.map_or(0, |node| node.id);
+        self.chain = chain;
+        self.chain_epoch = self.chain_epoch.wrapping_add(1);
+        self.canvas_pan = Vec2::ZERO;
+        self.canvas_zoom = 1.;
+    }
+
+    pub fn track_local(&mut self, loc: &str) {
+        let first = self.chain.nodes.is_empty();
+        self.selected_node_id = self.chain.track_pilot_jump(loc, self.selected_node_id);
+        if first && let Some(home) = self.chain.nodes.first() {
+            self.home_sys_input.clone_from(&home.system_name);
         }
     }
 
@@ -165,9 +165,7 @@ impl WormholeTabState {
                 chain,
                 path_display,
             }) => {
-                self.selected_node_id = chain.nodes.first().map(|n| n.id).unwrap_or(1);
-                self.chain = chain;
-                self.chain_epoch = self.chain_epoch.wrapping_add(1);
+                self.replace_chain(chain);
                 self.status_msg = format!("Loaded {}", path_display);
                 self.status_is_error = false;
                 self.file_op_rx = None;
@@ -482,7 +480,7 @@ fn draw_home_controls(ui: &mut egui::Ui, state: &mut WormholeTabState) {
     ui.add(
         egui::TextEdit::singleline(&mut state.home_sys_input)
             .desired_width(88.0)
-            .hint_text("e.g. J105382"),
+            .hint_text(theme::placeholder("e.g. J105382")),
     );
     egui::ComboBox::from_id_salt("wh_home_cls")
         .selected_text(&state.home_class_override)
@@ -492,7 +490,12 @@ fn draw_home_controls(ui: &mut egui::Ui, state: &mut WormholeTabState) {
                 ui.selectable_value(&mut state.home_class_override, c.to_string(), c);
             }
         });
-    if ui.add(theme::slate_button("Set Home")).clicked() && !state.home_sys_input.trim().is_empty()
+    if ui
+        .add_enabled(
+            !state.home_sys_input.trim().is_empty(),
+            theme::slate_button("Set Home"),
+        )
+        .clicked()
     {
         let id = state
             .chain
@@ -516,11 +519,8 @@ fn draw_chain_action_buttons(
 ) {
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         if ui.add(theme::slate_button("Reset")).clicked() {
-            state.chain = WormholeChain::default();
-            state.chain_epoch = state.chain_epoch.wrapping_add(1);
-            state.selected_node_id = 1;
-            state.canvas_pan = Vec2::ZERO;
-            state.canvas_zoom = 1.0;
+            state.replace_chain(WormholeChain::default());
+            state.new_sys_name.clear();
             state.status_msg.clear();
             state.status_is_error = false;
         }
@@ -531,7 +531,10 @@ fn draw_chain_action_buttons(
             spawn_load_dialog(ui.ctx().clone(), state);
         }
         if ui
-            .add_enabled(!state.file_op_in_flight, theme::slate_button("Save"))
+            .add_enabled(
+                !state.file_op_in_flight && !state.chain.nodes.is_empty(),
+                theme::slate_button("Save"),
+            )
             .clicked()
         {
             spawn_save_dialog(ui.ctx().clone(), state);
@@ -556,7 +559,13 @@ fn draw_chain_action_buttons(
                 state.selected_node_id = state.chain.nodes.first().map(|n| n.id).unwrap_or(1);
             }
         }
-        if ui.add(theme::slate_button("Remove Link")).clicked() {
+        if ui
+            .add_enabled(
+                !state.chain.nodes.is_empty(),
+                theme::slate_button("Remove Link"),
+            )
+            .clicked()
+        {
             let id = state.selected_node_id;
             if state
                 .chain
@@ -573,10 +582,15 @@ fn draw_chain_action_buttons(
 
 /// Render the top Wormhole Chain toolbar with home selector and chain persistence actions.
 fn draw_top_bar(ui: &mut egui::Ui, state: &mut WormholeTabState, expired_count: usize) {
-    ui.horizontal_wrapped(|ui| {
-        draw_home_controls(ui, state);
-        draw_chain_action_buttons(ui, state, expired_count);
-    });
+    if ui.available_width() < 880. {
+        ui.horizontal_wrapped(|ui| draw_home_controls(ui, state));
+        ui.horizontal(|ui| draw_chain_action_buttons(ui, state, expired_count));
+    } else {
+        ui.horizontal(|ui| {
+            draw_home_controls(ui, state);
+            draw_chain_action_buttons(ui, state, expired_count);
+        });
+    }
 }
 
 /// Viewport and painting context shared across wormhole graph edge and node renderers.
@@ -639,12 +653,12 @@ fn draw_canvas_toolbar(ui: &mut egui::Ui, state: &mut WormholeTabState) {
             ui.add(
                 egui::TextEdit::singleline(&mut state.new_wh_type)
                     .desired_width(48.0)
-                    .hint_text("K162"),
+                    .hint_text(theme::placeholder("K162")),
             );
             ui.add(
                 egui::TextEdit::singleline(&mut state.new_sys_name)
                     .desired_width(88.0)
-                    .hint_text("System..."),
+                    .hint_text(theme::placeholder("System...")),
             );
         });
     });
@@ -1136,7 +1150,7 @@ fn draw_manual_sig_input(
         ui.add(
             egui::TextEdit::singleline(manual_sig_id)
                 .desired_width(64.0)
-                .hint_text("ABC-123"),
+                .hint_text(theme::placeholder("ABC-123")),
         );
         egui::ComboBox::from_id_salt("wh_manual_sig_grp")
             .selected_text(&*manual_sig_group)
@@ -1149,7 +1163,7 @@ fn draw_manual_sig_input(
         ui.add(
             egui::TextEdit::singleline(manual_sig_name)
                 .desired_width((ui.available_width() - 56.0).max(70.0))
-                .hint_text("Site / WH code"),
+                .hint_text(theme::placeholder("Site / WH code")),
         );
         if ui.add(theme::slate_button("+")).clicked() && !manual_sig_id.trim().is_empty() {
             actions.manual_add = Some((
@@ -1175,9 +1189,9 @@ fn draw_probe_scan_input(
             "wormhole_paste_0",
             2,
             (ui.available_width() - 95.).max(80.),
-            egui::TextEdit::multiline(probe_paste).hint_text(
+            egui::TextEdit::multiline(probe_paste).hint_text(theme::placeholder(
                 "Paste EVE Probe Scanner rows (or click Parse Scan to read clipboard)...",
-            ),
+            )),
         );
         if ui.add(theme::crimson_button("Parse Scan")).clicked() {
             let text = if !probe_paste.trim().is_empty() {
@@ -1245,7 +1259,7 @@ fn draw_selected_node_panel(ui: &mut egui::Ui, state: &mut WormholeTabState) {
             ui.add(
                 egui::TextEdit::singleline(&mut node.notes)
                     .desired_width(f32::INFINITY)
-                    .hint_text("System tactical notes..."),
+                    .hint_text(theme::placeholder("System tactical notes...")),
             );
             ui.separator();
             draw_signatures_section(ui, node, sig_filter, cached_sig_indices, &mut actions);
@@ -1265,14 +1279,62 @@ fn draw_selected_node_panel(ui: &mut egui::Ui, state: &mut WormholeTabState) {
 
 /// Render the Anokis Wormhole Chain Mapper tab (top bar, chain graph canvas, and node inspector).
 pub fn show(ui: &mut egui::Ui, state: &mut WormholeTabState) {
-    state.ensure_initialized();
     state.poll_file_op();
     let (eol_count, expired_count) = state.update_timers_throttled();
 
     draw_top_bar(ui, state, expired_count);
+    if state.chain.nodes.is_empty() {
+        theme::well_frame().show(ui, |ui| {
+            ui.set_min_size(ui.available_size());
+            ui.label("Enter a system and choose Set Home, or load a saved chain.");
+            ui.small(if state.auto_track_local {
+                "Waiting for the first system from Local."
+            } else {
+                "Enable Auto-Track Local to start with your next detected system change."
+            });
+            if !state.status_msg.is_empty() {
+                ui.colored_label(
+                    if state.status_is_error {
+                        theme::CARTEL_ALERT
+                    } else {
+                        theme::BONE_IVORY
+                    },
+                    &state.status_msg,
+                );
+            }
+        });
+        return;
+    }
 
     ui.columns(2, |cols| {
         draw_chain_canvas(&mut cols[0], state, eol_count);
         draw_selected_node_panel(&mut cols[1], state);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn blank_chain_tracks_real_home_and_restores_saved_home() {
+        let mut tab = WormholeTabState::default();
+        assert!(tab.chain.nodes.is_empty() && tab.home_sys_input.is_empty());
+        tab.track_local("  ");
+        assert!(tab.chain.nodes.is_empty());
+        tab.track_local("J105382");
+        assert_eq!(tab.home_sys_input, "J105382");
+        assert_eq!(tab.chain.nodes[0].incoming_wh_type, "HOME");
+        assert!(tab.chain.nodes[0].parent_id.is_none());
+        tab.track_local("Jita");
+        assert_eq!(tab.chain.nodes[1].parent_id, Some(tab.chain.nodes[0].id));
+        let json = serde_json::to_string(&tab.chain).unwrap();
+        tab.replace_chain(WormholeChain::default());
+        assert!(tab.home_sys_input.is_empty() && tab.chain.nodes.is_empty());
+        let mut saved: WormholeChain = serde_json::from_str(&json).unwrap();
+        saved.sanitize_after_load();
+        tab.replace_chain(saved);
+        assert_eq!(tab.home_sys_input, "J105382");
+        assert_eq!(tab.chain.nodes.len(), 2);
+        assert_eq!(tab.selected_node_id, tab.chain.nodes[0].id);
+    }
 }

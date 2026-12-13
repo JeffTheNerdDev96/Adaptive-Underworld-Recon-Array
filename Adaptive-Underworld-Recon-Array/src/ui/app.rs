@@ -818,11 +818,7 @@ impl AuraApp {
                     self.config.current_system = loc.clone();
                     self.update_map_location(&loc);
                     if self.wh_ui.auto_track_local {
-                        let next_id = self
-                            .wh_ui
-                            .chain
-                            .track_pilot_jump(&loc, self.wh_ui.selected_node_id);
-                        self.wh_ui.selected_node_id = next_id;
+                        self.wh_ui.track_local(&loc);
                     }
                 }
 

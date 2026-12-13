@@ -199,12 +199,12 @@ fn render_monitor(ui: &mut egui::Ui, m: &CombatMetrics, combat: &mut CombatServi
 
     let (mon_txt, mon_fg, mon_bg) = if combat.monitoring_active {
         (
-            "Stop gamelogs",
+            "Stop watching logs",
             theme::STATUS_ONLINE,
             theme::STATUS_ONLINE_BG,
         )
     } else {
-        ("Start gamelogs", theme::BONE_MUTED, theme::VOID_PANEL)
+        ("Start watching logs", theme::BONE_MUTED, theme::VOID_PANEL)
     };
     let mon_btn = egui::Button::new(RichText::new(mon_txt).color(mon_fg).strong())
         .fill(mon_bg)
@@ -622,7 +622,7 @@ fn render_event_stream(ui: &mut egui::Ui, state: &mut CombatTabState, combat: &m
                 ui.add(
                     egui::TextEdit::singleline(&mut state.paste_log_input)
                         .desired_width(ui.available_width().clamp(80., 300.))
-                        .hint_text("Paste gamelog line to test..."),
+                        .hint_text(theme::placeholder("Paste gamelog line to test...")),
                 );
             });
         });
@@ -634,7 +634,7 @@ fn render_event_stream(ui: &mut egui::Ui, state: &mut CombatTabState, combat: &m
             if combat.structured_feed.is_empty() {
                 ui.label(
                     RichText::new(
-                        "Waiting for EVE Gamelog events. Click Start gamelogs or SIMULATE to test.",
+                        "Waiting for EVE Gamelog events. Click Start watching logs or SIMULATE to test.",
                     )
                     .color(theme::BONE_MUTED)
                     .italics()

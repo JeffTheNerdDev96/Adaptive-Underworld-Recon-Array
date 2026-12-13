@@ -215,7 +215,7 @@ fn show_fleet_input_card(
             ui.available_width(),
             egui::TextEdit::multiline(input)
                 .code_editor()
-                .hint_text(spec.hint),
+                .hint_text(theme::placeholder(spec.hint)),
         );
         if resp.changed() {
             changed = true;
@@ -280,7 +280,7 @@ fn show_tactical_breakdown_table(ui: &mut egui::Ui, state: &CompositionTabState)
     );
 
     theme::well_frame().show(ui, |ui| {
-        ui.set_width(ui.available_width());
+        ui.set_min_size(ui.available_size());
         ScrollArea::vertical()
             .id_salt("comp_table")
             .min_scrolled_height(26.)
@@ -291,7 +291,7 @@ fn show_tactical_breakdown_table(ui: &mut egui::Ui, state: &CompositionTabState)
                     .min_col_width(36.)
                     .max_col_width((ui.available_width() - 36.) / 4.)
                     .show(ui, |ui| {
-                        ui.label(RichText::new("Role / Category").strong());
+                        ui.label(RichText::new("Role").strong());
                         ui.label(RichText::new("Friendly").strong());
                         ui.label(RichText::new("Hostile").strong());
                         ui.label(RichText::new("Delta").strong());
@@ -318,7 +318,7 @@ fn show_tactical_breakdown_table(ui: &mut egui::Ui, state: &CompositionTabState)
 /// Renders the engagement verdict, tactical notes, and recommended primary calling order.
 fn show_engagement_verdict_panel(ui: &mut egui::Ui, state: &CompositionTabState) {
     ui.label(
-        RichText::new("Engagement assessment & Primary priority")
+        RichText::new("Engagement assessment")
             .color(theme::BONE_IVORY)
             .small()
             .strong(),
@@ -379,19 +379,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut CompositionTabState) {
         state.run_evaluation();
     }
 
-    // Both result panes use the remaining space. Only overflowing content scrolls.
-    let remaining = ui.available_height();
-    if ui.available_width() >= 940. || remaining < 300. {
-        ui.columns(2, |cols| {
-            show_tactical_breakdown_table(&mut cols[0], state);
-            show_engagement_verdict_panel(&mut cols[1], state);
-        });
-    } else {
-        let top = remaining * 0.52;
-        ui.allocate_ui(egui::vec2(ui.available_width(), top), |ui| {
-            ui.set_min_height(top);
-            show_tactical_breakdown_table(ui, state);
-        });
-        show_engagement_verdict_panel(ui, state);
-    }
+    // Align the results with the two input columns and scroll only overflow.
+    ui.columns(2, |cols| {
+        show_tactical_breakdown_table(&mut cols[0], state);
+        show_engagement_verdict_panel(&mut cols[1], state);
+    });
 }

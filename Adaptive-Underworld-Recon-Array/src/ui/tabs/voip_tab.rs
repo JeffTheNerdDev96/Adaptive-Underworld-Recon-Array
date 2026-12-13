@@ -417,7 +417,7 @@ fn show_session_credentials_row(ui: &mut egui::Ui, state: &mut VoipTabState) {
         ui.add(
             egui::TextEdit::singleline(&mut state.host)
                 .desired_width(170.0)
-                .hint_text("mumble.alliance.net"),
+                .hint_text(theme::placeholder("mumble.alliance.net")),
         );
         ui.label(RichText::new("Port:").small());
         ui.add(egui::DragValue::new(&mut state.port).range(1..=65535));
@@ -425,7 +425,7 @@ fn show_session_credentials_row(ui: &mut egui::Ui, state: &mut VoipTabState) {
         ui.add(
             egui::TextEdit::singleline(&mut state.username)
                 .desired_width(140.0)
-                .hint_text("PilotName"),
+                .hint_text(theme::placeholder("PilotName")),
         );
         ui.label(RichText::new("Password:").small());
         ui.add(
@@ -438,7 +438,7 @@ fn show_session_credentials_row(ui: &mut egui::Ui, state: &mut VoipTabState) {
             egui::TextEdit::singleline(&mut state.tokens_input)
                 .password(true)
                 .desired_width(120.0)
-                .hint_text("ACL tokens (comma)"),
+                .hint_text(theme::placeholder("ACL tokens (comma)")),
         );
     });
 }
@@ -451,7 +451,7 @@ fn show_session_actions_row(ui: &mut egui::Ui, state: &mut VoipTabState, voip: &
         ui.add(
             egui::TextEdit::singleline(&mut state.auto_channel)
                 .desired_width(ch_w)
-                .hint_text("Fleet 1 / Alpha (auto-join, blank for root)"),
+                .hint_text(theme::placeholder("Fleet 1 / Alpha (auto-join, blank for root)")),
         );
         ui.checkbox(&mut state.allow_self_signed, "Allow Self-Signed TLS")
             .on_hover_text("WARNING: Disables TLS certificate verification. Only enable for trusted alliance self-signed Mumble servers (MITM risk).");
@@ -1026,7 +1026,9 @@ fn show_chat_compose_row(ui: &mut egui::Ui, state: &mut VoipTabState, voip: &mut
         let resp = ui.add(
             egui::TextEdit::singleline(&mut state.chat_input)
                 .desired_width(w)
-                .hint_text("Message active channel... (Enter to send)"),
+                .hint_text(theme::placeholder(
+                    "Message active channel... (Enter to send)",
+                )),
         );
         if (ui.add(theme::crimson_button("Send")).clicked()
             || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))))
@@ -1096,7 +1098,7 @@ fn show_teamspeak_form(ui: &mut egui::Ui, state: &mut VoipTabState) {
             ui.add(
                 egui::TextEdit::singleline(&mut state.teamspeak_host)
                     .desired_width(260.0)
-                    .hint_text("ts.example.com"),
+                    .hint_text(theme::placeholder("ts.example.com")),
             );
             ui.end_row();
 
@@ -1108,7 +1110,7 @@ fn show_teamspeak_form(ui: &mut egui::Ui, state: &mut VoipTabState) {
             ui.add(
                 egui::TextEdit::singleline(&mut state.teamspeak_channel)
                     .desired_width(260.0)
-                    .hint_text("Optional name or numeric ID"),
+                    .hint_text(theme::placeholder("Optional name or numeric ID")),
             );
             ui.end_row();
         });

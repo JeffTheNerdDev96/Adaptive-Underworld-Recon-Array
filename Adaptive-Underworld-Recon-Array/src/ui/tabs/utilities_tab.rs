@@ -322,7 +322,9 @@ fn show_valuation_input(ui: &mut egui::Ui, state: &mut UtilitiesTabState) {
         ui.available_width(),
         egui::TextEdit::multiline(&mut state.cargo_input)
             .code_editor()
-            .hint_text("Paste tab-separated inventory rows, '100x Tritanium', or '10 Sabre'..."),
+            .hint_text(theme::placeholder(
+                "Paste tab-separated inventory rows, '100x Tritanium', or '10 Sabre'...",
+            )),
     );
     if poll_debounced_edit(ui, r.changed(), &mut state.val_dirty_since) {
         state.valuation = appraise_cargo_with_options(&state.cargo_input, state.use_tier_fallback);
@@ -496,7 +498,7 @@ fn show_reprocessing_controls(ui: &mut egui::Ui, state: &mut UtilitiesTabState) 
         let r1 = ui.add(
             egui::TextEdit::singleline(&mut state.ore_name)
                 .desired_width(155.0)
-                .hint_text("or type Compressed..."),
+                .hint_text(theme::placeholder("or type Compressed...")),
         );
         ui.label("Units:");
         let r2 = ui.add(egui::DragValue::new(&mut state.ore_units).speed(100));
@@ -650,7 +652,9 @@ fn show_survey_scanner_panel(ui: &mut egui::Ui, state: &mut UtilitiesTabState) {
         ui.available_width(),
         egui::TextEdit::multiline(&mut state.survey_input)
             .code_editor()
-            .hint_text("Paste EVE Survey Scanner results (Ore\\tQty\\tVolume m3\\tDistance)..."),
+            .hint_text(theme::placeholder(
+                "Paste EVE Survey Scanner results (Ore\\tQty\\tVolume m3\\tDistance)...",
+            )),
     );
     ui.label(
         RichText::new(format!(
@@ -1109,7 +1113,9 @@ fn show_market_index(ui: &mut egui::Ui, state: &mut UtilitiesTabState) {
         ui.add(
             egui::TextEdit::singleline(&mut state.market_search)
                 .desired_width(260.0)
-                .hint_text("Search item name, 'mineral', 'salvage'..."),
+                .hint_text(theme::placeholder(
+                    "Search item name, 'mineral', 'salvage'...",
+                )),
         );
     });
     state.ensure_market_rows_cached();

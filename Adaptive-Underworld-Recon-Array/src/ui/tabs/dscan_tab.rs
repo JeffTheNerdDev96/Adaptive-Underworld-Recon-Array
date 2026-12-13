@@ -293,7 +293,7 @@ ui,
 ui.available_width(),
 egui::TextEdit::multiline(&mut state.raw_input)
                 .code_editor()
-                .hint_text("Paste raw Directional Scan clipboard rows, '5x Sabre, 3x Muninn', or '8 Muninn'..."),
+                .hint_text(theme::placeholder("Paste raw Directional Scan clipboard rows, '5x Sabre, 3x Muninn', or '8 Muninn'...")),
 );
         if resp.changed() {
             state.pending_eval_at =

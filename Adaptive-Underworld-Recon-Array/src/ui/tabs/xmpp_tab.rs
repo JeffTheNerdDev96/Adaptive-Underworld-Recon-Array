@@ -366,7 +366,7 @@ fn show_session_credentials_row(ui: &mut egui::Ui, state: &mut XmppTabState) {
         ui.add(
             egui::TextEdit::singleline(&mut state.jid)
                 .desired_width(240.0)
-                .hint_text("pilot@example.com"),
+                .hint_text(theme::placeholder("pilot@example.com")),
         );
         ui.label(RichText::new("Password:").small());
         ui.add(
@@ -384,7 +384,7 @@ fn show_session_transport_row(ui: &mut egui::Ui, state: &mut XmppTabState, xmpp:
         ui.add(
             egui::TextEdit::singleline(&mut state.host_override)
                 .desired_width(200.0)
-                .hint_text("Optional host"),
+                .hint_text(theme::placeholder("Optional host")),
         );
         ui.label(RichText::new("Port:").small());
         ui.add(egui::DragValue::new(&mut state.port).range(1..=65535));
@@ -626,7 +626,7 @@ fn show_sidebar_room_join_row(
         ui.add(
             egui::TextEdit::singleline(&mut state.room_input)
                 .desired_width((ui.available_width() - 56.0).max(100.0))
-                .hint_text("room@conference.domain"),
+                .hint_text(theme::placeholder("room@conference.domain")),
         );
         if ui.add(theme::slate_button("Join")).clicked() && !state.room_input.trim().is_empty() {
             let raw_room = state.room_input.trim();
@@ -695,7 +695,7 @@ fn show_sidebar(ui: &mut egui::Ui, state: &mut XmppTabState, xmpp: &mut XmppServ
                 ui.add(
                     egui::TextEdit::singleline(&mut state.filter_channels)
                         .desired_width(f32::INFINITY)
-                        .hint_text("Filter channels or pilots..."),
+                        .hint_text(theme::placeholder("Filter channels or pilots...")),
                 );
 
                 state.ensure_sidebar_cached(xmpp);
@@ -943,7 +943,9 @@ fn show_stream_compose_row(ui: &mut egui::Ui, state: &mut XmppTabState, xmpp: &m
         let resp = ui.add(
             egui::TextEdit::singleline(&mut state.compose_msg)
                 .desired_width(w)
-                .hint_text("Compose message to active channel or pilot... (Enter to send)"),
+                .hint_text(theme::placeholder(
+                    "Compose message to active channel or pilot... (Enter to send)",
+                )),
         );
         if (ui.add(theme::crimson_button("Send")).clicked()
             || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))))

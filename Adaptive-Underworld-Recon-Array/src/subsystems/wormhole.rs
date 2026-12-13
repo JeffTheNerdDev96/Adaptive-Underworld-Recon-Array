@@ -247,14 +247,12 @@ pub struct WormholeChain {
 
 impl Default for WormholeChain {
     fn default() -> Self {
-        let mut chain = Self {
+        Self {
             nodes: Vec::new(),
             next_id: 1,
             extra_links: Vec::new(),
             revision: 0,
-        };
-        chain.add_system("J115405", None, "HOME");
-        chain
+        }
     }
 }
 
@@ -960,6 +958,9 @@ impl WormholeChain {
         if trimmed.is_empty() {
             return active_node_id;
         }
+        if self.nodes.is_empty() {
+            return self.set_home_system(trimmed, None);
+        }
         if let Some(existing) = self
             .nodes
             .iter()
@@ -1264,7 +1265,7 @@ mod tests {
     #[test]
     fn ingest_probe_scanner_parses_tab_delimited_multiline_paste() {
         let mut chain = WormholeChain::default();
-        let home_id = chain.nodes[0].id;
+        let home_id = chain.set_home_system("J115405", None);
         let paste = "\
             abc-123\tCosmic Signature\tWormhole\tUnstable Wormhole\t100.0%\t4.20 AU\n\
             DEF-456\tCosmic Signature\tRelic Site\tRuined Sansha Crystal Quarry\t75.5 %\t1.10 AU\n\
@@ -1294,7 +1295,7 @@ mod tests {
     #[test]
     fn ingest_probe_scanner_parses_collapsed_single_line_and_updates_existing() {
         let mut chain = WormholeChain::default();
-        let home_id = chain.nodes[0].id;
+        let home_id = chain.set_home_system("J115405", None);
         let collapsed = "JKL-111 Cosmic Signature Gas Site Instrumental Core Reservoir 100.0% 2.3 AU MNO-222 Cosmic Signature Data Site Forgotten Perimeter 50.0% 800 km";
         let added = chain.ingest_probe_scanner(home_id, collapsed);
         assert_eq!(added, 2);
@@ -1322,7 +1323,7 @@ mod tests {
     #[test]
     fn ingest_probe_scanner_handles_invalid_node_and_empty_input() {
         let mut chain = WormholeChain::default();
-        let home_id = chain.nodes[0].id;
+        let home_id = chain.set_home_system("J115405", None);
         assert_eq!(
             chain.ingest_probe_scanner(9999, "ABC-123\tWormhole\t100%"),
             0
@@ -1333,7 +1334,7 @@ mod tests {
     #[test]
     fn set_home_system_promotes_child_and_reverses_parent_chain() {
         let mut chain = WormholeChain::default();
-        let home_id = chain.nodes[0].id;
+        let home_id = chain.set_home_system("J115405", None);
         let child_id = chain.add_system("J123456", Some(home_id), "B274");
         let grand_id = chain.add_system("J234567", Some(child_id), "U210");
 
@@ -1363,7 +1364,7 @@ mod tests {
     #[test]
     fn sanitize_after_load_breaks_cycles_and_prunes_invalid_links() {
         let mut chain = WormholeChain::default();
-        let n1 = chain.nodes[0].id;
+        let n1 = chain.set_home_system("J115405", None);
         let n2 = chain.add_system("J123456", Some(n1), "K162");
         // Introduce a parent cycle (n1 -> n2 -> n1) and invalid/duplicate extra links
         chain.nodes[0].parent_id = Some(n2);

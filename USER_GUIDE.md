@@ -141,7 +141,7 @@ When monitoring is on, A.U.R.A.:
 
 ## Combat Threat HUD
 
-Click the status button (**○ GAMELOGS PAUSED** or **● WATCHING GAMELOGS**) to start or stop gamelog monitoring.
+Click **Start watching logs** in Combat Threat HUD to monitor gamelogs. Click **Stop watching logs** to pause.
 
 **Top bar**
 
@@ -252,6 +252,8 @@ The Avoid list does not exclude your origin or destination.
 ---
 
 ## Anokis (Wormhole Chains)
+
+New and reset chains start empty. Choose **Set Home**, load a saved chain, or enable **Auto-Track Local** to use the first detected system as Home.
 
 Anokis tracks a wormhole chain: systems, links, mass, lifetime, statics, weather, and signatures.
 
@@ -476,7 +478,7 @@ Rotated logs older than 3 days are removed when the app starts. `crash.log` is n
 
 **Gamelog events do not appear.**
 
-- Check that the status button shows **● WATCHING GAMELOGS**.
+- Check that the Combat Threat HUD button reads **Stop watching logs**.
 - Paste a line into **Parse Line** to confirm the format is recognized.
 
 **A paste or clipboard button does nothing (Linux).**

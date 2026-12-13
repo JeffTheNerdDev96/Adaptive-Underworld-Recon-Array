@@ -410,7 +410,7 @@ fn draw_log_channels_section(
             ui.add(
                 egui::TextEdit::singleline(&mut config.eve_logs_dir)
                     .desired_width((ui.available_width() - 106.0).max(90.0))
-                    .hint_text("EVE Online Logs Directory"),
+                    .hint_text(theme::placeholder("EVE Online Logs Directory")),
             );
             let picking = state.folder_picker_rx.is_some();
             let btn_label = if picking { "Picking..." } else { "Browse…" };
@@ -446,7 +446,9 @@ fn draw_log_channels_section(
         ui.add(
             egui::TextEdit::singleline(&mut config.custom_intel_channels)
                 .desired_width(f32::INFINITY)
-                .hint_text("Custom channel keywords (e.g. imperium, delve, horde, standing)"),
+                .hint_text(theme::placeholder(
+                    "Custom channel keywords (e.g. imperium, delve, horde, standing)",
+                )),
         );
 
         ui.horizontal(|ui| {
@@ -491,7 +493,7 @@ fn draw_proximity_alerts_section(
             let r_sys = ui.add(
                 egui::TextEdit::singleline(&mut intel.pilot_system)
                     .desired_width(115.0)
-                    .hint_text("e.g. Jita"),
+                    .hint_text(theme::placeholder("e.g. Jita")),
             );
             if r_sys.changed() {
                 config.current_system = intel.pilot_system.clone();
@@ -557,7 +559,7 @@ fn draw_manual_intel_section(
             let m = ui.add(
                 egui::TextEdit::singleline(&mut state.manual_input)
                     .desired_width((ui.available_width() - 88.0).max(70.0))
-                    .hint_text("Paste intel line and press Enter..."),
+                    .hint_text(theme::placeholder("Paste intel line and press Enter...")),
             );
             if (ui.add(theme::slate_button("Ingest")).clicked()
                 || (m.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))))
