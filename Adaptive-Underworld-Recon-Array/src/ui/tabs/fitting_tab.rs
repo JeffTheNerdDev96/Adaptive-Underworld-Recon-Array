@@ -1773,6 +1773,10 @@ fn hp_text(value: f64) -> String {
     out
 }
 
+// Stable colors identify damage types, independent of resistance strength.
+const RAW_HP_COLOR: Color32 = Color32::from_rgb(0xCF, 0xAE, 0xFF);
+const EHP_COLOR: Color32 = theme::STATUS_ONLINE;
+
 fn show_defense_card(ui: &mut egui::Ui, s: &FitStats) {
     theme::card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -1780,7 +1784,7 @@ fn show_defense_card(ui: &mut egui::Ui, s: &FitStats) {
             (
                 "Omni EHP",
                 hp_text(s.total_ehp),
-                theme::BONE_WHITE,
+                EHP_COLOR,
                 "Effective HP against an equal mix of all four damage types",
             ),
             (
@@ -1834,7 +1838,17 @@ fn show_defense_card(ui: &mut egui::Ui, s: &FitStats) {
         } else {
             ["Layer", "HP", "EHP", "EM", "THM", "KIN", "EXP"]
         };
-        let mut line = |cells: [String; 7], accent: Color32, header: bool, shade: bool| {
+        // Match the Combat HUD's EM, thermal, kinetic and explosive palette.
+        let colors = [
+            theme::BONE_IVORY,
+            RAW_HP_COLOR,
+            EHP_COLOR,
+            theme::HUD_CYAN,
+            theme::ARMOR_ORANGE,
+            theme::HULL_GRAY,
+            theme::CARTEL_ALERT,
+        ];
+        let mut line = |cells: [String; 7], header: bool, shade: bool| {
             let (rect, _) = ui.allocate_exact_size(
                 egui::vec2(width, if header { 17. } else { 22. }),
                 egui::Sense::hover(),
@@ -1851,15 +1865,7 @@ fn show_defense_card(ui: &mut egui::Ui, s: &FitStats) {
                 } else {
                     egui::FontId::monospace((w / (cell.len() as f32 * 0.66)).clamp(10., 13.))
                 };
-                let col = if header {
-                    theme::BONE_IVORY
-                } else if i == 0 {
-                    accent
-                } else if i == 2 {
-                    theme::HUD_CYAN
-                } else {
-                    theme::BONE_WHITE
-                };
+                let col = colors[i];
                 let (at, align) = if i == 0 {
                     (x + 3., egui::Align2::LEFT_CENTER)
                 } else {
@@ -1870,29 +1876,11 @@ fn show_defense_card(ui: &mut egui::Ui, s: &FitStats) {
                 x += w;
             }
         };
-        line(headings.map(str::to_owned), theme::BONE_IVORY, true, false);
-        for (name, hp, ehp, r, col) in [
-            (
-                "Shield",
-                s.shield_hp,
-                s.shield_ehp,
-                &s.shield_resists,
-                theme::HUD_CYAN,
-            ),
-            (
-                "Armor",
-                s.armor_hp,
-                s.armor_ehp,
-                &s.armor_resists,
-                theme::ARMOR_ORANGE,
-            ),
-            (
-                "Hull",
-                s.hull_hp,
-                s.hull_ehp,
-                &s.hull_resists,
-                theme::BONE_IVORY,
-            ),
+        line(headings.map(str::to_owned), true, false);
+        for (name, hp, ehp, r) in [
+            ("Shield", s.shield_hp, s.shield_ehp, &s.shield_resists),
+            ("Armor", s.armor_hp, s.armor_ehp, &s.armor_resists),
+            ("Hull", s.hull_hp, s.hull_ehp, &s.hull_resists),
         ] {
             let pct = |v: f64| format!("{:.0}%", v * 100.);
             line(
@@ -1905,7 +1893,6 @@ fn show_defense_card(ui: &mut egui::Ui, s: &FitStats) {
                     pct(r.kinetic),
                     pct(r.explosive),
                 ],
-                col,
                 false,
                 name != "Armor",
             );
