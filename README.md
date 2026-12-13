@@ -1,11 +1,11 @@
 # Adaptive Underworld Recon Array (A.U.R.A.) — Standard Edition
 
 > [!NOTE]
-> **Beta 2 is in development.** See the [UI changes](CHANGELOG.md), [screenshot gallery](#screenshots) and [user guide](USER_GUIDE.md).
+> **Beta 2 (`v1.0.0-beta-2`)** — See the [changelog](CHANGELOG.md), [screenshot gallery](#screenshots), and [user guide](USER_GUIDE.md).
 
 ## About A.U.R.A.
 
-**Adaptive Underworld Recon Array (A.U.R.A.) — Standard Edition** is an unofficial, offline-first tactical companion for EVE Online, built in Rust with `eframe`/`egui`. This branch targets `v1.0.0-beta-2`.
+**Adaptive Underworld Recon Array (A.U.R.A.) — Standard Edition** is an unofficial, offline-first tactical companion for EVE Online, built in Rust with `eframe`/`egui` (`v1.0.0-beta-2`).
 
 This is the **Standard Edition**: no AI, LLM, or local model features. The Python edition with an AI copilot is a separate project: [A.U.R.A-eve-tool](https://github.com/JeffTheNerdDev96/A.U.R.A-eve-tool).
 
@@ -30,7 +30,7 @@ A.U.R.A. is not affiliated with, endorsed by, or sponsored by Fenris Creations, 
 - Reads EVE chat logs and gamelogs from disk. It only reads them.
 - Parses text you paste or copy from the game: D-Scan, probe scanner, killmails, cargo, and fittings.
 - Opens network connections only when you connect to an XMPP or Mumble server yourself. Both connections use TLS.
-- Opens TeamSpeak join links in your installed TeamSpeak client only when you click **Open TeamSpeak**. It does not connect to TeamSpeak itself.
+- Opens TeamSpeak join links in your installed TeamSpeak client only when you click **Open in TeamSpeak...**. It does not connect to TeamSpeak itself.
 - Does not inject into the game process, read game memory, send input, or control the client.
 - Reads the clipboard only when you click a paste button. While connected to Mumble in push-to-talk mode, it checks whether your push-to-talk key is held. See [SECURITY.md](SECURITY.md).
 
