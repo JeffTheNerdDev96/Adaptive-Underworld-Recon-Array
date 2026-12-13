@@ -141,12 +141,17 @@ pub fn apply_angel_cartel_theme(ctx: &egui::Context) {
     configure_orbitron_fonts(ctx);
     ctx.set_visuals(build_angel_cartel_visuals());
     ctx.all_styles_mut(|style| {
+        style.spacing.interact_size.y = CONTROL_HEIGHT;
+        style.spacing.button_padding = egui::vec2(7., 3.);
+        style.spacing.item_spacing = egui::vec2(5., 4.);
+        style.spacing.icon_width = 14.;
+        style.spacing.icon_width_inner = 9.;
         style.text_styles = [
             (TextStyle::Small, FontId::proportional(11.5)),
-            (TextStyle::Body, FontId::proportional(15.0)),
-            (TextStyle::Monospace, FontId::monospace(14.0)),
-            (TextStyle::Button, FontId::proportional(14.5)),
-            (TextStyle::Heading, FontId::proportional(21.0)),
+            (TextStyle::Body, FontId::proportional(13.5)),
+            (TextStyle::Monospace, FontId::monospace(13.0)),
+            (TextStyle::Button, FontId::proportional(13.0)),
+            (TextStyle::Heading, FontId::proportional(17.0)),
         ]
         .into_iter()
         .collect();
@@ -189,7 +194,7 @@ pub fn card_frame() -> egui::Frame {
     egui::Frame::NONE
         .fill(BURNT_IRON_DARK)
         .stroke(Stroke::new(1.0_f32, BURNT_IRON_BORDER))
-        .inner_margin(egui::Margin::same(8))
+        .inner_margin(egui::Margin::same(6))
         .corner_radius(CornerRadius::same(5))
 }
 
@@ -204,14 +209,15 @@ pub fn well_frame() -> egui::Frame {
 
 /// Status pill badge (e.g. `● WATCHING LOGS`, `STATUS: STANDBY`, `CLEAR`).
 pub fn status_pill(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32, border: Color32) {
-    egui::Frame::NONE
-        .fill(bg)
-        .stroke(Stroke::new(1.0_f32, border))
-        .inner_margin(egui::Margin::symmetric(9, 4))
-        .corner_radius(CornerRadius::same(4))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).color(fg).strong().size(12.0));
-        });
+    ui.add(
+        egui::Button::new(RichText::new(text).color(fg).strong().size(12.0))
+            .sense(egui::Sense::hover())
+            .fill(bg)
+            .stroke(Stroke::new(1.0_f32, border))
+            .corner_radius(4)
+            .min_size(egui::vec2(0., CONTROL_HEIGHT))
+            .truncate(),
+    );
 }
 
 /// Maps an EVE Online system security rating (`-1.0..=1.0`) to its HUD color.
@@ -242,5 +248,128 @@ pub fn format_isk(val: f64) -> String {
         format!("{:.1}K ISK", val / 1_000.0)
     } else {
         format!("{:.0} ISK", val)
+    }
+}
+
+pub const CONTROL_HEIGHT: f32 = 24.;
+
+/// Keep the editor viewport independent of the number of pasted lines.
+/// Return the edit response so debounce and focus handling stay with the caller.
+pub fn bounded_editor(
+    ui: &mut egui::Ui,
+    key: &str,
+    rows: usize,
+    width: f32,
+    editor: egui::TextEdit<'_>,
+) -> egui::Response {
+    let line = ui.text_style_height(&TextStyle::Monospace);
+    let budget = ui.ctx().screen_rect().height();
+    let rows = if budget < 620. {
+        rows.min(3)
+    } else if budget < 800. {
+        rows.min(5)
+    } else {
+        rows
+    };
+    let height = line * rows as f32 + 8.;
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, height),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt(key)
+                .auto_shrink([false, false])
+                .min_scrolled_height(height)
+                .max_height(height)
+                .show(ui, |ui| {
+                    ui.add(
+                        editor
+                            .desired_rows(1)
+                            .desired_width(f32::INFINITY)
+                            .min_size(egui::vec2(0., height)),
+                    )
+                })
+                .inner
+        },
+    )
+    .inner
+}
+
+#[cfg(test)]
+mod compact_layout_tests {
+    use super::*;
+    use crate::subsystems::combat::CombatService;
+    use crate::ui::tabs::{combat_tab, composition_tab};
+
+    fn measure(size: egui::Vec2, mut draw: impl FnMut(&mut egui::Ui)) -> egui::Vec2 {
+        let ctx = egui::Context::default();
+        apply_angel_cartel_theme(&ctx);
+        let mut used = egui::Vec2::ZERO;
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let bounds = egui::vec2(size.x - 40., size.y - 156.);
+                        let mut tab = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(egui::Rect::from_min_size(egui::Pos2::ZERO, bounds)),
+                        );
+                        draw(&mut tab);
+                        used = tab.min_rect().size();
+                    });
+            });
+        }
+        used
+    }
+
+    #[test]
+    fn large_pastes_keep_editor_bounds() {
+        for screen in [egui::vec2(760., 500.), egui::vec2(1360., 840.)] {
+            let editor = |mut text: String| {
+                measure(screen, |ui| {
+                    bounded_editor(
+                        ui,
+                        "paste_test",
+                        5,
+                        ui.available_width(),
+                        egui::TextEdit::multiline(&mut text).code_editor(),
+                    );
+                })
+            };
+            assert_eq!(
+                editor(String::new()),
+                editor("Tritanium 1000\n".repeat(1000))
+            );
+        }
+    }
+
+    #[test]
+    fn composition_and_combat_fit_client_area() {
+        for size in [
+            egui::vec2(760., 500.),
+            egui::vec2(960., 640.),
+            egui::vec2(1360., 840.),
+        ] {
+            let mut comp = composition_tab::CompositionTabState::default();
+            comp.friendly_input = "Caracal\n".repeat(100);
+            comp.hostile_input = "Sabre\n".repeat(100);
+            let mut hud = combat_tab::CombatTabState::default();
+            let mut combat = CombatService::default();
+            combat.ingest_text_block(combat_tab::SIMULATED_COMBAT_LOG);
+            let composition = measure(size, |ui| composition_tab::show(ui, &mut comp));
+            let combat = measure(size, |ui| combat_tab::show(ui, &mut hud, &mut combat));
+            let avail = size - egui::vec2(40., 156.);
+            for used in [composition, combat] {
+                assert!(
+                    used.x <= avail.x + 1. && used.y <= avail.y + 1.,
+                    "Panel {used:?} exceeds {avail:?}"
+                );
+            }
+        }
     }
 }

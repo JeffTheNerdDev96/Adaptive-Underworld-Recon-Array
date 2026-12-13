@@ -1170,13 +1170,14 @@ fn draw_probe_scan_input(
     actions: &mut SelectedNodeActions,
 ) {
     ui.horizontal(|ui| {
-        ui.add(
-            egui::TextEdit::multiline(probe_paste)
-                .desired_width((ui.available_width() - 95.0).max(140.0))
-                .desired_rows(2)
-                .hint_text(
-                    "Paste EVE Probe Scanner rows (or click Parse Scan to read clipboard)...",
-                ),
+        theme::bounded_editor(
+            ui,
+            "wormhole_paste_0",
+            2,
+            (ui.available_width() - 95.).max(80.),
+            egui::TextEdit::multiline(probe_paste).hint_text(
+                "Paste EVE Probe Scanner rows (or click Parse Scan to read clipboard)...",
+            ),
         );
         if ui.add(theme::crimson_button("Parse Scan")).clicked() {
             let text = if !probe_paste.trim().is_empty() {

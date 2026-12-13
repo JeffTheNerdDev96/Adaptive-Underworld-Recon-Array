@@ -1113,7 +1113,7 @@ impl AuraApp {
                         )
                         .fill(theme::VOID_PANEL)
                         .stroke(Stroke::new(1.0_f32, theme::GRAPHITE_LIGHT))
-                        .min_size(egui::vec2(82.0, 28.0));
+                        .min_size(egui::vec2(82.0, theme::CONTROL_HEIGHT));
                         if ui.add(credits_btn).clicked() {
                             self.show_credits_modal = true;
                         }
@@ -1127,7 +1127,7 @@ impl AuraApp {
                         )
                         .fill(theme::VOID_PANEL)
                         .stroke(Stroke::new(1.0_f32, theme::GRAPHITE_LIGHT))
-                        .min_size(egui::vec2(86.0, 28.0));
+                        .min_size(egui::vec2(86.0, theme::CONTROL_HEIGHT));
                         if ui.add(settings_btn).clicked() {
                             self.show_settings_modal = true;
                         }
@@ -1220,7 +1220,7 @@ impl AuraApp {
                 egui::Frame::NONE
                     .fill(theme::BURNT_IRON)
                     .stroke(Stroke::new(1.0_f32, theme::BURNT_IRON_BORDER))
-                    .inner_margin(egui::Margin::same(12))
+                    .inner_margin(egui::Margin::same(8))
                     .corner_radius(CornerRadius {
                         nw: 0,
                         ne: 6,
@@ -1229,7 +1229,7 @@ impl AuraApp {
                     })
                     .show(ui, |ui| {
                         ui.set_min_size(ui.available_size());
-                        ui.spacing_mut().item_spacing.y = 6.0;
+                        ui.spacing_mut().item_spacing.y = 4.0;
                         self.show_active_tab_content(ui);
                     });
             });

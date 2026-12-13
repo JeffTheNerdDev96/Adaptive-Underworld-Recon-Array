@@ -315,10 +315,12 @@ fn show_valuation_input(ui: &mut egui::Ui, state: &mut UtilitiesTabState) {
             .strong()
             .small(),
     );
-    let r = ui.add(
+    let r = theme::bounded_editor(
+        ui,
+        "utilities_paste_0",
+        5,
+        ui.available_width(),
         egui::TextEdit::multiline(&mut state.cargo_input)
-            .desired_width(f32::INFINITY)
-            .desired_rows(5)
             .code_editor()
             .hint_text("Paste tab-separated inventory rows, '100x Tritanium', or '10 Sabre'..."),
     );
@@ -641,10 +643,12 @@ fn show_survey_scanner_panel(ui: &mut egui::Ui, state: &mut UtilitiesTabState) {
             );
         }
     });
-    ui.add(
+    theme::bounded_editor(
+        ui,
+        "utilities_paste_1",
+        5,
+        ui.available_width(),
         egui::TextEdit::multiline(&mut state.survey_input)
-            .desired_width(f32::INFINITY)
-            .desired_rows(5)
             .code_editor()
             .hint_text("Paste EVE Survey Scanner results (Ore\\tQty\\tVolume m3\\tDistance)..."),
     );
@@ -876,11 +880,12 @@ fn show_killmail_input_panel(ui: &mut egui::Ui, state: &mut UtilitiesTabState) {
             .strong()
             .small(),
     );
-    let r = ui.add(
-        egui::TextEdit::multiline(&mut state.km_input)
-            .desired_width(f32::INFINITY)
-            .desired_rows(15)
-            .code_editor(),
+    let r = theme::bounded_editor(
+        ui,
+        "utilities_paste_2",
+        8,
+        ui.available_width(),
+        egui::TextEdit::multiline(&mut state.km_input).code_editor(),
     );
     if ui.add(theme::crimson_button("Parse Killmail")).clicked() {
         state.km_dirty_since = None;
@@ -931,11 +936,12 @@ fn show_killmail_output_panel(ui: &mut egui::Ui, state: &UtilitiesTabState, bus:
         }
     });
     let mut readonly_eft: &str = state.km_report.eft_export.as_str();
-    ui.add(
-        egui::TextEdit::multiline(&mut readonly_eft)
-            .desired_width(f32::INFINITY)
-            .desired_rows(15)
-            .code_editor(),
+    theme::bounded_editor(
+        ui,
+        "utilities_paste_3",
+        8,
+        ui.available_width(),
+        egui::TextEdit::multiline(&mut readonly_eft).code_editor(),
     );
 }
 

@@ -1048,7 +1048,7 @@ fn show_module_browser(ui: &mut egui::Ui, state: &mut FittingTabState) {
 
     if ui
         .add_sized(
-            egui::vec2(ui.available_width(), 26.0),
+            egui::vec2(ui.available_width(), theme::CONTROL_HEIGHT),
             theme::slate_button("Fit to next empty slot"),
         )
         .clicked()
@@ -1423,23 +1423,30 @@ fn show_eft_import_export(ui: &mut egui::Ui, state: &mut FittingTabState) {
             .small()
             .strong(),
     );
-    ui.add(
-        egui::TextEdit::multiline(&mut state.eft_input)
-            .desired_width(f32::INFINITY)
-            .desired_rows(4)
-            .code_editor(),
+    theme::bounded_editor(
+        ui,
+        "fitting_paste_0",
+        4,
+        ui.available_width(),
+        egui::TextEdit::multiline(&mut state.eft_input).code_editor(),
     );
     ui.horizontal(|ui| {
         let bw = (ui.available_width() - 12.0) * 0.25;
         if ui
-            .add_sized(egui::vec2(bw, 26.0), theme::crimson_button("Import"))
+            .add_sized(
+                egui::vec2(bw, theme::CONTROL_HEIGHT),
+                theme::crimson_button("Import"),
+            )
             .clicked()
         {
             let txt = state.eft_input.clone();
             state.load_eft(&txt);
         }
         if ui
-            .add_sized(egui::vec2(bw, 26.0), theme::slate_button("Export"))
+            .add_sized(
+                egui::vec2(bw, theme::CONTROL_HEIGHT),
+                theme::slate_button("Export"),
+            )
             .clicked()
         {
             let exp = export_eft(&state.fit);
@@ -1449,7 +1456,7 @@ fn show_eft_import_export(ui: &mut egui::Ui, state: &mut FittingTabState) {
         if ui
             .add_enabled(
                 !state.file_op_in_flight,
-                theme::slate_button("Open .txt").min_size(egui::vec2(bw, 26.0)),
+                theme::slate_button("Open .txt").min_size(egui::vec2(bw, theme::CONTROL_HEIGHT)),
             )
             .clicked()
         {
@@ -1458,7 +1465,7 @@ fn show_eft_import_export(ui: &mut egui::Ui, state: &mut FittingTabState) {
         if ui
             .add_enabled(
                 !state.file_op_in_flight,
-                theme::slate_button("Save .txt").min_size(egui::vec2(bw, 26.0)),
+                theme::slate_button("Save .txt").min_size(egui::vec2(bw, theme::CONTROL_HEIGHT)),
             )
             .clicked()
         {
@@ -2065,7 +2072,10 @@ fn show_limit_alert_modal(ctx: &egui::Context, state: &mut FittingTabState) {
             ui.add_space(10.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .add_sized(egui::vec2(84.0, 26.0), theme::crimson_button("OK"))
+                    .add_sized(
+                        egui::vec2(84.0, theme::CONTROL_HEIGHT),
+                        theme::crimson_button("OK"),
+                    )
                     .clicked()
                 {
                     dismiss = true;

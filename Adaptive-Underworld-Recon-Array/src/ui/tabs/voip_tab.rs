@@ -745,7 +745,10 @@ fn show_ptt_and_mute_row(ui: &mut egui::Ui, voip: &mut VoipService, config: &App
     ui.horizontal(|ui| {
         let ptt_w = (ui.available_width() - 140.0).max(120.0);
         let ptt_lbl = ptt_button_label(voip, config.voip_tx_mode);
-        let ptt_btn = ui.add_sized(egui::vec2(ptt_w, 28.0), theme::crimson_button(ptt_lbl));
+        let ptt_btn = ui.add_sized(
+            egui::vec2(ptt_w, theme::CONTROL_HEIGHT),
+            theme::crimson_button(ptt_lbl),
+        );
         if config.voip_tx_mode == VoipTxMode::Ptt {
             let global_held = voip.state == VoipConnectionState::Connected
                 && is_global_ptt_key_pressed(&config.voip_ptt_key);

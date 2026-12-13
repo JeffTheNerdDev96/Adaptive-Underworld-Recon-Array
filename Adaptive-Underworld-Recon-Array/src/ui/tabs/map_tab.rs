@@ -588,7 +588,7 @@ fn draw_route_planner_card(
         ui.horizontal(|ui| {
             if ui
                 .add_sized(
-                    egui::vec2(ui.available_width() - 68.0, 26.0),
+                    egui::vec2(ui.available_width() - 68.0, theme::CONTROL_HEIGHT),
                     theme::crimson_button("Plot Route"),
                 )
                 .clicked()
@@ -596,7 +596,10 @@ fn draw_route_planner_card(
                 plot_tactical_route(state, intel, config);
             }
             if ui
-                .add_sized(egui::vec2(60.0, 26.0), theme::slate_button("Clear"))
+                .add_sized(
+                    egui::vec2(60.0, theme::CONTROL_HEIGHT),
+                    theme::slate_button("Clear"),
+                )
                 .clicked()
             {
                 state.route_result = None;

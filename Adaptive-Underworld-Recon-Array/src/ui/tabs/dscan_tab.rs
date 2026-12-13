@@ -286,13 +286,15 @@ fn render_input_card(ui: &mut egui::Ui, state: &mut DScanTabState, bus: &EventBu
                 .small()
                 .strong(),
         );
-        let resp = ui.add(
-            egui::TextEdit::multiline(&mut state.raw_input)
-                .desired_width(f32::INFINITY)
-                .desired_rows(6)
+        let resp = theme::bounded_editor(
+ui,
+"directional_scan",
+6,
+ui.available_width(),
+egui::TextEdit::multiline(&mut state.raw_input)
                 .code_editor()
                 .hint_text("Paste raw Directional Scan clipboard rows, '5x Sabre, 3x Muninn', or '8 Muninn'..."),
-        );
+);
         if resp.changed() {
             state.pending_eval_at =
                 Some(Instant::now() + Duration::from_millis(DSCAN_DEBOUNCE_MS));

@@ -409,15 +409,11 @@ fn draw_log_channels_section(
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut config.eve_logs_dir)
-                    .desired_width((ui.available_width() - 120.0).max(200.0))
+                    .desired_width((ui.available_width() - 106.0).max(90.0))
                     .hint_text("EVE Online Logs Directory"),
             );
             let picking = state.folder_picker_rx.is_some();
-            let btn_label = if picking {
-                "Picking..."
-            } else {
-                "📁 Browse Folder"
-            };
+            let btn_label = if picking { "Picking..." } else { "Browse…" };
             if ui
                 .add_enabled(!picking, theme::slate_button(btn_label))
                 .clicked()
@@ -439,7 +435,7 @@ fn draw_log_channels_section(
             ui.label(RichText::new("Channel Filter:").strong().small());
             egui::ComboBox::from_id_salt("radar_ch_filter_mode")
                 .selected_text(config.channel_filter_mode.label())
-                .width((ui.available_width() - 10.0).max(220.0))
+                .width((ui.available_width() - 10.0).max(100.0))
                 .show_ui(ui, |ui| {
                     for mode in ChannelFilterMode::ALL {
                         ui.selectable_value(&mut config.channel_filter_mode, mode, mode.label());
@@ -457,7 +453,7 @@ fn draw_log_channels_section(
             ui.label(RichText::new("Multibox Clients:").strong().small());
             ui.add(egui::DragValue::new(&mut config.max_multibox_clients).range(1..=32));
             ui.label(
-                RichText::new("(Max concurrent EVE gamelog tails; defaults to 4)")
+                RichText::new("Concurrent logs (default 4)")
                     .color(theme::BONE_MUTED)
                     .small(),
             );
@@ -560,7 +556,7 @@ fn draw_manual_intel_section(
             ui.label(RichText::new("Manual Intel Line:").strong().small());
             let m = ui.add(
                 egui::TextEdit::singleline(&mut state.manual_input)
-                    .desired_width((ui.available_width() - 75.0).max(160.0))
+                    .desired_width((ui.available_width() - 88.0).max(70.0))
                     .hint_text("Paste intel line and press Enter..."),
             );
             if (ui.add(theme::slate_button("Ingest")).clicked()
@@ -585,36 +581,44 @@ fn show_radar_options_modal(
 ) {
     let mut open = true;
     let mut close_done = false;
-    egui::Window::new("A.U.R.A. — Live Intel Radar Options")
+    let bounds = ctx.screen_rect().size();
+    let limit = egui::vec2(
+        (bounds.x - 48.).clamp(300., 540.),
+        (bounds.y - 92.).clamp(180., 465.),
+    );
+    egui::Window::new("Radar Options")
         .open(&mut open)
         .resizable(true)
-        .default_width(560.0)
+        .default_size(limit.min(egui::vec2(480., 420.)))
+        .min_size(egui::vec2(300., 170.))
+        .max_size(limit)
+        .default_pos(ctx.screen_rect().center() - limit.min(egui::vec2(480., 420.)) * 0.5)
         .show(ctx, |ui| {
             ScrollArea::vertical()
                 .id_salt("intel_radar_options_scroll")
+                .max_width(ui.available_width())
+                .auto_shrink([false, false])
+                .max_height((ui.available_height() - 32.).max(80.))
                 .show(ui, |ui| {
-                    ui.label(
-                        RichText::new("Configure tactical chatlog tracking, monitored channels, threat alert radius, and feed filters.")
-                            .color(theme::BONE_MUTED)
-                            .small(),
-                    );
-                    ui.add_space(6.0);
                     draw_log_channels_section(ui, ctx, state, config);
                     ui.add_space(6.0);
                     draw_proximity_alerts_section(ui, intel, config);
                     ui.add_space(6.0);
                     draw_manual_intel_section(ui, state, intel);
-                    ui.add_space(6.0);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add_sized(egui::vec2(120.0, 30.0), theme::crimson_button("Done"))
-                            .clicked()
-                        {
-                            let _ = config.save();
-                            close_done = true;
-                        }
-                    });
                 });
+            ui.add_space(6.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_sized(
+                        egui::vec2(84.0, theme::CONTROL_HEIGHT),
+                        theme::crimson_button("Done"),
+                    )
+                    .clicked()
+                {
+                    let _ = config.save();
+                    close_done = true;
+                }
+            });
         });
     if !open || close_done {
         state.show_radar_options = false;
@@ -1024,7 +1028,7 @@ fn draw_intel_bottom_bar(ui: &mut egui::Ui, intel: &mut IntelService) {
     ui.columns(2, |cols| {
         if cols[0]
             .add_sized(
-                egui::vec2(cols[0].available_width(), 28.0),
+                egui::vec2(cols[0].available_width(), theme::CONTROL_HEIGHT),
                 theme::slate_button("Clear Feed"),
             )
             .clicked()
@@ -1033,7 +1037,7 @@ fn draw_intel_bottom_bar(ui: &mut egui::Ui, intel: &mut IntelService) {
         }
         if cols[1]
             .add_sized(
-                egui::vec2(cols[1].available_width(), 28.0),
+                egui::vec2(cols[1].available_width(), theme::CONTROL_HEIGHT),
                 theme::slate_button("Test Threat Ping"),
             )
             .clicked()
@@ -1074,6 +1078,40 @@ pub fn show(
 
 #[cfg(test)]
 mod relay_tests {
+    #[test]
+    fn options_fit_after_window_shrinks() {
+        let ctx = egui::Context::default();
+        theme::apply_angel_cartel_theme(&ctx);
+        let mut state = IntelTabState::default();
+        let mut intel = IntelService::default();
+        let mut config = AppConfig::default();
+        for size in [egui::vec2(1360., 840.), egui::vec2(760., 500.)] {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            for _ in 0..12 {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        show_radar_options_modal(ctx, &mut state, &mut intel, &mut config);
+                    },
+                );
+            }
+            let rect = ctx
+                .memory(|m| m.area_rect(egui::Id::new("Radar Options")))
+                .unwrap();
+            assert!(
+                screen.contains_rect(rect),
+                "Options {rect:?} outside {screen:?}"
+            );
+            assert!(
+                rect.width() <= 575. && rect.height() < size.y,
+                "Oversize dialog {rect:?}"
+            );
+        }
+    }
+
     use super::*;
     #[test]
     fn radar_renders_without_starting_logs() {
