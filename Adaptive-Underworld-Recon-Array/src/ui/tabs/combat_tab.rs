@@ -186,31 +186,15 @@ fn spawn_csv_export(ctx: egui::Context, state: &mut CombatTabState, combat: &Com
 
 /// Render engagement status and the gamelog monitor toggle.
 fn render_monitor(ui: &mut egui::Ui, m: &CombatMetrics, combat: &mut CombatService) {
-    let (eng_txt, eng_fg, eng_bg) = if m.is_engaged {
-        (
+    theme::log_watcher_controls(ui, &mut combat.monitoring_active);
+    if m.is_engaged {
+        theme::status_pill(
+            ui,
             "HOSTILE ENGAGEMENT",
             theme::CARTEL_ALERT,
             Color32::from_rgb(0x2E, 0x10, 0x10),
-        )
-    } else {
-        ("STANDBY", theme::STATUS_ONLINE, theme::STATUS_ONLINE_BG)
-    };
-    theme::status_pill(ui, eng_txt, eng_fg, eng_bg, eng_fg);
-
-    let (mon_txt, mon_fg, mon_bg) = if combat.monitoring_active {
-        (
-            "Stop watching logs",
-            theme::STATUS_ONLINE,
-            theme::STATUS_ONLINE_BG,
-        )
-    } else {
-        ("Start watching logs", theme::BONE_MUTED, theme::VOID_PANEL)
-    };
-    let mon_btn = egui::Button::new(RichText::new(mon_txt).color(mon_fg).strong())
-        .fill(mon_bg)
-        .stroke(Stroke::new(1.0_f32, mon_fg));
-    if ui.add(mon_btn).clicked() {
-        combat.monitoring_active = !combat.monitoring_active;
+            theme::CARTEL_ALERT,
+        );
     }
 }
 

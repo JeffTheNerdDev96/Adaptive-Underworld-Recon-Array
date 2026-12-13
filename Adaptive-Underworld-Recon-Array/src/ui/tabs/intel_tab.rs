@@ -662,25 +662,7 @@ fn draw_intel_header_bar(ui: &mut egui::Ui, state: &mut IntelTabState, intel: &m
                 .strong(),
         );
         ui.add_space(6.0);
-        let (status, fg, bg, action) = if intel.monitoring_active {
-            (
-                "ACTIVE",
-                theme::STATUS_ONLINE,
-                theme::STATUS_ONLINE_BG,
-                "Stop watching logs",
-            )
-        } else {
-            (
-                "STANDBY",
-                theme::HUD_AMBER,
-                theme::BURNT_IRON_LIGHT,
-                "Start watching logs",
-            )
-        };
-        theme::status_pill(ui, status, fg, bg, fg);
-        if ui.add(theme::slate_button(action)).clicked() {
-            intel.monitoring_active = !intel.monitoring_active;
-        }
+        theme::log_watcher_controls(ui, &mut intel.monitoring_active);
         if !compact {
             draw_feed_controls(ui, state);
         }

@@ -220,6 +220,29 @@ pub fn status_pill(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32, bord
     );
 }
 
+/// Shared log watcher state and action for radar and combat.
+pub fn log_watcher_controls(ui: &mut egui::Ui, active: &mut bool) {
+    let (status, fg, bg, action) = if *active {
+        (
+            "ACTIVE",
+            STATUS_ONLINE,
+            STATUS_ONLINE_BG,
+            "Stop watching logs",
+        )
+    } else {
+        (
+            "STANDBY",
+            HUD_AMBER,
+            BURNT_IRON_LIGHT,
+            "Start watching logs",
+        )
+    };
+    status_pill(ui, status, fg, bg, fg);
+    if ui.add(slate_button(action)).clicked() {
+        *active = !*active;
+    }
+}
+
 /// Maps an EVE Online system security rating (`-1.0..=1.0`) to its HUD color.
 pub fn security_color(sec: f64) -> Color32 {
     if sec >= 0.85 {

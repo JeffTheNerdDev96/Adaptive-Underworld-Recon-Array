@@ -145,7 +145,7 @@ Click **Start watching logs** in Combat Threat HUD to monitor gamelogs. Click **
 
 **Top bar**
 
-- Status: **STATUS: STANDBY** or **STATUS: HOSTILE ENGAGEMENT**.
+- The watcher shows amber **STANDBY** when paused and green **ACTIVE** while watching logs. A separate red **HOSTILE ENGAGEMENT** badge appears during combat.
 - **IN DPS** and **OUT DPS**: damage per second over the last 10 seconds, and the peak.
 - **TOTAL**: total damage dealt and taken.
 - **REP (10s)**: remote repair received and applied, in HP/s.
