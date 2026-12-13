@@ -1150,42 +1150,67 @@ fn show_fitting_resource_bars(ui: &mut egui::Ui, s: &FitStats) {
     }
 }
 
-/// Render DPS, volley, tank EHP/s, and drone bandwidth/bay summaries.
+/// Keep labels above values so the three groups stay aligned in a narrow fit.
+fn breakdown_row<const N: usize>(ui: &mut egui::Ui, accent: Color32, cells: [(&str, String); N]) {
+    ui.columns(N, |cols| {
+        for (i, (col, (label, value))) in cols.iter_mut().zip(cells).enumerate() {
+            let color = if i == 0 { accent } else { theme::BONE_IVORY };
+            col.label(RichText::new(label).size(12.).strong().color(color));
+            let size = (col.available_width() / (value.len() as f32 * 0.64))
+                .clamp(11., if i == 0 { 16. } else { 14. });
+            let fg = if i == 0 {
+                accent
+            } else if value == "0.0" {
+                theme::BONE_MUTED
+            } else {
+                theme::BONE_WHITE
+            };
+            col.add(
+                egui::Label::new(RichText::new(&value).monospace().size(size).color(fg)).truncate(),
+            )
+            .on_hover_text(value);
+        }
+    });
+}
+
 fn show_offense_and_tank_summary(ui: &mut egui::Ui, s: &FitStats) {
-    ui.label(
-        RichText::new(format!(
-            "Damage breakdown   ·   Volley {:.0}",
-            s.alpha_volley
-        ))
-        .strong(),
+    ui.spacing_mut().item_spacing.y = 2.;
+    breakdown_row(
+        ui,
+        theme::HUD_AMBER,
+        [
+            ("Volley", hp_text(s.alpha_volley)),
+            ("Turret DPS", format!("{:.1}", s.turret_dps)),
+            ("Missile DPS", format!("{:.1}", s.missile_dps)),
+            ("Drone DPS", format!("{:.1}", s.drone_dps)),
+        ],
     );
-    ui.label(
-        RichText::new(format!(
-            "Turret {:.1} · Missile {:.1} · Drone {:.1}",
-            s.turret_dps, s.missile_dps, s.drone_dps
-        ))
-        .color(theme::BONE_IVORY)
-        .size(12.5),
+    ui.separator();
+    breakdown_row(
+        ui,
+        theme::HUD_CYAN,
+        [
+            ("Tank EHP/s", format!("{:.1}", s.total_tank_ehps)),
+            ("Active shield", format!("{:.1}", s.active_shield_ehps)),
+            ("Active armor", format!("{:.1}", s.active_armor_ehps)),
+            ("Passive shield", format!("{:.1}", s.passive_shield_ehps)),
+        ],
     );
-    ui.label(
-        RichText::new(format!(
-            "Tank {:.1} EHP/s  ·  Shield {:.1}  ·  Armor {:.1}  ·  Passive {:.1}",
-            s.total_tank_ehps, s.active_shield_ehps, s.active_armor_ehps, s.passive_shield_ehps
-        ))
-        .color(theme::HUD_CYAN)
-        .size(12.5),
-    );
-    ui.label(
-        RichText::new(format!(
-            "Drones: {}/5 · {:.0}/{:.0} Mbit/s · {:.0}/{:.0} m³",
-            s.active_drones_count,
-            s.drone_bw_used,
-            s.drone_bw_max,
-            s.drone_bay_used,
-            s.drone_bay_max
-        ))
-        .color(theme::BONE_IVORY)
-        .size(12.5),
+    ui.separator();
+    breakdown_row(
+        ui,
+        theme::STATUS_ONLINE,
+        [
+            ("Active drones", format!("{} / 5", s.active_drones_count)),
+            (
+                "Bandwidth · Mbit/s",
+                format!("{:.0} / {:.0}", s.drone_bw_used, s.drone_bw_max),
+            ),
+            (
+                "Drone bay · m³",
+                format!("{:.0} / {:.0}", s.drone_bay_used, s.drone_bay_max),
+            ),
+        ],
     );
 }
 
@@ -2273,6 +2298,7 @@ mod tests {
     }
     #[test]
     fn readable_hp_values() {
+        assert_eq!(hp_text(31659.), "31,659");
         assert_eq!(hp_text(1234567.8), "1,234,568");
         assert_eq!(hp_text(0.), "0");
         assert_eq!(hp_text(f64::NAN), "—");

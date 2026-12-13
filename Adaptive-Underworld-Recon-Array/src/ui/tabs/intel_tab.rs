@@ -643,8 +643,9 @@ fn poll_folder_picker(state: &mut IntelTabState, config: &mut AppConfig) {
     }
 }
 
-/// Render the top header row with the title, log-watcher toggle pill, feed filter, and options button.
+/// Keep the status badge visible independently of the watcher control.
 fn draw_intel_header_bar(ui: &mut egui::Ui, state: &mut IntelTabState, intel: &mut IntelService) {
+    let compact = ui.available_width() < 680.;
     ui.horizontal(|ui| {
         ui.label(
             RichText::new("Live Intel")
@@ -661,60 +662,60 @@ fn draw_intel_header_bar(ui: &mut egui::Ui, state: &mut IntelTabState, intel: &m
                 .strong(),
         );
         ui.add_space(6.0);
-        if ui.available_width() > 500. {
-            ui.small(if intel.monitoring_active {
-                "ACTIVE"
-            } else {
-                "STANDBY"
-            });
-        }
-        let (pill_txt, pill_fg, pill_bg) = if intel.monitoring_active {
+        let (status, fg, bg, action) = if intel.monitoring_active {
             (
-                "Stop watching logs",
+                "ACTIVE",
                 theme::STATUS_ONLINE,
                 theme::STATUS_ONLINE_BG,
+                "Stop watching logs",
             )
         } else {
             (
+                "STANDBY",
+                theme::HUD_AMBER,
+                theme::BURNT_IRON_LIGHT,
                 "Start watching logs",
-                theme::BONE_WHITE,
-                theme::CARTEL_CRIMSON,
             )
         };
-        let pill_btn = egui::Button::new(RichText::new(pill_txt).color(pill_fg).strong())
-            .fill(pill_bg)
-            .stroke(Stroke::new(1.0_f32, pill_fg))
-            .corner_radius(egui::CornerRadius::same(4));
-        if ui.add(pill_btn).clicked() {
+        theme::status_pill(ui, status, fg, bg, fg);
+        if ui.add(theme::slate_button(action)).clicked() {
             intel.monitoring_active = !intel.monitoring_active;
         }
+        if !compact {
+            draw_feed_controls(ui, state);
+        }
+    });
+    if compact {
+        ui.horizontal(|ui| draw_feed_controls(ui, state));
+    }
+}
 
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.add(theme::slate_button("⚙ Radar Options")).clicked() {
-                state.show_radar_options = !state.show_radar_options;
-            }
-            egui::ComboBox::from_id_salt("intel_feed_filter")
-                .selected_text(state.feed_filter.label())
-                .width(155.0)
-                .show_ui(ui, |ui| {
-                    for filter in [
-                        IntelFeedFilter::AllActivity,
-                        IntelFeedFilter::LowAndUp,
-                        IntelFeedFilter::ElevatedAndUp,
-                        IntelFeedFilter::HighAndCritical,
-                        IntelFeedFilter::CriticalOnly,
-                    ] {
-                        ui.selectable_value(&mut state.feed_filter, filter, filter.label());
-                    }
-                });
-            if ui.available_width() > 82. {
-                ui.label(
-                    RichText::new("Feed Filter:")
-                        .color(theme::BONE_IVORY)
-                        .small(),
-                );
-            }
-        });
+fn draw_feed_controls(ui: &mut egui::Ui, state: &mut IntelTabState) {
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        if ui.add(theme::slate_button("⚙ Radar Options")).clicked() {
+            state.show_radar_options = !state.show_radar_options;
+        }
+        egui::ComboBox::from_id_salt("intel_feed_filter")
+            .selected_text(state.feed_filter.label())
+            .width(155.0)
+            .show_ui(ui, |ui| {
+                for filter in [
+                    IntelFeedFilter::AllActivity,
+                    IntelFeedFilter::LowAndUp,
+                    IntelFeedFilter::ElevatedAndUp,
+                    IntelFeedFilter::HighAndCritical,
+                    IntelFeedFilter::CriticalOnly,
+                ] {
+                    ui.selectable_value(&mut state.feed_filter, filter, filter.label());
+                }
+            });
+        if ui.available_width() > 82. {
+            ui.label(
+                RichText::new("Feed Filter:")
+                    .color(theme::BONE_IVORY)
+                    .small(),
+            );
+        }
     });
 }
 
@@ -1136,7 +1137,9 @@ mod relay_tests {
                     show(ui, &mut state, &mut intel, &mut config, &bus);
                 });
             });
-            assert!(!output.shapes.is_empty());
+            for label in ["STANDBY", "Start watching logs", "All Activity"] {
+                assert!(output.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(text) if text.galley.text().eq_ignore_ascii_case(label) && shape.clip_rect.expand(2.).contains_rect(text.visual_bounding_rect()))),"Missing {label} at {width}");
+            }
             assert!(!intel.monitoring_active);
             assert!(state.graph.as_ref().is_some_and(
                 |g| g.nodes.len() > 1 && g.nodes.iter().all(|n| n.hops_from_center <= 1)
