@@ -304,7 +304,7 @@ All prices are bundled baseline and Jita snapshot values from the built-in data;
 
 ## Fitting
 
-The first time you open the tab, it loads the Dogma data. This can take a moment. The tab starts empty, with no preloaded sample ship or fit and a blank EFT import/export box. Choose a hull, or paste or import an EFT fit, to get started.
+The first time you open the tab, it loads the Dogma data. This can take a moment. The tab starts empty, with no preloaded sample ship or fit and a blank EFT import/export box. Choose a hull or open **EFT text** to paste or import a fit. In a narrow window, switch between **Stats & library** and **Show modules** to change the sidebar.
 
 The ship picker searches the bundled ship catalog. The module browser has 4,065 entries. The fitting engine uses a separate Dogma dataset; see [Embedded Data](DEVELOPER.md#embedded-data).
 
@@ -314,7 +314,7 @@ The ship picker searches the bundled ship catalog. The module browser has 4,065 
 
 1. Search the **MARKET / MODULES** list. Use the slot filter to narrow it. The list shows at most 250 entries, or 400 when you search.
 2. Click a module to select it. Hover for details.
-3. Fit it with one of these: double-click it, click **Fit to next empty slot**, or click an empty slot.
+3. Fit it with one of these: double-click it, click **Fit to next empty slot**, or click **+ Empty slot** in the rack.
 
 If the ship has no room, a "Fitting Limit Reached" window explains why.
 
@@ -336,16 +336,17 @@ If the ship has no room, a "Fitting Limit Reached" window explains why.
 **Output**
 
 - CPU, powergrid, and calibration use.
-- **E/HP CALCULATIONS** (center column): Shield, armor, and hull HP, and the resistance table.
-- Omni EHP and lowest-resist EHP.
-- **Offense & Tank** summary (center column, below the defense card): DPS and volley, split into turret, missile, and drone, Tank in EHP/s, and drone bandwidth/bay use.
-- Drones/Cargo section, below the Offense & Tank summary.
+- The first row shows omni EHP, lowest EHP against a single damage type, DPS and tank in EHP/s.
+- Compare raw HP, effective HP and the four resistances across shield, armor and hull in the table below.
+- Below the fitted modules, check volley, the damage and tank breakdowns, drone capacity and cargo.
 - Capacitor: stable, or time until empty.
 - Speed, align time, warp speed, signature radius, lock range, and scan resolution.
 - Warnings when the fit breaks a rule. Otherwise "Fit legal" and the free CPU and powergrid.
 - **Est. Cost** from the baseline prices.
 
 **EFT and files**
+
+Choose **EFT text** to open the full-width editor. Long fits scroll inside the text area. **Back to fit** closes the editor without applying changes.
 
 - **Import**: loads the EFT text in the box (up to 1 MiB).
 - **Export**: writes EFT text to the box and copies it to the clipboard.
