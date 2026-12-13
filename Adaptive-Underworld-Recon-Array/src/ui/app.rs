@@ -1055,6 +1055,10 @@ impl AuraApp {
         if self.cached_header_text.is_empty() || self.cached_header_sys != self.intel.pilot_system {
             self.cached_header_sys.clone_from(&self.intel.pilot_system);
             self.cached_header_text = current_system_header_text(&self.intel.pilot_system);
+            if let Some((_, system)) = eve_map().lookup_system_view(&self.intel.pilot_system) {
+                self.cached_header_text.push_str("  ·  ");
+                self.cached_header_text.push_str(system.region);
+            }
         }
         &self.cached_header_text
     }
@@ -1071,23 +1075,32 @@ impl AuraApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    let pill_width = (ui.available_width() - 196.0).max(120.0);
+                    let pill_width = (ui.available_width() - 218.0).max(120.0);
                     egui::Frame::NONE
                         .fill(theme::BURNT_IRON)
                         .stroke(Stroke::new(1.0_f32, theme::BURNT_IRON_BORDER))
-                        .inner_margin(egui::Margin::symmetric(14, 6))
-                        .corner_radius(CornerRadius::same(14))
+                        .inner_margin(egui::Margin::symmetric(8, 4))
+                        .corner_radius(CornerRadius::same(3))
                         .show(ui, |ui| {
                             ui.set_min_width(pill_width);
                             ui.set_max_width(pill_width);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(self.header_telemetry_text())
-                                        .color(theme::BONE_IVORY)
-                                        .size(13.0),
-                                )
-                                .truncate(),
-                            );
+                            ui.horizontal(|ui| {
+                                if pill_width > 360. {
+                                    ui.monospace(
+                                        chrono::Utc::now().format("%H:%M:%S UTC").to_string(),
+                                    );
+                                    ui.separator();
+                                    ctx.request_repaint_after(std::time::Duration::from_secs(1));
+                                }
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(self.header_telemetry_text())
+                                            .color(theme::BONE_IVORY)
+                                            .size(13.0),
+                                    )
+                                    .truncate(),
+                                );
+                            });
                         });
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1247,7 +1260,7 @@ impl AuraApp {
                     for (tab, label) in tabs {
                         let selected = self.active_tab == tab;
                         let fill = if selected {
-                            theme::BURNT_IRON
+                            egui::Color32::from_rgb(0x71, 0x30, 0x24)
                         } else {
                             theme::BURNT_IRON_DARK
                         };
@@ -1262,7 +1275,14 @@ impl AuraApp {
                             theme::BONE_IVORY
                         };
                         let btn = egui::Button::new(
-                            RichText::new(label).color(text_col).size(13.0).strong(),
+                            RichText::new(if selected {
+                                format!("▼ {label}")
+                            } else {
+                                label.to_owned()
+                            })
+                            .color(text_col)
+                            .size(13.0)
+                            .strong(),
                         )
                         .fill(fill)
                         .stroke(stroke)

@@ -22,9 +22,6 @@ use std::fmt::Write as _;
 use std::hash::Hasher;
 use std::thread;
 
-const INTEL_CARD_HEIGHT: f32 = 68.0;
-const INTEL_ROW_STRIDE: f32 = 74.0;
-
 /// Severity threshold filter applied to the Live Intel Radar feed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IntelFeedFilter {
@@ -93,8 +90,11 @@ struct FeedCacheKey {
 struct CachedIntelCard {
     time_badge: String,
     system_name: String,
-    system_upper: String,
-    meta_suffix: String,
+    level: String,
+    range: String,
+    count: String,
+    channel: String,
+
     hostiles_line: String,
     message_line: String,
     raw_message: String,
@@ -106,6 +106,10 @@ struct CachedIntelCard {
 
 /// Persistent UI state, render caches, and async folder picker handle for the Live Intel tab.
 pub struct IntelTabState {
+    selected: String,
+    origin: String,
+    graph: Option<crate::subsystems::map::LocalSubgraph>,
+    hide_network: bool,
     pub feed_filter: IntelFeedFilter,
     pub show_radar_options: bool,
     pub manual_input: String,
@@ -115,7 +119,7 @@ pub struct IntelTabState {
     cached_subheader_line1: String,
     cached_subheader_line2: String,
     cached_feed_key: Option<FeedCacheKey>,
-    cached_filtered_indices: Vec<usize>,
+
     cached_cards: Vec<CachedIntelCard>,
     folder_picker_rx: Option<Receiver<Option<String>>>,
 }
@@ -123,6 +127,10 @@ pub struct IntelTabState {
 impl Default for IntelTabState {
     fn default() -> Self {
         Self {
+            selected: String::new(),
+            origin: String::new(),
+            graph: None,
+            hide_network: false,
             feed_filter: IntelFeedFilter::AllActivity,
             show_radar_options: false,
             manual_input: String::new(),
@@ -132,7 +140,7 @@ impl Default for IntelTabState {
             cached_subheader_line1: String::new(),
             cached_subheader_line2: String::new(),
             cached_feed_key: None,
-            cached_filtered_indices: Vec::new(),
+
             cached_cards: Vec::new(),
             folder_picker_rx: None,
         }
@@ -318,24 +326,12 @@ fn build_cached_intel_card(rep: &IntelReport, intel: &IntelService) -> CachedInt
         .split_whitespace()
         .last()
         .unwrap_or(&rep.timestamp_str);
-    let time_badge = format!("[{}]", time_short);
-
-    let mut meta_suffix = String::with_capacity(48);
-    meta_suffix.push_str(" · range ");
-    match rep.hops_from_pilot {
-        Some(0) => meta_suffix.push_str("LOCAL"),
-        Some(h) => {
-            let _ = write!(meta_suffix, "{}j", h);
-        }
-        None => meta_suffix.push('?'),
-    }
-    let _ = write!(
-        meta_suffix,
-        " · {} · [{}]",
-        rep.threat_level.as_str(),
-        rep.channel
-    );
-
+    let time_badge = time_short.to_owned();
+    let range = match rep.hops_from_pilot {
+        Some(0) => "LOCAL".to_owned(),
+        Some(h) => format!("{h}j"),
+        None => "?".to_owned(),
+    };
     let mut hostiles_line = format!("  • {} Hostile(s)", rep.pilot_count);
     if !rep.ship_classes.is_empty() {
         hostiles_line.push_str("  [");
@@ -356,8 +352,10 @@ fn build_cached_intel_card(rep: &IntelReport, intel: &IntelService) -> CachedInt
     CachedIntelCard {
         time_badge,
         system_name: rep.system_name.clone(),
-        system_upper: rep.system_name.to_uppercase(),
-        meta_suffix,
+        level: rep.threat_level.as_str().to_owned(),
+        range,
+        count: rep.pilot_count.to_string(),
+        channel: rep.channel.clone(),
         hostiles_line,
         message_line,
         raw_message: rep.raw_message.clone(),
@@ -383,14 +381,13 @@ fn refresh_feed_cache(state: &mut IntelTabState, intel: &IntelService, config: &
         return;
     }
 
-    state.cached_filtered_indices.clear();
     state.cached_cards.clear();
 
-    for (idx, rep) in intel.reports.iter().enumerate() {
+    for rep in &intel.reports {
         if !should_include_report(state, intel, config, rep) {
             continue;
         }
-        state.cached_filtered_indices.push(idx);
+
         state.cached_cards.push(build_cached_intel_card(rep, intel));
     }
 
@@ -658,20 +655,27 @@ fn draw_intel_header_bar(ui: &mut egui::Ui, state: &mut IntelTabState, intel: &m
                 .strong(),
         );
         ui.add_space(6.0);
+        if ui.available_width() > 500. {
+            ui.small(if intel.monitoring_active {
+                "ACTIVE"
+            } else {
+                "STANDBY"
+            });
+        }
         let (pill_txt, pill_fg, pill_bg) = if intel.monitoring_active {
             (
-                "● WATCHING LOGS",
+                "Stop watching logs",
                 theme::STATUS_ONLINE,
                 theme::STATUS_ONLINE_BG,
             )
         } else {
             (
-                "○ LOG WATCHER STANDBY",
-                theme::BONE_MUTED,
-                theme::VOID_PANEL,
+                "Start watching logs",
+                theme::BONE_WHITE,
+                theme::CARTEL_CRIMSON,
             )
         };
-        let pill_btn = egui::Button::new(RichText::new(pill_txt).color(pill_fg).strong().small())
+        let pill_btn = egui::Button::new(RichText::new(pill_txt).color(pill_fg).strong())
             .fill(pill_bg)
             .stroke(Stroke::new(1.0_f32, pill_fg))
             .corner_radius(egui::CornerRadius::same(4));
@@ -697,11 +701,13 @@ fn draw_intel_header_bar(ui: &mut egui::Ui, state: &mut IntelTabState, intel: &m
                         ui.selectable_value(&mut state.feed_filter, filter, filter.label());
                     }
                 });
-            ui.label(
-                RichText::new("Feed Filter:")
-                    .color(theme::BONE_IVORY)
-                    .small(),
-            );
+            if ui.available_width() > 82. {
+                ui.label(
+                    RichText::new("Feed Filter:")
+                        .color(theme::BONE_IVORY)
+                        .small(),
+                );
+            }
         });
     });
 }
@@ -726,79 +732,253 @@ fn draw_intel_subheader(
     );
 }
 
-/// Render a single uniform-height alert card inside the virtualized intel feed.
-fn draw_intel_card(ui: &mut egui::Ui, card: &CachedIntelCard, slot_w: f32, bus: &EventBus) {
-    ui.allocate_ui_with_layout(
-        egui::vec2(slot_w, INTEL_ROW_STRIDE),
-        egui::Layout::top_down(egui::Align::LEFT),
-        |ui| {
-            egui::Frame::NONE
-                .fill(card.bg_col)
-                .stroke(Stroke::new(1.0_f32, card.border_col))
-                .inner_margin(egui::Margin::symmetric(12, 6))
-                .corner_radius(egui::CornerRadius::same(4))
-                .show(ui, |ui| {
-                    ui.set_min_size(egui::vec2(
-                        (slot_w - 24.0).max(40.0),
-                        INTEL_CARD_HEIGHT - 12.0,
-                    ));
-                    ui.set_max_height(INTEL_CARD_HEIGHT - 12.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(&card.time_badge)
-                                .monospace()
-                                .color(theme::BONE_IVORY),
-                        );
-                        if ui
-                            .link(
-                                RichText::new(&card.system_upper)
-                                    .monospace()
-                                    .color(theme::BONE_WHITE)
-                                    .strong(),
-                            )
-                            .clicked()
-                        {
-                            bus.publish(AppEvent::FocusSystemOnMap {
-                                system_name: card.system_name.clone(),
-                            });
-                        }
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&card.meta_suffix)
-                                    .monospace()
-                                    .color(card.badge_col)
-                                    .strong(),
-                            )
-                            .truncate(),
-                        );
-                    });
-
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&card.hostiles_line)
-                                .monospace()
-                                .color(card.body_col)
-                                .small(),
-                        )
-                        .truncate(),
-                    );
-
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&card.message_line)
-                                .monospace()
-                                .color(theme::BONE_IVORY)
-                                .small(),
-                        )
-                        .truncate(),
-                    )
-                    .on_hover_text(&card.raw_message);
-                });
-        },
-    );
+/// Fixed column boundaries keep every virtualized row aligned with the header.
+fn columns(width: f32) -> [f32; 8] {
+    let channel = if width >= 710.0 { 106.0 } else { 0.0 };
+    [0., 65., 139., 235., 283., 324., width - channel, width]
 }
 
-/// Render the central virtualized intel feed well with empty-state messages and alert cards.
+fn row(ui: &mut egui::Ui, card: Option<&CachedIntelCard>, selected: &mut String, bus: &EventBus) {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 25.), egui::Sense::click());
+    let painter = ui.painter();
+    let mut fg = theme::BONE_IVORY;
+    let mut accent = fg;
+    let mut fill = theme::BURNT_IRON;
+    let fields = if let Some(c) = card {
+        fg = c.body_col;
+        accent = c.badge_col;
+        fill = if response.hovered() || *selected == c.system_name {
+            theme::BURNT_IRON_LIGHT
+        } else {
+            c.bg_col
+        };
+        [
+            &*c.time_badge,
+            &*c.level,
+            &*c.system_name,
+            &*c.range,
+            &*c.count,
+            &*c.raw_message,
+            &*c.channel,
+        ]
+    } else {
+        [
+            "Time", "Threat", "System", "Range", "Count", "Report", "Channel",
+        ]
+    };
+    painter.rect_filled(rect, 0., fill);
+    let edges = columns(rect.width());
+    for (i, s) in fields.iter().enumerate() {
+        let x = rect.left() + edges[i];
+        let end = rect.left() + edges[i + 1];
+        if end <= x + 4. {
+            continue;
+        }
+        let clip = egui::Rect::from_min_max(
+            egui::pos2(x, rect.top()),
+            egui::pos2(end - 2., rect.bottom()),
+        );
+        painter.with_clip_rect(clip.intersect(ui.clip_rect())).text(
+            egui::pos2(x + 3., rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            s,
+            egui::FontId::proportional(12.5),
+            if i == 1 { accent } else { fg },
+        );
+    }
+    if let Some(c) = card {
+        painter.vline(
+            rect.left(),
+            rect.y_range(),
+            Stroke::new(2.0_f32, c.border_col),
+        );
+        if response.clicked() {
+            selected.clone_from(&c.system_name);
+            if let Some(pos) = response.interact_pointer_pos() {
+                let x = pos.x - rect.left();
+                if (edges[2]..edges[3]).contains(&x) {
+                    bus.publish(AppEvent::FocusSystemOnMap {
+                        system_name: c.system_name.clone(),
+                    });
+                }
+            }
+        }
+        response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_ui(|ui| {
+                ui.label(format!("{} · {} · {}", c.system_name, c.level, c.channel));
+                ui.label(&c.hostiles_line);
+                ui.label(&c.message_line);
+                ui.small("Select row to inspect · Click system to open Map");
+            });
+    }
+}
+
+fn feed(
+    ui: &mut egui::Ui,
+    can_show_network: bool,
+    state: &mut IntelTabState,
+    intel: &IntelService,
+    bus: &EventBus,
+) {
+    ui.horizontal(|ui| {
+        ui.monospace(format!(
+            "// INTEL FEED   /   {} REPORTS",
+            state.cached_cards.len()
+        ));
+        if can_show_network
+            && ui
+                .small_button(if state.hide_network {
+                    "Show network"
+                } else {
+                    "Hide network"
+                })
+                .clicked()
+        {
+            state.hide_network = !state.hide_network;
+        }
+    });
+    ui.spacing_mut().item_spacing.y = 1.;
+    row(ui, None, &mut state.selected, bus);
+    if state.cached_cards.is_empty() {
+        ui.label(if !intel.reports.is_empty() {
+            "No reports match current filters"
+        } else if intel.monitoring_active {
+            "Watching logs · Waiting for intel"
+        } else {
+            "Start watching logs or use Test Threat Ping to preview a report."
+        });
+        return;
+    }
+    ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+        .show_rows(ui, 25., state.cached_cards.len(), |ui, rows| {
+            for card in &state.cached_cards[rows] {
+                row(ui, Some(card), &mut state.selected, bus);
+            }
+        });
+}
+
+fn network(ui: &mut egui::Ui, state: &mut IntelTabState, intel: &IntelService, bus: &EventBus) {
+    ui.monospace("// CARTEL   /   LOCAL NETWORK");
+    let origin = if intel.pilot_location_known {
+        intel.pilot_system.as_str()
+    } else {
+        ""
+    };
+    if state.origin != origin {
+        state.origin = origin.to_owned();
+        state.selected.clone_from(&state.origin);
+        state.graph = eve_map().build_local_subgraph(origin, 1);
+    }
+    let size = egui::vec2(
+        ui.available_width(),
+        (ui.available_height() - 100.).max(80.),
+    );
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 0., theme::VOID_OBSIDIAN);
+    let center = rect.center();
+    let radius = (rect.width() * 0.5 - 48.)
+        .min(rect.height() * 0.5 - 24.)
+        .max(12.);
+    for i in 1..=175 {
+        let x = (i * 7919 % 997) as f32 / 997.;
+        let y = (i * i * 37 % 991) as f32 / 991.;
+        p.circle_filled(
+            rect.min + egui::vec2(rect.width() * x, rect.height() * y),
+            if i % 7 == 0 { 1. } else { 0.5 },
+            theme::GRAPHITE_LIGHT,
+        );
+    }
+    for f in [0.55, 1., 1.06] {
+        p.circle_stroke(
+            center,
+            radius * f,
+            Stroke::new(1.0_f32, theme::BURNT_IRON_BORDER),
+        );
+    }
+    if let Some(graph) = &state.graph {
+        let count = graph.nodes.len().saturating_sub(1).max(1);
+        let mut index = 0;
+        for node in &graph.nodes {
+            let pos = if node.system_id == graph.center_id {
+                center
+            } else {
+                let angle = std::f32::consts::TAU * index as f32 / count as f32;
+                index += 1;
+                let pos = center + egui::Vec2::angled(angle) * radius;
+                p.line_segment([center, pos], Stroke::new(1.0_f32, theme::GRAPHITE_LIGHT));
+                pos
+            };
+            let hit = ui.interact(
+                egui::Rect::from_center_size(pos, egui::vec2(26., 26.)),
+                ui.id().with(node.system_id),
+                egui::Sense::click(),
+            );
+            if hit.clicked() {
+                state.selected.clone_from(&node.name);
+            }
+            let color = state
+                .cached_cards
+                .iter()
+                .find(|c| c.system_name.eq_ignore_ascii_case(&node.name))
+                .map_or(theme::BONE_MUTED, |c| c.badge_col);
+            p.circle_filled(pos, 11., color.gamma_multiply(0.18));
+            p.circle_filled(pos, 4., color);
+            let focused = hit.hovered() || state.selected.eq_ignore_ascii_case(&node.name);
+            if focused {
+                p.circle_stroke(pos, 12., Stroke::new(1.0_f32, theme::BONE_WHITE));
+            }
+            if focused || count <= 9 || pos == center {
+                p.text(
+                    pos - egui::vec2(0., 12.),
+                    egui::Align2::CENTER_BOTTOM,
+                    &node.name,
+                    egui::FontId::proportional(12.),
+                    theme::BONE_WHITE,
+                );
+            }
+            hit.on_hover_text(&node.name);
+        }
+    } else {
+        p.text(
+            center,
+            egui::Align2::CENTER_CENTER,
+            "No local gate data",
+            egui::FontId::proportional(13.),
+            theme::BONE_IVORY,
+        );
+    }
+    ui.small("DOMINATIONS  //  CURSE RELAY  ·  1 jump");
+    if !state.selected.is_empty() {
+        ui.horizontal(|ui| {
+            ui.strong(&state.selected);
+            if ui.small_button("Open Map").clicked() {
+                bus.publish(AppEvent::FocusSystemOnMap {
+                    system_name: state.selected.clone(),
+                });
+            }
+        });
+        if let Some(c) = state
+            .cached_cards
+            .iter()
+            .find(|c| c.system_name.eq_ignore_ascii_case(&state.selected))
+        {
+            ui.colored_label(
+                c.badge_col,
+                format!("{} · {} · {}", c.level, c.time_badge, c.channel),
+            );
+            ui.add(egui::Label::new(&c.message_line).truncate())
+                .on_hover_text(&c.message_line);
+        } else {
+            ui.small("No matching intel");
+        }
+    }
+}
+
 fn draw_intel_feed_well(
     ui: &mut egui::Ui,
     state: &mut IntelTabState,
@@ -807,39 +987,37 @@ fn draw_intel_feed_well(
     bus: &EventBus,
 ) {
     refresh_feed_cache(state, intel, config);
-    let feed_height = (ui.available_height() - 42.0).max(200.0);
-    theme::well_frame().show(ui, |ui| {
-        ui.set_min_size(egui::vec2(ui.available_width(), feed_height));
-        if intel.reports.is_empty() {
-            ui.add_space(12.0);
-            ui.label(
-                RichText::new("No intel reports yet. Click 'WATCHING LOGS' to tail EVE Chatlogs, or click 'Test Threat Ping' below.")
-                    .color(theme::BONE_MUTED)
-                    .italics(),
-            );
-        } else if state.cached_cards.is_empty() {
-            ui.add_space(12.0);
-            ui.label(
-                RichText::new("No reports match current filters")
-                    .color(theme::BONE_MUTED)
-                    .italics(),
-            );
+    let size = egui::vec2(
+        ui.available_width(),
+        (ui.available_height() - 44.).max(190.),
+    );
+    let (area, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let mut left = area;
+    let mut right = area;
+    if !state.hide_network && (size.x >= 835. || size.y >= 450.) {
+        if size.x >= 835. {
+            right.min.x = area.right() - (size.x * 0.32).min(470.);
+            left.max.x = right.left() - 6.;
         } else {
-            let num_rows = state.cached_cards.len();
-            ScrollArea::vertical()
-                .id_salt("intel_radar_cards")
-                .max_height(feed_height)
-                .show_rows(ui, INTEL_ROW_STRIDE, num_rows, |ui, row_range| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    for card in &state.cached_cards[row_range] {
-                        let slot_w = ui.available_width();
-                        draw_intel_card(ui, card, slot_w, bus);
-                    }
-                });
+            right.min.y = area.bottom() - 230.;
+            left.max.y = right.top() - 6.;
         }
+        {
+            let mut chart = ui.new_child(egui::UiBuilder::new().max_rect(right));
+            chart.set_clip_rect(right.intersect(ui.clip_rect()));
+            theme::well_frame().show(&mut chart, |ui| {
+                ui.set_min_size(ui.available_size());
+                network(ui, state, intel, bus);
+            });
+        }
+    }
+    let mut table = ui.new_child(egui::UiBuilder::new().max_rect(left));
+    table.set_clip_rect(left.intersect(ui.clip_rect()));
+    theme::well_frame().show(&mut table, |ui| {
+        ui.set_min_size(ui.available_size());
+        feed(ui, size.x >= 835. || size.y >= 450., state, intel, bus);
     });
 }
-
 /// Render the bottom full-width two-button bar ("Clear Feed" and "Test Threat Ping").
 fn draw_intel_bottom_bar(ui: &mut egui::Ui, intel: &mut IntelService) {
     ui.add_space(4.0);
@@ -856,19 +1034,20 @@ fn draw_intel_bottom_bar(ui: &mut egui::Ui, intel: &mut IntelService) {
         if cols[1]
             .add_sized(
                 egui::vec2(cols[1].available_width(), 28.0),
-                theme::crimson_button("Test Threat Ping"),
+                theme::slate_button("Test Threat Ping"),
             )
             .clicked()
         {
             let sample = format!(
-                "[ 2026.11.30 12:55:50 ] ReconScout > {} +4 Sabre Dramiel bubble",
+                "[ {} ] ReconScout > {} +4 Sabre Dramiel bubble",
+                chrono::Utc::now().format("%Y.%m.%d %H:%M:%S"),
                 if intel.pilot_system.is_empty() {
                     "Jita"
                 } else {
                     &intel.pilot_system
                 }
             );
-            if let Some(rep) = parse_intel_line(&sample, "alliance.intel", &intel.pilot_system) {
+            if let Some(rep) = parse_intel_line(&sample, "Manual", &intel.pilot_system) {
                 intel.ingest_report(rep);
             }
         }
@@ -891,4 +1070,51 @@ pub fn show(
     }
     draw_intel_feed_well(ui, state, intel, config, bus);
     draw_intel_bottom_bar(ui, intel);
+}
+
+#[cfg(test)]
+mod relay_tests {
+    use super::*;
+    #[test]
+    fn radar_renders_without_starting_logs() {
+        let ctx = egui::Context::default();
+        theme::apply_angel_cartel_theme(&ctx);
+        let mut state = IntelTabState::default();
+        let mut intel = IntelService::default();
+        let mut config = AppConfig::default();
+        let bus = EventBus::new();
+        for (width, height) in [(1360., 840.), (669., 689.), (600., 400.)] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, height),
+                )),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show(ui, &mut state, &mut intel, &mut config, &bus);
+                });
+            });
+            assert!(!output.shapes.is_empty());
+            assert!(!intel.monitoring_active);
+            assert!(state.graph.as_ref().is_some_and(
+                |g| g.nodes.len() > 1 && g.nodes.iter().all(|n| n.hops_from_center <= 1)
+            ));
+            if intel.reports.is_empty() {
+                let rep = parse_intel_line(
+                    "[ 2026.11.30 12:55:50 ] ReconScout > Jita +4 Sabre Dramiel bubble",
+                    "Manual",
+                    "Jita",
+                )
+                .unwrap();
+                intel.ingest_report(rep);
+            } else {
+                assert_eq!(state.cached_cards.len(), 1);
+            }
+        }
+        intel.clear();
+        refresh_feed_cache(&mut state, &intel, &config);
+        assert!(state.cached_cards.is_empty());
+    }
 }

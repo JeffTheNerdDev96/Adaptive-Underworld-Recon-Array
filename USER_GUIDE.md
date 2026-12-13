@@ -98,7 +98,7 @@ To set the system by hand, use **Pilot System** in Radar Options.
 
 ## Live Intel Radar
 
-Click the status button (**○ LOG WATCHER STANDBY** or **● WATCHING LOGS**) to start or stop monitoring.
+Click **Start watching logs** to begin monitoring. Click **Stop watching logs** to pause.
 
 When monitoring is on, A.U.R.A.:
 
@@ -111,7 +111,8 @@ When monitoring is on, A.U.R.A.:
 
 - Range is `LOCAL` (your system), `Nj` (N jumps away), or `?` (distance unknown).
 - Reports outside **Alert Hops** are dimmed.
-- Click a system name to open it on the **Map** tab.
+- Hover over a row for the reporter, ship classes, flags and full message. Click a system name to open it on the **Map** tab.
+- Select the rest of a row or a node to inspect the latest matching report for that system. The local network shows direct stargate neighbors. Gray nodes can mean no matching intel. **Hide network** expands the feed. Small windows stack the chart below the feed or hide it when space is limited.
 
 **Top bar controls**
 
@@ -463,7 +464,7 @@ Rotated logs older than 3 days are removed when the app starts. `crash.log` is n
 **The radar shows no reports.**
 
 - Check that **EVE Logs Directory** contains `Chatlogs/` and `Gamelogs/`.
-- Check that the status button shows **● WATCHING LOGS**.
+- Check that the log watcher shows **ACTIVE**.
 - Check the Channel Filter. The default only reads channels whose names match the intel keywords.
 - Check that the log file is a regular file. Symbolic links are skipped.
 - Check that the log file is 256 MiB or smaller. Larger files are skipped.
