@@ -7,7 +7,7 @@ The Standard Edition is currently on **Beta 2** (`v1.0.0-beta-2`). The [Python e
 
 ## [v1.0.0-beta-2] — Current beta
 
-### 2026-12-14 (Beta 2, unreleased)
+### 2026-12-14
 
 #### Changed
 
