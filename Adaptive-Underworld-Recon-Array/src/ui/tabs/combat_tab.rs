@@ -107,6 +107,21 @@ fn draw_dps_sparkline(
         egui::StrokeKind::Inside,
     );
 
+    let grid = Stroke::new(1_f32, theme::VOID_PANEL);
+    for i in 1..12 {
+        painter.vline(
+            rect.left() + rect.width() * i as f32 / 12.,
+            rect.y_range(),
+            grid,
+        );
+    }
+    for i in 1..4 {
+        painter.hline(
+            rect.x_range(),
+            rect.top() + rect.height() * i as f32 / 4.,
+            grid,
+        );
+    }
     let max_val = in_series
         .iter()
         .chain(out_series.iter())

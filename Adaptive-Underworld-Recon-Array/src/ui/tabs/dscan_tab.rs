@@ -359,11 +359,15 @@ fn render_breakdown_table(ui: &mut egui::Ui, state: &DScanTabState) {
         .striped(true)
         .min_col_width(82.0)
         .show(ui, |ui| {
-            ui.label(RichText::new("Ship Class / Category").strong());
-            ui.label(RichText::new("Threat").strong());
-            ui.label(RichText::new("Count").strong());
-            ui.label(RichText::new("Closest").strong());
-            ui.label(RichText::new("Vessel Breakdown (Types & Quantities)").strong());
+            for column in [
+                "Ship Class / Category",
+                "Threat",
+                "Count",
+                "Closest",
+                "Vessel Breakdown (Types & Quantities)",
+            ] {
+                ui.label(RichText::new(column).color(theme::COPPER).strong());
+            }
             ui.end_row();
             for row in &state.cached.class_rows {
                 ui.label(

@@ -8,5 +8,6 @@
 //! Native `egui` user interface shell, Angel Cartel theme, and tactical tab modules.
 
 pub mod app;
+mod instruments;
 pub mod tabs;
 pub mod theme;

@@ -909,12 +909,7 @@ fn show_header(ui: &mut egui::Ui, state: &mut FittingTabState) {
 
 /// Render the ship search box, hull selector dropdown, and hardpoint summary.
 fn show_ship_selector(ui: &mut egui::Ui, state: &mut FittingTabState) {
-    ui.label(
-        RichText::new("SHIP")
-            .color(theme::BONE_IVORY)
-            .small()
-            .strong(),
-    );
+    theme::readout(ui, "SHIP");
     let r_ship = ui.add(
         egui::TextEdit::singleline(&mut state.ship_search)
             .desired_width(f32::INFINITY)
@@ -996,12 +991,7 @@ fn render_module_hover_tooltip(ui: &mut egui::Ui, m: &CachedModuleMeta) {
 /// Render the searchable, slot-filtered module browser list and fit button.
 fn show_module_browser(ui: &mut egui::Ui, state: &mut FittingTabState) {
     ui.add_space(6.0);
-    ui.label(
-        RichText::new("MARKET / MODULES")
-            .color(theme::BONE_IVORY)
-            .small()
-            .strong(),
-    );
+    theme::readout(ui, "MARKET / MODULES");
     ui.add(
         egui::TextEdit::singleline(&mut state.module_search)
             .desired_width(f32::INFINITY)
@@ -1123,12 +1113,7 @@ fn show_left_browser(ui: &mut egui::Ui, state: &mut FittingTabState, left_w: f32
 
 /// Render CPU, Powergrid, and Calibration utilization progress bars.
 fn show_fitting_resource_bars(ui: &mut egui::Ui, s: &FitStats) {
-    ui.label(
-        RichText::new("FITTING RESOURCES")
-            .color(theme::BONE_IVORY)
-            .small()
-            .strong(),
-    );
+    theme::readout(ui, "FITTING RESOURCES");
     for (lbl, used, max, unit) in [
         ("CPU", s.cpu_used, s.cpu_max, " tf"),
         ("Powergrid", s.pg_used, s.pg_max, " MW"),
@@ -1216,12 +1201,7 @@ fn show_offense_and_tank_summary(ui: &mut egui::Ui, s: &FitStats) {
 
 /// Render capacitor stability pill and capacity/recharge/drain readouts.
 fn show_capacitor_summary(ui: &mut egui::Ui, s: &FitStats) {
-    ui.label(
-        RichText::new("CAPACITOR SIMULATION")
-            .color(theme::BONE_IVORY)
-            .small()
-            .strong(),
-    );
+    theme::readout(ui, "CAPACITOR SIMULATION");
     let cap_txt = if s.cap_stable {
         format!("CAP STABLE ({:.1}%)", s.cap_stable_pct)
     } else {
@@ -1250,12 +1230,7 @@ fn show_capacitor_summary(ui: &mut egui::Ui, s: &FitStats) {
 /// Render speed, align, warp, targeting metrics, and fitting legality warnings.
 fn show_navigation_and_warnings(ui: &mut egui::Ui, state: &FittingTabState) {
     let s = &state.stats;
-    ui.label(
-        RichText::new("NAVIGATION & TARGETING")
-            .color(theme::BONE_IVORY)
-            .small()
-            .strong(),
-    );
+    theme::readout(ui, "NAVIGATION & TARGETING");
     let spd_line = if (s.max_velocity - s.cold_velocity).abs() > 1.0 {
         format!(
             "Speed: {:.0} m/s ({:.0}) · Align: {:.2} s · Warp: {:.2} AU/s",
@@ -1315,12 +1290,7 @@ fn show_right_telemetry_stats(ui: &mut egui::Ui, state: &FittingTabState) {
 /// Render implant set, combat booster, and wormhole weather selectors.
 fn show_implants_boosters_weather(ui: &mut egui::Ui, state: &mut FittingTabState) {
     ui.add_space(8.0);
-    ui.label(
-        RichText::new("IMPLANTS / BOOSTERS / WEATHER")
-            .color(theme::BONE_IVORY)
-            .small()
-            .strong(),
-    );
+    theme::readout(ui, "IMPLANTS / BOOSTERS / WEATHER");
     show_implant_set_selector(ui, state);
     show_booster_selector(ui, state);
     show_weather_selectors(ui, state);
@@ -1608,12 +1578,7 @@ fn show_cost_and_ab_compare(ui: &mut egui::Ui, state: &mut FittingTabState) {
 fn show_saved_fits_library(ui: &mut egui::Ui, state: &mut FittingTabState) {
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("SAVED FITS LIBRARY")
-                .color(theme::BONE_IVORY)
-                .small()
-                .strong(),
-        );
+        theme::readout(ui, "SAVED FITS LIBRARY");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.small_button("Save Fit").clicked() && !state.fit.hull.is_empty() {
                 let entry = SavedFitEntry {
@@ -1964,12 +1929,7 @@ fn parse_stack_input(raw: &str, max_qty: usize) -> (String, usize) {
 
 /// Render the SDE-backed drone selector, quantity field, add button, and errors.
 fn show_drone_selector(ui: &mut egui::Ui, state: &mut FittingTabState) {
-    ui.label(
-        RichText::new("DRONES")
-            .color(theme::BONE_IVORY)
-            .small()
-            .strong(),
-    );
+    theme::readout(ui, "DRONES");
     ui.horizontal(|ui| {
         ui.add(
             egui::TextEdit::singleline(&mut state.drone_search)

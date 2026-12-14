@@ -904,12 +904,7 @@ fn show_channels_and_controls(
 ) {
     theme::card_frame().show(ui, |ui| {
         ui.set_min_height(ui.available_height());
-        ui.label(
-            RichText::new("Channels & Pilots (double-click to join)")
-                .color(theme::BONE_WHITE)
-                .strong()
-                .small(),
-        );
+        theme::readout(ui, "Channels & Pilots (double-click to join)");
 
         show_channel_tree_well(ui, state, voip);
         show_tx_mode_row(ui, state, voip, config);
@@ -923,12 +918,7 @@ fn show_channels_and_controls(
 /// Renders the channel text header with Clear View and Demo Msg controls.
 fn show_chat_header_row(ui: &mut egui::Ui, state: &mut VoipTabState, voip: &mut VoipService) {
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("Channel Text")
-                .color(theme::BONE_WHITE)
-                .strong()
-                .small(),
-        );
+        theme::readout(ui, "Channel Text");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.add(theme::slate_button("Clear View")).clicked() {
                 voip.text_messages.clear();

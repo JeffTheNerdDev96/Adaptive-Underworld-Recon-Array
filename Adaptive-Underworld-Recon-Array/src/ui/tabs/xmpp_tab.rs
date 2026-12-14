@@ -711,7 +711,7 @@ fn show_sidebar(ui: &mut egui::Ui, state: &mut XmppTabState, xmpp: &mut XmppServ
                             if ui
                                 .selectable_label(
                                     state.active_target == "All Streams",
-                                    "📡 All Streams",
+                                    "All Streams",
                                 )
                                 .clicked()
                             {
@@ -976,12 +976,7 @@ fn show_stream_panel(
             theme::card_frame().show(ui, |ui| {
                 ui.set_min_height(ui.available_height());
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("Stream: {}", state.active_target))
-                            .color(theme::BONE_WHITE)
-                            .strong()
-                            .small(),
-                    );
+                    theme::readout(ui, &format!("Stream: {}", state.active_target));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add(theme::slate_button("Clear View")).clicked() {
                             // Non-destructive visual clear using monotonic counter (works past 500 cap)

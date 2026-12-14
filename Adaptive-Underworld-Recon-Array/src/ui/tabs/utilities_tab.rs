@@ -275,14 +275,14 @@ fn show_subtab_bar(ui: &mut egui::Ui, state: &mut UtilitiesTabState) {
                     .strong(),
             )
             .fill(if sel {
-                theme::BURNT_IRON_LIGHT
+                theme::CARTEL_CRIMSON
             } else {
                 theme::BLACKENED_METAL
             })
             .stroke(Stroke::new(
                 1.0_f32,
                 if sel {
-                    theme::BURNT_IRON_BORDER
+                    theme::CARTEL_VERMILION
                 } else {
                     theme::GRAPHITE
                 },

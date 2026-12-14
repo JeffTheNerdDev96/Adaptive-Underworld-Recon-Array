@@ -194,38 +194,46 @@ fn show_fleet_input_card(
     spec: FleetInputCardSpec<'_>,
 ) -> bool {
     let mut changed = false;
-    theme::card_frame().show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(spec.title)
-                    .color(theme::BONE_IVORY)
-                    .small()
-                    .strong(),
+    theme::card_frame()
+        .stroke(egui::Stroke::new(1_f32, spec.pill_fg.gamma_multiply(0.58)))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(spec.title)
+                        .color(spec.pill_fg)
+                        .small()
+                        .strong(),
+                );
+                if !spec.doctrine.is_empty() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        theme::status_pill(
+                            ui,
+                            spec.doctrine,
+                            spec.pill_fg,
+                            spec.pill_bg,
+                            spec.pill_fg,
+                        );
+                    });
+                }
+            });
+            let resp = theme::bounded_editor(
+                ui,
+                spec.title,
+                5,
+                ui.available_width(),
+                egui::TextEdit::multiline(input)
+                    .code_editor()
+                    .hint_text(theme::placeholder(spec.hint)),
             );
-            if !spec.doctrine.is_empty() {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    theme::status_pill(ui, spec.doctrine, spec.pill_fg, spec.pill_bg, spec.pill_fg);
-                });
+            if resp.changed() {
+                changed = true;
             }
+            ui.add(
+                egui::Label::new(RichText::new(spec.summary).color(theme::BONE_MUTED).small())
+                    .truncate(),
+            )
+            .on_hover_text(spec.summary);
         });
-        let resp = theme::bounded_editor(
-            ui,
-            spec.title,
-            5,
-            ui.available_width(),
-            egui::TextEdit::multiline(input)
-                .code_editor()
-                .hint_text(theme::placeholder(spec.hint)),
-        );
-        if resp.changed() {
-            changed = true;
-        }
-        ui.add(
-            egui::Label::new(RichText::new(spec.summary).color(theme::BONE_MUTED).small())
-                .truncate(),
-        )
-        .on_hover_text(spec.summary);
-    });
     changed
 }
 

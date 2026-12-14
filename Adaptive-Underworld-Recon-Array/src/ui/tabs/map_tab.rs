@@ -1010,7 +1010,7 @@ fn show_map_canvas(ui: &mut egui::Ui, state: &mut MapTabState, intel: &IntelServ
             handle_canvas_pan_zoom(ui, state, rect, &response);
 
             let painter = ui.painter_at(rect);
-            painter.rect_filled(rect, 4.0, theme::BLACKENED_METAL);
+            crate::ui::instruments::sky(ui, rect, true);
             painter.rect_stroke(
                 rect,
                 4.0,

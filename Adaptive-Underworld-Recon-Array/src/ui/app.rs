@@ -1067,38 +1067,31 @@ impl AuraApp {
             .frame(
                 egui::Frame::NONE
                     .fill(theme::VOID_GRAY)
-                    .inner_margin(egui::Margin::symmetric(12, 8)),
+                    .inner_margin(egui::Margin::symmetric(12, 6)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    let pill_width = (ui.available_width() - 218.0).max(120.0);
-                    egui::Frame::NONE
-                        .fill(theme::BURNT_IRON)
-                        .stroke(Stroke::new(1.0_f32, theme::BURNT_IRON_BORDER))
-                        .inner_margin(egui::Margin::symmetric(8, 4))
-                        .corner_radius(CornerRadius::same(3))
-                        .show(ui, |ui| {
-                            ui.set_min_width(pill_width);
-                            ui.set_max_width(pill_width);
-                            ui.horizontal(|ui| {
-                                if pill_width > 360. {
-                                    ui.monospace(
-                                        chrono::Utc::now().format("%H:%M:%S UTC").to_string(),
-                                    );
-                                    ui.separator();
-                                    ctx.request_repaint_after(std::time::Duration::from_secs(1));
-                                }
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(self.header_telemetry_text())
-                                            .color(theme::BONE_IVORY)
-                                            .size(13.0),
-                                    )
-                                    .truncate(),
-                                );
-                            });
-                        });
-
+                    let w = ui.available_width();
+                    let compact = w < 945.;
+                    ui.label(
+                        RichText::new(chrono::Utc::now().format("%H:%M:%S UTC").to_string())
+                            .monospace()
+                            .size(15.)
+                            .color(theme::COPPER),
+                    );
+                    ctx.request_repaint_after(std::time::Duration::from_secs(1));
+                    ui.separator();
+                    let status_width = if compact { 0. } else { 226. };
+                    let label = RichText::new(self.header_telemetry_text())
+                        .size(13.5)
+                        .color(theme::BONE_WHITE);
+                    ui.add_sized(
+                        [
+                            (ui.available_width() - 202. - status_width).max(90.),
+                            theme::CONTROL_HEIGHT,
+                        ],
+                        egui::Label::new(label).truncate(),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let credits_btn = egui::Button::new(
                             RichText::new("Credits")
@@ -1127,14 +1120,45 @@ impl AuraApp {
                         if ui.add(settings_btn).clicked() {
                             self.show_settings_modal = true;
                         }
+                        if !compact {
+                            for (label, live) in [
+                                ("COMBAT", self.combat.monitoring_active),
+                                ("RADAR", self.intel.monitoring_active),
+                            ] {
+                                ui.separator();
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} {}",
+                                        label,
+                                        if live { "LIVE" } else { "OFF" }
+                                    ))
+                                    .monospace()
+                                    .size(12.)
+                                    .color(if live {
+                                        theme::STATUS_ONLINE
+                                    } else {
+                                        theme::BONE_MUTED
+                                    }),
+                                );
+                                theme::presence_dot(
+                                    ui,
+                                    if live {
+                                        theme::STATUS_ONLINE
+                                    } else {
+                                        theme::HUD_AMBER
+                                    },
+                                    live,
+                                );
+                            }
+                        }
                     });
                 });
 
                 let rect = ui.max_rect();
                 ui.painter().line_segment(
                     [
-                        egui::pos2(rect.left() - 12.0, rect.bottom() + 7.0),
-                        egui::pos2(rect.right() + 12.0, rect.bottom() + 7.0),
+                        egui::pos2(rect.left() - 12.0, rect.bottom() + 5.0),
+                        egui::pos2(rect.right() + 12.0, rect.bottom() + 5.0),
                     ],
                     Stroke::new(1.5_f32, theme::CARTEL_CRIMSON),
                 );
@@ -1164,20 +1188,25 @@ impl AuraApp {
                         self.footer_logo.id(),
                         egui::vec2(26.0, 26.0),
                     )));
+                    let compact = ui.available_width() < 920.;
                     ui.label(
                         RichText::new("Adaptive Underworld Recon Array (A.U.R.A.)")
                             .family(theme::orbitron_family().clone())
-                            .size(14.0)
+                            .size(if compact { 10. } else { 14. })
                             .color(theme::BONE_WHITE)
                             .strong(),
                     );
-                    ui.add_space(10.0);
+                    ui.add_space(4.0);
                     ui.label(
-                        RichText::new(format!("Standard Edition v{}", version::APP_VERSION))
-                            .color(theme::HUD_AMBER)
-                            .size(12.5),
+                        RichText::new(if compact {
+                            format!("v{}", version::APP_VERSION)
+                        } else {
+                            format!("Standard Edition v{}", version::APP_VERSION)
+                        })
+                        .color(theme::HUD_AMBER)
+                        .size(12.5),
                     );
-                    ui.add_space(10.0);
+                    ui.add_space(4.0);
                     ui.label(
                         RichText::new("By JeffTheNerdDev96")
                             .color(theme::BONE_MUTED)
@@ -1191,7 +1220,7 @@ impl AuraApp {
                                 .size(12.5),
                             format!("{}/issues", version::REPO_URL),
                         );
-                        ui.add_space(10.0);
+                        ui.add_space(4.0);
                         ui.hyperlink_to(
                             RichText::new("GitHub")
                                 .color(theme::CARTEL_VERMILION)
@@ -1231,7 +1260,7 @@ impl AuraApp {
             });
     }
 
-    /// Renders the horizontally scrollable 10-tab strip with a vermilion top accent on the active tab.
+    /// Renders the adaptive 10-tab strip with a vermilion top accent on the active tab.
     fn show_tab_strip(&mut self, ui: &mut egui::Ui) {
         let tabs = [
             (ActiveTab::Intel, "Live Intel Radar"),
@@ -1246,60 +1275,8 @@ impl AuraApp {
             (ActiveTab::Voip, "VOIP"),
         ];
 
-        ui.spacing_mut().item_spacing.x = 4.0;
-        ui.spacing_mut().item_spacing.y = 0.0;
-        egui::ScrollArea::horizontal()
-            .id_salt("aura_main_tabs_scroll")
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    for (tab, label) in tabs {
-                        let selected = self.active_tab == tab;
-                        let fill = if selected {
-                            egui::Color32::from_rgb(0x71, 0x30, 0x24)
-                        } else {
-                            theme::BURNT_IRON_DARK
-                        };
-                        let stroke = if selected {
-                            Stroke::new(1.0_f32, theme::BURNT_IRON_BORDER)
-                        } else {
-                            Stroke::new(1.0_f32, theme::GRAPHITE)
-                        };
-                        let text_col = if selected {
-                            theme::BONE_WHITE
-                        } else {
-                            theme::BONE_IVORY
-                        };
-                        let btn = egui::Button::new(
-                            RichText::new(label).color(text_col).size(13.0).strong(),
-                        )
-                        .fill(fill)
-                        .stroke(stroke)
-                        .corner_radius(CornerRadius {
-                            nw: 6,
-                            ne: 6,
-                            sw: 0,
-                            se: 0,
-                        })
-                        .min_size(egui::vec2(64.0, 32.0));
-                        let resp = ui.add(btn);
-                        if selected {
-                            let r = resp.rect;
-                            ui.painter().rect_filled(
-                                egui::Rect::from_min_max(
-                                    r.min + egui::vec2(4., 0.),
-                                    r.right_top() + egui::vec2(-4., 3.),
-                                ),
-                                1.,
-                                theme::CARTEL_ALERT,
-                            );
-                        }
-                        if resp.clicked() {
-                            self.active_tab = tab;
-                        }
-                    }
-                });
-            });
+        ui.spacing_mut().item_spacing.y = 0.;
+        super::instruments::tabs(ui, tabs, &mut self.active_tab);
     }
 
     /// Dispatches rendering to the currently selected tab module.
@@ -1381,7 +1358,7 @@ impl AuraApp {
                             });
                             ui.label(RichText::new(&toast.body).color(theme::BONE_WHITE).small());
                         });
-                    ui.add_space(4.0);
+                    ui.add_space(10.0);
                 }
             });
         if let Some(idx) = dismiss_idx {

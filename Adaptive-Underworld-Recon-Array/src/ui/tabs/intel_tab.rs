@@ -733,14 +733,14 @@ fn row(ui: &mut egui::Ui, card: Option<&CachedIntelCard>, selected: &mut String,
     let painter = ui.painter();
     let mut fg = theme::BONE_IVORY;
     let mut accent = fg;
-    let mut fill = theme::BURNT_IRON;
+    let mut fill = theme::VOID_PANEL;
     let fields = if let Some(c) = card {
         fg = c.body_col;
         accent = c.badge_col;
         fill = if response.hovered() || *selected == c.system_name {
             theme::BURNT_IRON_LIGHT
         } else {
-            c.bg_col
+            theme::VOID_GRAY
         };
         [
             &*c.time_badge,
@@ -758,6 +758,16 @@ fn row(ui: &mut egui::Ui, card: Option<&CachedIntelCard>, selected: &mut String,
     };
     painter.rect_filled(rect, 0., fill);
     let edges = columns(rect.width());
+    if let Some(c) = card {
+        painter.rect_filled(
+            egui::Rect::from_min_max(
+                rect.min + egui::vec2(edges[1], 0.),
+                rect.left_bottom() + egui::vec2(edges[2], 0.),
+            ),
+            0.,
+            c.bg_col,
+        );
+    }
     for (i, s) in fields.iter().enumerate() {
         let x = rect.left() + edges[i];
         let end = rect.left() + edges[i + 1];
@@ -773,7 +783,17 @@ fn row(ui: &mut egui::Ui, card: Option<&CachedIntelCard>, selected: &mut String,
             egui::Align2::LEFT_CENTER,
             s,
             egui::FontId::proportional(12.5),
-            if i == 1 { accent } else { fg },
+            if card.is_none() {
+                theme::COPPER
+            } else if i == 1 {
+                accent
+            } else if i == 2 {
+                theme::BONE_WHITE
+            } else if i == 0 || i == 6 {
+                theme::BONE_MUTED
+            } else {
+                fg
+            },
         );
     }
     if let Some(c) = card {
@@ -831,13 +851,50 @@ fn feed(
     ui.spacing_mut().item_spacing.y = 1.;
     row(ui, None, &mut state.selected, bus);
     if state.cached_cards.is_empty() {
-        ui.label(if !intel.reports.is_empty() {
-            "No reports match current filters"
+        let (title, hint) = if !intel.reports.is_empty() {
+            (
+                "No matching reports",
+                "Adjust the radar filters to see more reports.",
+            )
         } else if intel.monitoring_active {
-            "Watching logs · Waiting for intel"
+            (
+                "Listening for intel",
+                "Watching logs. New reports will appear here.",
+            )
         } else {
-            "Start watching logs or use Test Threat Ping to preview a report."
-        });
+            (
+                "Radar standby",
+                "Start watching logs or use Test Threat Ping to preview a report.",
+            )
+        };
+        let area = ui.available_rect_before_wrap();
+        crate::ui::instruments::sky(ui, area, false);
+        let p = ui.painter_at(area);
+        let anchor = area.min + egui::vec2(20., (area.height() * 0.16).clamp(6., 54.));
+        if area.height() > 104. {
+            p.text(
+                anchor,
+                egui::Align2::LEFT_TOP,
+                "DOMINATIONS   /   CURSE",
+                egui::FontId::monospace(12.),
+                theme::COPPER,
+            );
+            p.text(
+                anchor + egui::vec2(0., 21.),
+                egui::Align2::LEFT_TOP,
+                title,
+                egui::FontId::new(22., theme::orbitron_family().clone()),
+                theme::BONE_WHITE,
+            );
+        }
+        p.text(
+            anchor + egui::vec2(0., if area.height() > 104. { 56. } else { 0. }),
+            egui::Align2::LEFT_TOP,
+            hint,
+            egui::FontId::proportional(13.),
+            theme::BONE_IVORY,
+        );
+
         return;
     }
     ScrollArea::vertical()
@@ -868,21 +925,30 @@ fn network(ui: &mut egui::Ui, state: &mut IntelTabState, intel: &IntelService, b
     );
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, 0., theme::VOID_OBSIDIAN);
+    crate::ui::instruments::sky(ui, rect, true);
     let center = rect.center();
     let radius = (rect.width() * 0.5 - 48.)
         .min(rect.height() * 0.5 - 24.)
         .max(12.);
-    for i in 1..=175 {
-        let x = (i * 7919 % 997) as f32 / 997.;
-        let y = (i * i * 37 % 991) as f32 / 991.;
-        p.circle_filled(
-            rect.min + egui::vec2(rect.width() * x, rect.height() * y),
-            if i % 7 == 0 { 1. } else { 0.5 },
-            theme::GRAPHITE_LIGHT,
-        );
+    if radius > 48. {
+        for tick in 0..120 {
+            let dir = egui::Vec2::angled(std::f32::consts::TAU * tick as f32 / 120.);
+            let major = tick % 10 == 0;
+            let outer = center + dir * (radius * 1.06);
+            p.line_segment(
+                [outer, outer - dir * if major { 9. } else { 3. }],
+                Stroke::new(
+                    1_f32,
+                    if major {
+                        theme::COPPER
+                    } else {
+                        theme::GRAPHITE_LIGHT
+                    },
+                ),
+            );
+        }
     }
-    for f in [0.55, 1., 1.06] {
+    for f in [0.27, 0.55, 1., 1.06] {
         p.circle_stroke(
             center,
             radius * f,
