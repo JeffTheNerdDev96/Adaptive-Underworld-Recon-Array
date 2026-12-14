@@ -310,7 +310,7 @@ Anokis tracks a wormhole chain: systems, links, mass, lifetime, statics, weather
 
 ## Utilities
 
-[Utilities screenshot](docs/assets/utilities-tool.png)
+[Cargo valuation](docs/assets/utilities-tool.png) &middot; [Killmail and EFT preview](docs/assets/killmail-example.png)
 
 The copper outline marks the active tool below the crimson Utilities tab. Smaller windows use **Cargo**, **Refining**, **Mining**, **Killmail**, **PI** and **Prices**. Hover over an icon for the full name.
 
@@ -322,6 +322,8 @@ The copper outline marks the active tool below the crimson Utilities tab. Smalle
 | **Killmail Importer & EFT** | Paste a killmail. It parses as you paste. **Parse Killmail** runs it again. The read-only EFT preview appears alongside the input. The summary below shows victim, ship, system, value and damage. Use **Copy EFT** to copy the fit or **Open in Fitting** to edit it. |
 | **Planetary Industry (PI)** | Pick a commodity and enter daily units and POCO tax %. The result shows output volume, export tax, import tax, and the P0 to P4 inputs required. |
 | **Item & Price Index** | Search the built-in baseline, mineral, and Jita snapshot prices. |
+
+**Killmail quantity check** - A tab-separated module count can produce only one copy in the EFT preview. Compare repeated modules with the original report before using the fit.
 
 All prices are bundled baseline and Jita snapshot values from the built-in data; they are not live market prices. The Jita snapshot was captured on 2026-12-12.
 

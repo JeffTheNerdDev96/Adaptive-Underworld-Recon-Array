@@ -61,7 +61,7 @@ The **testing branch** previews the Angel Cartel interface for Beta 2. The Khizr
 
 The executable includes the Orbitron font, vector icons and both space backgrounds. The build generates the planetary horizon and Anokis rift locally. Viewing them requires no connection or asset downloads.
 
-Select a screenshot to open it at full size. These 18 preview captures use fictional reports, fleets, contacts and messages. No chat or voice server was connected. A normal installation starts with monitoring off, an empty Anokis chain and no fitted ship.
+Select a screenshot to open it at full size. These 20 preview captures use fictional reports, fleets, contacts and messages. No chat or voice server was connected. A normal installation starts with monitoring off, an empty Anokis chain and no fitted ship.
 
 <table>
 <tr>
@@ -99,6 +99,10 @@ Select a screenshot to open it at full size. These 18 preview captures use ficti
 <tr>
 <td align="center"><a href="docs/assets/scan-empty.png"><img src="docs/assets/scan-empty.png" width="440" alt="Directional scan display before pasting a scan"><br><b>D-Scan standby</b></a><br>Directional scan display before pasting a scan</td>
 <td align="center"><a href="docs/assets/voice-empty.png"><img src="docs/assets/voice-empty.png" width="440" alt="Empty message pane beside a sample channel list"><br><b>VOIP channel text</b></a><br>Empty message pane beside a sample channel list</td>
+</tr>
+<tr>
+<td align="center"><a href="docs/assets/killmail-example.png"><img src="docs/assets/killmail-example.png" width="440" alt="A sample killmail beside its EFT preview, with the report details below"><br><b>Killmail Importer & EFT</b></a><br>A sample killmail beside its EFT preview, with the report details below</td>
+<td align="center"><a href="docs/assets/settings.png"><img src="docs/assets/settings.png" width="440" alt="Grouped controls for logs, alerts, display and push to talk"><br><b>Settings</b></a><br>Grouped controls for logs, alerts, display and push to talk</td>
 </tr>
 </table>
 

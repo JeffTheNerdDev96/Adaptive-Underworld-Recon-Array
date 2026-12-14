@@ -16,16 +16,21 @@ The Standard Edition is currently on **Beta 2** (`v1.0.0-beta-2`). The [Python e
 - All ten tabs now have drawn icons and a crimson selection with an angled edge. Tab labels shorten as the window narrows. The top bar shows independent Radar and Combat watcher states when space allows.
 - Live Intel Radar highlights threat levels in their own column and adds range markings to the one-jump network. A planetary horizon fills the empty feed. Anokis has a separate rift backdrop behind the chain.
 - Combat, D-Scan, XMPP and VOIP show instrument graphics in empty panes. Reports and messages take their place as data arrives.
-- Fitting now uses segmented CPU, powergrid and calibration meters with amber and red capacity warnings. Combat adds a graph grid, Composition distinguishes the two fleets by color, and Utilities highlights the selected tool in crimson.
+- Fitting now uses segmented CPU, powergrid and calibration meters with amber and red capacity warnings. Combat adds a graph grid, Composition distinguishes the two fleets by color, and Utilities marks the selected subtab with a copper outline.
 - The build generates both space backgrounds locally. The app embeds them alongside the bundled font and draws icons directly in egui.
-- Refreshed the [screenshot gallery](README.md#screenshots) for all ten tools and added four standby and empty views.
+- Refreshed the [screenshot gallery](README.md#screenshots) for all ten tools and added four standby and empty views, Settings and a populated Killmail importer.
 
 #### Fixed
 
+- Aligned the Killmail input and read-only EFT preview. Each pane scrolls independently, with actions below and a shared summary for victim, ship, system, value and damage.
 - Corrected the Map gallery route by plotting it through the normal planner. Missing security ratings now display as `?` instead of `0.0`.
 - Removed the rift behind the empty Combat feed, dimmed the VOIP standby display and changed selected Radar rows to muted olive-brown so threat colors stand out.
 - Both Composition inputs now show six full lines in tall windows. Longer lists still scroll inside each field.
 - Reserved space for the twin slash marks beside Fitting, XMPP and VOIP headings so they stay clear of the text at different scales.
+
+#### Known issue
+
+- The Killmail importer can export a single module when a pasted row specifies multiple copies with a tab-separated count.
 
 ### 2026-12-13
 
