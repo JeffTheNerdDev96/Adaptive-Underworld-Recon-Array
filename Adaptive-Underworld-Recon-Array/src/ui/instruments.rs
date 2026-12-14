@@ -283,20 +283,36 @@ pub fn standby(ui: &Ui, height: f32, index: usize) {
     if height < 100. || rect.width() < 260. {
         return;
     }
-    backdrop(
-        ui,
-        rect,
-        if index == 1 {
-            Scene::Rift
-        } else {
-            Scene::Horizon
-        },
-        Color32::from_rgb(83, 97, 131),
-    );
+    // Keep the combat trace clear of the circular rift. Dim voice behind chat hints.
+    let voice = index == 9;
+    if index != 1 {
+        backdrop(
+            ui,
+            rect,
+            Scene::Horizon,
+            if voice {
+                Color32::from_rgb(46, 58, 80)
+            } else {
+                Color32::from_rgb(83, 97, 131)
+            },
+        );
+    }
+    let accent = if voice {
+        COPPER.gamma_multiply(0.62)
+    } else {
+        COPPER
+    };
     let p = ui.painter_at(rect);
     let radius = ((height - 50.) * 0.39).min(rect.width() * 0.18).min(110.);
     let c = rect.center() + vec2(0., 16.);
-    let line = Stroke::new(1_f32, Color32::from_rgb(129, 87, 65));
+    let line = Stroke::new(
+        1_f32,
+        if voice {
+            Color32::from_rgb(73, 54, 47)
+        } else {
+            Color32::from_rgb(129, 87, 65)
+        },
+    );
     for f in [0.38, 0.88, 1.] {
         p.circle_stroke(c, f * radius, line);
     }
@@ -309,7 +325,7 @@ pub fn standby(ui: &Ui, height: f32, index: usize) {
                 c + d * (radius + if major { 8. } else { 4. }),
             ],
             if major {
-                Stroke::new(1_f32, COPPER)
+                Stroke::new(1_f32, accent)
             } else {
                 line
             },
@@ -325,5 +341,5 @@ pub fn standby(ui: &Ui, height: f32, index: usize) {
         );
     }
     p.circle_filled(c, 13., VOID_OBSIDIAN);
-    emblem(&p, c, index, COPPER);
+    emblem(&p, c, index, accent);
 }

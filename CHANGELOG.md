@@ -20,6 +20,9 @@ The Standard Edition is currently on **Beta 2** (`v1.0.0-beta-2`). The [Python e
 
 #### Fixed
 
+- Corrected the Map gallery route by plotting it through the normal planner. Missing security ratings now display as `?` instead of `0.0`.
+- Removed the rift behind the empty Combat feed, dimmed the VOIP standby display and changed selected Radar rows to blue-gray so threat colors stand out.
+- Both Composition inputs now show six full lines in tall windows. Longer lists still scroll inside each field.
 - Reserved space for the twin slash marks beside Fitting, XMPP and VOIP headings so they stay clear of the text at different scales.
 
 ### 2026-12-13

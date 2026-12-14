@@ -262,6 +262,7 @@ Clicking a system does not re-center the map. Use **Go** for that. The map also 
 The Avoid list does not exclude your origin or destination.
 
 - **Plot Route** calculates the route. The summary shows the jump count, the number of high-sec, low-sec, and null-sec systems, and the lowest and average security.
+- Each hop shows system security rounded to one decimal place. A **?** means the rating is unavailable.
 - **Clear** removes the route and the destination. It does not clear the Avoid list.
 - Click a system in the hop list to select it.
 

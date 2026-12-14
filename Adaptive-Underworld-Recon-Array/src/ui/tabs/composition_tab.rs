@@ -219,7 +219,7 @@ fn show_fleet_input_card(
             let resp = theme::bounded_editor(
                 ui,
                 spec.title,
-                5,
+                6,
                 ui.available_width(),
                 egui::TextEdit::multiline(input)
                     .code_editor()

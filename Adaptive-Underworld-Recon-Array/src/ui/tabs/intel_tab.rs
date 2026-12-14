@@ -737,8 +737,10 @@ fn row(ui: &mut egui::Ui, card: Option<&CachedIntelCard>, selected: &mut String,
     let fields = if let Some(c) = card {
         fg = c.body_col;
         accent = c.badge_col;
-        fill = if response.hovered() || *selected == c.system_name {
-            theme::BURNT_IRON_LIGHT
+        fill = if response.hovered() {
+            theme::VOID_ELEVATED
+        } else if *selected == c.system_name {
+            egui::Color32::from_rgb(27, 38, 51)
         } else {
             theme::VOID_GRAY
         };
