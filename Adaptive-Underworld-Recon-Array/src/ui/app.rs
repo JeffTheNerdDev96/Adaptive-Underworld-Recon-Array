@@ -1512,6 +1512,9 @@ impl AuraApp {
                     .on_hover_text(
                         "Automatically scale the UI proportionally to the window dimensions",
                     );
+                ui.add_space(8.);
+                ui.separator();
+                ui.add_space(8.);
                 ui.label("UI Scale:");
                 ui.add(
                     egui::Slider::new(&mut self.config.ui_scale, 0.75..=1.75)

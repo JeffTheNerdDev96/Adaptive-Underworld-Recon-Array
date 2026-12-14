@@ -33,7 +33,7 @@ macOS uses `pbpaste` and `osascript`, which are built in.
 3. Check **EVE Logs Directory**. On Windows it defaults to `Documents\EVE\logs`. On Linux it also checks Steam Proton, Flatpak Steam, and Lutris/Wine locations.
 4. Set **Intel TTL (minutes)** and **Alert Hops**, then click **Save Settings**.
 
-### Reading the testing preview
+### Reading the Beta 2 interface
 
 The top bar shows UTC, system, security status and region. On wider windows, **RADAR** and **COMBAT** each show **LIVE** in green or **OFF** with an amber ring. These indicators tell you whether the app is watching logs. A quiet feed can still be live.
 
@@ -323,7 +323,7 @@ The copper outline marks the active tool below the crimson Utilities tab. Smalle
 | **Planetary Industry (PI)** | Pick a commodity and enter daily units and POCO tax %. The result shows output volume, export tax, import tax, and the P0 to P4 inputs required. |
 | **Item & Price Index** | Search the built-in baseline, mineral, and Jita snapshot prices. |
 
-**Killmail quantity check** - A tab-separated module count can produce only one copy in the EFT preview. Compare repeated modules with the original report before using the fit.
+**Killmail quantities** - The importer reads counts in tab-separated columns, after multiple spaces, or after `, Qty:`. The [EFT preview](docs/assets/killmail-example.png) lists one line per fitted module and groups drones into stacks such as `Hobgoblin II x2`. Cargo stays out of the fit. Check unusual module counts manually. A single row with more than eight copies falls back to one module.
 
 All prices are bundled baseline and Jita snapshot values from the built-in data; they are not live market prices. The Jita snapshot was captured on 2026-12-12.
 

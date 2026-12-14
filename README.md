@@ -57,11 +57,11 @@ Details for each tab: [USER_GUIDE.md](USER_GUIDE.md).
 
 ## Screenshots
 
-The **testing branch** previews the Angel Cartel interface for Beta 2. The Khizriel-inspired night palette pairs dark brown panels with copper trim and muted sand text. The crimson tab shows which tool is open. In wider windows, **RADAR** and **COMBAT** show which log watchers are running, even when you switch tabs.
+Beta 2 uses an Angel Cartel interface. The Khizriel-inspired night palette pairs dark brown panels with copper trim and muted sand text. The crimson tab shows which tool is open. In wider windows, **RADAR** and **COMBAT** show which log watchers are running, even when you switch tabs.
 
 The executable includes the Orbitron font, vector icons and both space backgrounds. The build generates the planetary horizon and Anokis rift locally. Viewing them requires no connection or asset downloads.
 
-Select a screenshot to open it at full size. These 20 preview captures use fictional reports, fleets, contacts and messages. No chat or voice server was connected. A normal installation starts with monitoring off, an empty Anokis chain and no fitted ship.
+Select a screenshot to open it at full size. These 20 screenshots use fictional reports, fleets, contacts and messages. No chat or voice server was connected. A normal installation starts with monitoring off, an empty Anokis chain and no fitted ship.
 
 <table>
 <tr>

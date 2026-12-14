@@ -7,7 +7,7 @@ The Standard Edition is currently on **Beta 2** (`v1.0.0-beta-2`). The [Python e
 
 ## [v1.0.0-beta-2] — Current beta
 
-### 2026-12-14 (testing branch, unreleased)
+### 2026-12-14 (Beta 2, unreleased)
 
 #### Changed
 
@@ -22,15 +22,13 @@ The Standard Edition is currently on **Beta 2** (`v1.0.0-beta-2`). The [Python e
 
 #### Fixed
 
+- Preserved module and drone quantities when exporting a killmail to EFT and opening it in Fitting.
+- Separated **Auto-Scale to Window** from the **UI Scale** slider in Settings.
 - Aligned the Killmail input and read-only EFT preview. Each pane scrolls independently, with actions below and a shared summary for victim, ship, system, value and damage.
 - Corrected the Map gallery route by plotting it through the normal planner. Missing security ratings now display as `?` instead of `0.0`.
 - Removed the rift behind the empty Combat feed, dimmed the VOIP standby display and changed selected Radar rows to muted olive-brown so threat colors stand out.
 - Both Composition inputs now show six full lines in tall windows. Longer lists still scroll inside each field.
 - Reserved space for the twin slash marks beside Fitting, XMPP and VOIP headings so they stay clear of the text at different scales.
-
-#### Known issue
-
-- The Killmail importer can export a single module when a pasted row specifies multiple copies with a tab-separated count.
 
 ### 2026-12-13
 
