@@ -71,5 +71,52 @@ pub fn bake(out: &std::path::Path) -> std::io::Result<()> {
             ]);
         }
     }
-    std::fs::write(out.join("curse.rgb"), rgb)
+    std::fs::write(out.join("curse.rgb"), rgb)?;
+    bake_rift(out)
+}
+
+/// Anokis: a dark aperture with a warped dust field and a tilted luminous disk.
+fn bake_rift(out: &std::path::Path) -> std::io::Result<()> {
+    let mut pixels = Vec::with_capacity(1024 * 512 * 3);
+    for j in 0..512 {
+        for i in 0..1024 {
+            let x = (i as f32 - 642.) / 512.;
+            let y = (j as f32 - 268.) / 512.;
+            let r = x.hypot(y);
+            let horizon = r - 0.157;
+            let angle = 0.16 / (r + 0.02);
+            let (s, c) = angle.sin_cos();
+            let u = x * c - y * s;
+            let v = x * s + y * c;
+            let fog = clouds(5. * u + 4., 6. * v);
+            let filaments = clouds(19. * u, 24. * v + fog);
+            let gas =
+                (fog * filaments * 2.2).powi(3) / (1. + 32. * (v + fog * 0.27 - 0.15).powi(2));
+            let grain = hash(i + 729, j);
+            let stars = if grain > 0.996 {
+                180. * hash(j, i)
+            } else {
+                grain * 3.
+            };
+            let ring = (-horizon.abs() * 45.).exp() * (0.3 + filaments * 1.7);
+            let edge = (-horizon.abs() * 350.).exp();
+            let altitude = y + x * 0.20;
+            let a = x.hypot(altitude * 5.);
+            let dust = clouds(a * 24., u * 4.) * (0.72 + 0.28 * (a * 510.).sin());
+            let disk = if altitude < 0. && r < 0.158 {
+                0.
+            } else {
+                dust * (-(a - 0.26).abs() * 5.).exp() / (1. + (altitude * 27.).powi(2))
+            };
+            let outside = (horizon * 100.).clamp(0., 1.);
+            let light = (stars + gas * 39.) * outside;
+            let glow = ring * (0.15 + 0.85 * outside) + edge;
+            pixels.extend([
+                (5. + light + gas * outside * 38. + glow * 117. + disk * 530.) as u8,
+                (7. + light + glow * 122. + disk * 265.) as u8,
+                (15. + light + gas * outside * 104. + glow * 214. + disk * 103.) as u8,
+            ]);
+        }
+    }
+    std::fs::write(out.join("rift.rgb"), pixels)
 }

@@ -631,6 +631,7 @@ fn render_event_stream(ui: &mut egui::Ui, state: &mut CombatTabState, combat: &m
         theme::well_frame().show(ui, |ui| {
             ui.set_min_size(egui::vec2(ui.available_width(), stream_h));
             if combat.structured_feed.is_empty() {
+crate::ui::instruments::standby(ui,stream_h,1);
                 ui.label(
                     RichText::new(
                         "Waiting for EVE Gamelog events. Click Start watching logs or SIMULATE to test.",

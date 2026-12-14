@@ -20,7 +20,7 @@ use crate::subsystems::fitting::{
 };
 use crate::ui::theme;
 use crossbeam_channel::{Receiver, bounded};
-use egui::{Color32, ProgressBar, RichText, ScrollArea, Stroke};
+use egui::{Color32, RichText, ScrollArea, Stroke};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::Write as _;
@@ -1131,7 +1131,7 @@ fn show_fitting_resource_bars(ui: &mut egui::Ui, s: &FitStats) {
                 ui.label(RichText::new(txt).size(12.0));
             });
         });
-        ui.add(ProgressBar::new(frac).desired_height(5.0));
+        crate::ui::instruments::meter(ui, frac, used > max);
     }
 }
 

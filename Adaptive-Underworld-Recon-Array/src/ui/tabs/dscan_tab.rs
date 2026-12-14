@@ -424,6 +424,12 @@ fn render_analysis_card(ui: &mut egui::Ui, state: &DScanTabState) {
         let table_h = (ui.available_height() - 10.0).max(160.0);
         theme::well_frame().show(ui, |ui| {
             ui.set_min_size(egui::vec2(ui.available_width(), table_h));
+            if state.raw_input.trim().is_empty()
+                && state.cached.class_rows.is_empty()
+                && state.last_diff.is_none()
+            {
+                crate::ui::instruments::standby(ui, table_h, 2);
+            }
             ScrollArea::both()
                 .id_salt("dscan_table_scroll")
                 .max_height(table_h)

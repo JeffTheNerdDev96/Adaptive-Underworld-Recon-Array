@@ -1155,6 +1155,7 @@ impl AuraApp {
                 });
 
                 let rect = ui.max_rect();
+                super::instruments::rail(ui, rect.bottom() + 5., -1.);
                 ui.painter().line_segment(
                     [
                         egui::pos2(rect.left() - 12.0, rect.bottom() + 5.0),
@@ -1175,6 +1176,7 @@ impl AuraApp {
             )
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
+                super::instruments::rail(ui, rect.top() - 7., 1.);
                 ui.painter().line_segment(
                     [
                         egui::pos2(rect.left() - 14.0, rect.top() - 7.0),

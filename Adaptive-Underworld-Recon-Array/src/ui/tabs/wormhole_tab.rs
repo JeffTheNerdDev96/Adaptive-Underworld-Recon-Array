@@ -835,7 +835,7 @@ fn draw_chain_canvas(ui: &mut egui::Ui, state: &mut WormholeTabState, eol_count:
 
         state.ensure_layout_cached();
         let painter = ui.painter_at(rect);
-        crate::ui::instruments::sky(ui, rect, true);
+        crate::ui::instruments::rift(ui, rect);
         painter.rect_stroke(
             rect,
             CornerRadius::same(6),

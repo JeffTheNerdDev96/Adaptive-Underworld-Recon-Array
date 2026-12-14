@@ -887,6 +887,7 @@ fn show_stream_feed_well(
     theme::well_frame().show(ui, |ui| {
         ui.set_min_size(egui::vec2(ui.available_width(), feed_h));
         if state.cached_msg_indices.is_empty() && xmpp.logs.is_empty() {
+crate::ui::instruments::standby(ui,feed_h,8);
             ui.label(
                 RichText::new(
                     "XMPP client ready. Enter alliance JID and password to establish TLS connection.",

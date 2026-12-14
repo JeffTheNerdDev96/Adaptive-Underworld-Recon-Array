@@ -3,18 +3,46 @@
 use super::theme::*;
 use egui::{Color32, FontId, Rect, Stroke, Ui, pos2, vec2};
 
+enum Scene {
+    Horizon,
+    Rift,
+}
 pub fn sky(ui: &Ui, rect: Rect, dim: bool) {
+    backdrop(
+        ui,
+        rect,
+        Scene::Horizon,
+        if dim {
+            Color32::from_rgb(54, 74, 108)
+        } else {
+            Color32::WHITE
+        },
+    );
+}
+pub fn rift(ui: &Ui, rect: Rect) {
+    backdrop(ui, rect, Scene::Rift, Color32::from_rgb(146, 146, 169));
+}
+fn backdrop(ui: &Ui, rect: Rect, scene: Scene, tint: Color32) {
     if !rect.is_positive() {
         return;
     }
-    let id = egui::Id::new("curse_horizon");
+    let (name, pixels) = match scene {
+        Scene::Horizon => (
+            "Curse",
+            include_bytes!(concat!(env!("OUT_DIR"), "/curse.rgb")),
+        ),
+        Scene::Rift => (
+            "Anokis",
+            include_bytes!(concat!(env!("OUT_DIR"), "/rift.rgb")),
+        ),
+    };
+    let id = egui::Id::new(("local_sky", name));
     let texture = ui
         .ctx()
         .data(|d| d.get_temp::<egui::TextureHandle>(id))
         .unwrap_or_else(|| {
-            let pixels = include_bytes!(concat!(env!("OUT_DIR"), "/curse.rgb"));
             let t = ui.ctx().load_texture(
-                "Curse",
+                name,
                 egui::ColorImage::from_rgb([1024, 512], pixels),
                 Default::default(),
             );
@@ -23,16 +51,7 @@ pub fn sky(ui: &Ui, rect: Rect, dim: bool) {
         });
     let aspect = rect.aspect_ratio() / 2.;
     let uv = Rect::from_center_size(pos2(0.5, 0.5), vec2(aspect.min(1.), (1. / aspect).min(1.)));
-    ui.painter_at(rect).image(
-        texture.id(),
-        rect,
-        uv,
-        if dim {
-            Color32::from_rgb(54, 74, 108)
-        } else {
-            Color32::WHITE
-        },
-    );
+    ui.painter_at(rect).image(texture.id(), rect, uv, tint);
 }
 
 fn emblem(p: &egui::Painter, c: egui::Pos2, index: usize, color: Color32) {
@@ -207,4 +226,104 @@ pub fn tabs<T: Copy + PartialEq>(ui: &mut Ui, items: [(T, &str); 10], current: &
             }
         }
     });
+}
+
+/// A segmented resource scale with the exact value still provided in the label.
+pub fn meter(ui: &mut Ui, frac: f32, over: bool) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 5.), egui::Sense::hover());
+    let p = ui.painter_at(rect);
+    let color = if over {
+        CARTEL_ALERT
+    } else if frac >= 0.9 {
+        HUD_AMBER
+    } else {
+        HUD_CYAN
+    };
+    p.rect_filled(rect, 0., INPUT_WELL);
+    let end = rect.left() + frac * rect.width();
+    p.rect_filled(
+        Rect::from_min_max(rect.min, pos2(end, rect.bottom())),
+        0.,
+        color,
+    );
+    for tick in 1..20 {
+        p.vline(
+            rect.left() + rect.width() * tick as f32 / 20.,
+            rect.y_range(),
+            Stroke::new(if tick % 5 == 0 { 3_f32 } else { 1_f32 }, BURNT_IRON_DARK),
+        );
+    }
+}
+
+/// Fine edge marks on the instrument housing, outside the text rows.
+pub fn rail(ui: &Ui, y: f32, direction: f32) {
+    let p = ui.painter();
+    for side in [-1., 1.] {
+        let pt = |x: f32, h: f32| pos2(ui.max_rect().center().x + x * side, y + h * direction);
+        let width = (ui.available_width() * 0.12).min(144.);
+        p.add(egui::Shape::line(
+            vec![pt(3., 3.), pt(width, 3.), pt(width + 5., 0.)],
+            Stroke::new(1_f32, CARTEL_VERMILION),
+        ));
+        for i in 0..5 {
+            let x = width + 11. + i as f32 * 6.;
+            p.line_segment(
+                [pt(x, 3.), pt(x + 3., 0.)],
+                Stroke::new(2_f32, if i < 2 { COPPER } else { CARTEL_CRIMSON }),
+            );
+        }
+    }
+}
+
+pub fn standby(ui: &Ui, height: f32, index: usize) {
+    let rect = Rect::from_min_size(
+        ui.available_rect_before_wrap().min,
+        vec2(ui.available_width(), height),
+    );
+    if height < 100. || rect.width() < 260. {
+        return;
+    }
+    backdrop(
+        ui,
+        rect,
+        if index == 1 {
+            Scene::Rift
+        } else {
+            Scene::Horizon
+        },
+        Color32::from_rgb(83, 97, 131),
+    );
+    let p = ui.painter_at(rect);
+    let radius = ((height - 50.) * 0.39).min(rect.width() * 0.18).min(110.);
+    let c = rect.center() + vec2(0., 16.);
+    let line = Stroke::new(1_f32, Color32::from_rgb(129, 87, 65));
+    for f in [0.38, 0.88, 1.] {
+        p.circle_stroke(c, f * radius, line);
+    }
+    for n in 0..72 {
+        let d = egui::Vec2::angled(n as f32 * std::f32::consts::TAU / 72.);
+        let major = n % 6 == 0;
+        p.line_segment(
+            [
+                c + d * (radius + 2.),
+                c + d * (radius + if major { 8. } else { 4. }),
+            ],
+            if major {
+                Stroke::new(1_f32, COPPER)
+            } else {
+                line
+            },
+        );
+    }
+    for sign in [-1., 1.] {
+        p.line_segment(
+            [
+                c + vec2(sign * (radius + 12.), 0.),
+                c + vec2(sign * rect.width() * 0.44, 0.),
+            ],
+            line,
+        );
+    }
+    p.circle_filled(c, 13., VOID_OBSIDIAN);
+    emblem(&p, c, index, COPPER);
 }

@@ -968,6 +968,7 @@ fn show_chat_messages_well(ui: &mut egui::Ui, state: &mut VoipTabState, voip: &V
     theme::well_frame().show(ui, |ui| {
         ui.set_min_size(egui::vec2(ui.available_width(), chat_h));
         if voip.text_messages.is_empty() && voip.logs.is_empty() {
+crate::ui::instruments::standby(ui,chat_h,9);
             ui.label(
                 RichText::new("VOIP ready (48 kHz Pure-Rust Opus). Enter alliance Mumble host and pilot name to connect.")
                     .color(theme::BONE_MUTED)
