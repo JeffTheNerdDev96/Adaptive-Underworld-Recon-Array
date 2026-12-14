@@ -33,7 +33,15 @@ macOS uses `pbpaste` and `osascript`, which are built in.
 3. Check **EVE Logs Directory**. On Windows it defaults to `Documents\EVE\logs`. On Linux it also checks Steam Proton, Flatpak Steam, and Lutris/Wine locations.
 4. Set **Intel TTL (minutes)** and **Alert Hops**, then click **Save Settings**.
 
-The top bar shows your current system, security status and region. The UTC clock appears when space allows. A red accent marks the selected tab. The footer shows the app version, author, GitHub link and **Report a bug**.
+### Reading the testing preview
+
+The top bar shows UTC, system, security status and region. On wider windows, **RADAR** and **COMBAT** each show **LIVE** in green or **OFF** with an amber ring. These indicators tell you whether the app is watching logs. A quiet feed can still be live.
+
+The selected tab is solid crimson. In smaller windows, look for **Fleets** for Composition and **Tools** for Utilities. At the narrowest widths only icons remain. Hover over a tab to see its full name.
+
+The horizon, rift and instrument rings are decorative. They require no internet connection. Use the watcher labels for monitoring status and the report rows for actual activity. See [Radar standby](docs/assets/standby.png), [Combat with an empty feed](docs/assets/combat-empty.png), [D-Scan before a paste](docs/assets/scan-empty.png) and [VOIP before messages arrive](docs/assets/voice-empty.png).
+
+ The footer shows the app version, author, GitHub link and **Report a bug**.
 
 Dim italic text is a hint. It disappears when you type. Long pastes scroll inside the editor so the controls below stay accessible.
 
@@ -353,7 +361,7 @@ If the ship has no room, a "Fitting Limit Reached" window explains why.
 
 **Output**
 
-- CPU, powergrid, and calibration use.
+- The CPU, powergrid and calibration meters show used and available capacity. Each segment represents 5% of capacity. Cyan means below 90%, amber means 90% through 100%, and red means over capacity. Read the numbers above each bar to see exactly how far over the limit you are.
 - The first row shows omni EHP, lowest EHP against a single damage type, DPS and tank in EHP/s.
 - Compare raw HP (lavender) and EHP (green) across shield, armor and hull. The four resistance colors identify damage types regardless of percentage. EM is cyan, thermal orange, kinetic gray and explosive red.
 - Below the fitted modules, the amber volley row shows damage contributions, the cyan tank row separates active and passive repairs, and the green drone row shows active drones, bandwidth and bay space.

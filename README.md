@@ -57,7 +57,11 @@ Details for each tab: [USER_GUIDE.md](USER_GUIDE.md).
 
 ## Screenshots
 
-Select a screenshot to open it at full size. These **Beta 2** captures use fictional reports, fleets, contacts and messages. No chat or voice server was connected. A normal installation starts with monitoring off, an empty Anokis chain and no fitted ship.
+The **testing branch** previews the Angel Cartel interface for Beta 2. The crimson tab shows which tool is open. In wider windows, **RADAR** and **COMBAT** show which log watchers are running, even when you switch tabs.
+
+The executable includes the Orbitron font, vector icons and both space backgrounds. The build generates the planetary horizon and Anokis rift locally. Viewing them requires no connection or asset downloads.
+
+Select a screenshot to open it at full size. These 18 preview captures use fictional reports, fleets, contacts and messages. No chat or voice server was connected. A normal installation starts with monitoring off, an empty Anokis chain and no fitted ship.
 
 <table>
 <tr>
@@ -87,6 +91,14 @@ Select a screenshot to open it at full size. These **Beta 2** captures use ficti
 <tr>
 <td align="center"><a href="docs/assets/fitting-eft.png"><img src="docs/assets/fitting-eft.png" width="440" alt="The full-width text editor with an example fit"><br><b>EFT editor</b></a><br>The full-width text editor with an example fit</td>
 <td align="center"><a href="docs/assets/fitting-breakdown.png"><img src="docs/assets/fitting-breakdown.png" width="440" alt="Volley, damage contributions, tank and drone capacity"><br><b>Fitting breakdown</b></a><br>Volley, damage contributions, tank and drone capacity</td>
+</tr>
+<tr>
+<td align="center"><a href="docs/assets/standby.png"><img src="docs/assets/standby.png" width="440" alt="Planetary horizon with both watchers off"><br><b>Radar standby</b></a><br>Planetary horizon with both watchers off</td>
+<td align="center"><a href="docs/assets/combat-empty.png"><img src="docs/assets/combat-empty.png" width="440" alt="Empty event feed below sample combat metrics"><br><b>Combat event feed</b></a><br>Empty event feed below sample combat metrics</td>
+</tr>
+<tr>
+<td align="center"><a href="docs/assets/scan-empty.png"><img src="docs/assets/scan-empty.png" width="440" alt="Directional scan display before pasting a scan"><br><b>D-Scan standby</b></a><br>Directional scan display before pasting a scan</td>
+<td align="center"><a href="docs/assets/voice-empty.png"><img src="docs/assets/voice-empty.png" width="440" alt="Empty message pane beside a sample channel list"><br><b>VOIP channel text</b></a><br>Empty message pane beside a sample channel list</td>
 </tr>
 </table>
 

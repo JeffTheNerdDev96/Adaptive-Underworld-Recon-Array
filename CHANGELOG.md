@@ -7,6 +7,21 @@ The Standard Edition is currently on **Beta 2** (`v1.0.0-beta-2`). The [Python e
 
 ## [v1.0.0-beta-2] — Current beta
 
+### 2026-12-14 (testing branch, unreleased)
+
+#### Changed
+
+- All ten tabs now have drawn icons and a crimson selection with an angled edge. Tab labels shorten as the window narrows. The top bar shows independent Radar and Combat watcher states when space allows.
+- Live Intel Radar highlights threat levels in their own column and adds range markings to the one-jump network. A planetary horizon fills the empty feed. Anokis has a separate rift backdrop behind the chain.
+- Combat, D-Scan, XMPP and VOIP show instrument graphics in empty panes. Reports and messages take their place as data arrives.
+- Fitting now uses segmented CPU, powergrid and calibration meters with amber and red capacity warnings. Combat adds a graph grid, Composition distinguishes the two fleets by color, and Utilities highlights the selected tool in crimson.
+- The build generates both space backgrounds locally. The app embeds them alongside the bundled font and draws icons directly in egui.
+- Refreshed the [screenshot gallery](README.md#screenshots) for all ten tools and added four standby and empty views.
+
+#### Fixed
+
+- Reserved space for the twin slash marks beside Fitting, XMPP and VOIP headings so they stay clear of the text at different scales.
+
 ### 2026-12-13
 
 A.U.R.A. has entered **Beta 2**. This phase focuses on reading intel, comparing fits and keeping controls accessible in smaller windows.
