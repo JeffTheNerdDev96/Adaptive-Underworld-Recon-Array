@@ -162,17 +162,22 @@ pub const COPPER: Color32 = Color32::from_rgb(232, 168, 113);
 
 /// Twin cuts mark the start of a new readout without adding a toolbar row.
 pub fn readout(ui: &mut egui::Ui, title: &str) {
-    let label = egui::Label::new(
-        RichText::new(format!("      {title}"))
-            .size(12.)
-            .color(COPPER)
-            .strong(),
-    )
-    .truncate();
-    let response = ui.add(label);
-    let p = ui.painter_at(response.rect);
+    // Reserve a fixed gutter so font metrics and truncation cannot move text over the cuts.
+    const GUTTER: i8 = 16;
+    let label = egui::Label::new(RichText::new(title).size(12.).color(COPPER).strong()).truncate();
+    let response = egui::Frame::NONE
+        .inner_margin(egui::Margin {
+            left: GUTTER,
+            ..Default::default()
+        })
+        .show(ui, |ui| ui.add(label))
+        .inner;
+    let mut marks = response.rect;
+    marks.max.x = marks.min.x;
+    marks.min.x -= f32::from(GUTTER);
+    let p = ui.painter_at(marks);
     for (dx, color) in [(1., CARTEL_CRIMSON), (6., CARTEL_VERMILION)] {
-        let start = response.rect.left_center() + egui::vec2(dx, 4.);
+        let start = marks.left_center() + egui::vec2(dx, 4.);
         p.line_segment(
             [start, start + egui::vec2(3., -8.)],
             Stroke::new(2_f32, color),
