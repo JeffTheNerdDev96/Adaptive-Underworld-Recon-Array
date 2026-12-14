@@ -370,7 +370,17 @@ pub fn bounded_editor(
     } else {
         rows
     };
-    let height = line * rows as f32 + 8.;
+    editor_at_height(ui, key, line * rows as f32 + 8., width, editor)
+}
+
+/// Fixed viewport shared by paired editors, with independent vertical scrolling.
+pub(crate) fn editor_at_height(
+    ui: &mut egui::Ui,
+    key: &str,
+    height: f32,
+    width: f32,
+    editor: egui::TextEdit<'_>,
+) -> egui::Response {
     ui.allocate_ui_with_layout(
         egui::vec2(width, height),
         egui::Layout::top_down(egui::Align::Min),

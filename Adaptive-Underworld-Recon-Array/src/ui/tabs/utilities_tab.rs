@@ -828,80 +828,92 @@ fn show_mining_ledger_table(ui: &mut egui::Ui, ledger: &MiningLedgerSummary) {
     });
 }
 
-/// Renders the Killmail Importer & EFT two-column sub-tab.
+/// Keep report metadata out of the two editors so long names cannot shift either pane.
 fn show_killmail(ui: &mut egui::Ui, state: &mut UtilitiesTabState, bus: &EventBus) {
+    let line = ui.text_style_height(&egui::TextStyle::Monospace);
+    let rows = ((ui.available_height() - 122.) / line)
+        .floor()
+        .clamp(3., 32.);
+    let height = rows * line + 8.;
     ui.columns(2, |cols| {
-        show_killmail_input_panel(&mut cols[0], state);
-        show_killmail_output_panel(&mut cols[1], state, bus);
-    });
-}
-
-/// Renders the left-hand killmail clipboard input box and Parse button.
-fn show_killmail_input_panel(ui: &mut egui::Ui, state: &mut UtilitiesTabState) {
-    theme::readout(ui, "Paste EVE Killmail or zKillboard Report");
-    let r = theme::bounded_editor(
-        ui,
-        "utilities_paste_2",
-        8,
-        ui.available_width(),
-        egui::TextEdit::multiline(&mut state.km_input).code_editor(),
-    );
-    if ui.add(theme::crimson_button("Parse Killmail")).clicked() {
-        state.km_dirty_since = None;
-        state.km_report = parse_killmail(&state.km_input);
-    } else if poll_debounced_edit(ui, r.changed(), &mut state.km_dirty_since) {
-        state.km_report = parse_killmail(&state.km_input);
-    }
-}
-
-/// Renders the right-hand parsed killmail summary, EFT export actions, and read-only EFT block.
-fn show_killmail_output_panel(ui: &mut egui::Ui, state: &UtilitiesTabState, bus: &EventBus) {
-    ui.horizontal_wrapped(|ui| {
-        let val_part = if state.km_report.total_value_isk.is_empty() {
-            String::new()
-        } else {
-            format!(" | Value: {}", state.km_report.total_value_isk)
-        };
-        let dmg_part = if state.km_report.total_damage.is_empty() {
-            String::new()
-        } else {
-            format!(" | Dmg: {}", state.km_report.total_damage)
-        };
-        ui.label(
-            RichText::new(format!(
-                "Victim: {} | Ship: {} | System: {}{}{}",
-                state.km_report.victim,
-                state.km_report.ship_hull,
-                state.km_report.system,
-                val_part,
-                dmg_part
-            ))
-            .color(theme::HUD_AMBER)
-            .strong()
-            .small(),
+        let left = &mut cols[0];
+        theme::readout(left, "KILLMAIL INPUT");
+        let r = theme::editor_at_height(
+            left,
+            "utilities_paste_2",
+            height,
+            left.available_width(),
+            egui::TextEdit::multiline(&mut state.km_input)
+                .code_editor()
+                .hint_text(theme::placeholder(
+                    "Paste an EVE killmail or zKillboard report here",
+                )),
         );
-        if !state.km_report.eft_export.is_empty() {
-            if ui.add(theme::slate_button("📋 Copy EFT")).clicked() {
-                ui.ctx().copy_text(state.km_report.eft_export.clone());
+        let parse = left
+            .horizontal(|ui| ui.add(theme::crimson_button("Parse Killmail")).clicked())
+            .inner;
+        if parse {
+            state.km_dirty_since = None;
+        }
+        if parse || poll_debounced_edit(left, r.changed(), &mut state.km_dirty_since) {
+            state.km_report = parse_killmail(&state.km_input);
+        }
+
+        let right = &mut cols[1];
+        theme::readout(right, "EFT PREVIEW");
+        let mut eft = state.km_report.eft_export.as_str();
+        theme::editor_at_height(
+            right,
+            "utilities_paste_3",
+            height,
+            right.available_width(),
+            egui::TextEdit::multiline(&mut eft)
+                .code_editor()
+                .background_color(theme::INPUT_WELL)
+                .hint_text(theme::placeholder("The exported fit will appear here")),
+        );
+        right.horizontal_wrapped(|ui| {
+            let ready = !eft.is_empty();
+            if ui
+                .add_enabled(ready, theme::slate_button("Copy EFT"))
+                .clicked()
+            {
+                ui.ctx().copy_text(eft.to_owned());
             }
             if ui
-                .add(theme::crimson_button("Open in Fitting ->"))
+                .add_enabled(ready, theme::crimson_button("Open in Fitting"))
                 .clicked()
             {
                 bus.publish(AppEvent::ImportEftToFitting {
-                    eft_text: state.km_report.eft_export.clone(),
+                    eft_text: eft.to_owned(),
                 });
             }
-        }
+        });
     });
-    let mut readonly_eft: &str = state.km_report.eft_export.as_str();
-    theme::bounded_editor(
-        ui,
-        "utilities_paste_3",
-        8,
-        ui.available_width(),
-        egui::TextEdit::multiline(&mut readonly_eft).code_editor(),
-    );
+    let report = &state.km_report;
+    let fields = [
+        ("Victim", &report.victim),
+        ("Ship", &report.ship_hull),
+        ("System", &report.system),
+        ("Value", &report.total_value_isk),
+        ("Damage", &report.total_damage),
+    ];
+    if fields.iter().any(|(_, v)| !v.is_empty()) {
+        theme::well_frame().show(ui, |ui| {
+            ui.columns(fields.len(), |cols| {
+                for (col, (name, value)) in cols.iter_mut().zip(fields) {
+                    col.label(RichText::new(name).small().color(theme::COPPER));
+                    let text = if value.is_empty() {
+                        "-"
+                    } else {
+                        value.as_str()
+                    };
+                    col.add(egui::Label::new(text).truncate())
+                        .on_hover_text(text);
+                }
+            });
+        });
+    }
 }
 
 /// Renders the Planetary Industry (PI) sub-tab.
@@ -1182,6 +1194,41 @@ mod tests {
         );
     }
 
+    #[test]
+    fn long_killmails_and_exports_stay_inside_the_panel() {
+        let ctx = egui::Context::default();
+        theme::apply_angel_cartel_theme(&ctx);
+        let bus = EventBus::new();
+        let mut state = UtilitiesTabState {
+            km_input: "Cargo item\n".repeat(150),
+            ..Default::default()
+        };
+        state.km_report.eft_export = "Module\n".repeat(150);
+        state.km_report.victim = "Long name ".repeat(80);
+        for size in [egui::vec2(640., 275.), egui::vec2(1280., 640.)] {
+            for _ in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            let used = ui
+                                .scope(|ui| show_killmail(ui, &mut state, &bus))
+                                .response
+                                .rect
+                                .size();
+                            assert!(
+                                used.x <= size.x + 1. && used.y <= size.y + 1.,
+                                "{size:?}: {used:?}"
+                            );
+                        });
+                });
+            }
+        }
+    }
     #[test]
     fn utilities_strip_stays_on_one_row() {
         let ctx = egui::Context::default();
