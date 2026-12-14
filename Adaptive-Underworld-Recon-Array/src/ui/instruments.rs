@@ -141,6 +141,26 @@ fn emblem(p: &egui::Painter, c: egui::Pos2, index: usize, color: Color32) {
             (-7., -6.),
         ]),
         // Cargo, refining, survey, killmail, planetary industry and price index.
+        10..=15 => utility_emblem(p, c, index, ink),
+        _ => {
+            for (x, h) in [(-6., 2.), (-3., 5.), (0., 8.), (3., 4.), (6., 2.)] {
+                path(&[(x, -h), (x, h)]);
+            }
+        }
+    }
+}
+
+fn utility_emblem(p: &egui::Painter, c: egui::Pos2, index: usize, ink: Stroke) {
+    let path = |pts: &[(f32, f32)]| {
+        p.add(egui::Shape::line(
+            pts.iter().map(|&(x, y)| c + vec2(x, y)).collect(),
+            ink,
+        ));
+    };
+    let ring = |r| {
+        p.circle_stroke(c, r, ink);
+    };
+    match index {
         10 => {
             path(&[
                 (0., -7.),
@@ -197,14 +217,9 @@ fn emblem(p: &egui::Painter, c: egui::Pos2, index: usize, color: Color32) {
                 (0., -6.),
             ]);
         }
-        15 => {
+        _ => {
             path(&[(-7., -6.), (-7., 6.), (7., 6.)]);
             path(&[(-5., 2.), (-1., -2.), (2., 0.), (7., -6.)]);
-        }
-        _ => {
-            for (x, h) in [(-6., 2.), (-3., 5.), (0., 8.), (3., 4.), (6., 2.)] {
-                path(&[(x, -h), (x, h)]);
-            }
         }
     }
 }

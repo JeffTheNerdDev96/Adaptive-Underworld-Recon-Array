@@ -1776,53 +1776,57 @@ fn hp_text(value: f64) -> String {
 const RAW_HP_COLOR: Color32 = Color32::from_rgb(0xCF, 0xAE, 0xFF);
 const EHP_COLOR: Color32 = theme::STATUS_ONLINE;
 
+fn show_defense_headline_row(ui: &mut egui::Ui, s: &FitStats) {
+    let metrics = [
+        (
+            "Omni EHP",
+            hp_text(s.total_ehp),
+            EHP_COLOR,
+            "Effective HP against an equal mix of all four damage types",
+        ),
+        (
+            "Lowest EHP",
+            hp_text(s.lowest_ehp),
+            theme::HUD_AMBER,
+            "Lowest effective HP against a single damage type",
+        ),
+        (
+            "DPS",
+            format!("{:.1}", s.total_dps),
+            theme::BONE_WHITE,
+            "Total damage per second",
+        ),
+        (
+            "Tank EHP/s",
+            format!("{:.1}", s.total_tank_ehps),
+            theme::HUD_CYAN,
+            "Active and passive tank combined",
+        ),
+    ];
+    ui.columns(4, |cols| {
+        for (col, (title, value, color, tip)) in cols.iter_mut().zip(metrics) {
+            col.label(RichText::new(title).color(theme::BONE_IVORY).size(12.))
+                .on_hover_text(tip);
+            let size = (col.available_width() / (value.len() as f32 * 0.61)).clamp(12., 19.);
+            col.add(
+                egui::Label::new(
+                    RichText::new(&value)
+                        .monospace()
+                        .strong()
+                        .size(size)
+                        .color(color),
+                )
+                .truncate(),
+            )
+            .on_hover_text(value);
+        }
+    });
+}
+
 fn show_defense_card(ui: &mut egui::Ui, s: &FitStats) {
     theme::card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        let metrics = [
-            (
-                "Omni EHP",
-                hp_text(s.total_ehp),
-                EHP_COLOR,
-                "Effective HP against an equal mix of all four damage types",
-            ),
-            (
-                "Lowest EHP",
-                hp_text(s.lowest_ehp),
-                theme::HUD_AMBER,
-                "Lowest effective HP against a single damage type",
-            ),
-            (
-                "DPS",
-                format!("{:.1}", s.total_dps),
-                theme::BONE_WHITE,
-                "Total damage per second",
-            ),
-            (
-                "Tank EHP/s",
-                format!("{:.1}", s.total_tank_ehps),
-                theme::HUD_CYAN,
-                "Active and passive tank combined",
-            ),
-        ];
-        ui.columns(4, |cols| {
-            for (col, (title, value, color, tip)) in cols.iter_mut().zip(metrics) {
-                col.label(RichText::new(title).color(theme::BONE_IVORY).size(12.))
-                    .on_hover_text(tip);
-                let size = (col.available_width() / (value.len() as f32 * 0.61)).clamp(12., 19.);
-                col.add(
-                    egui::Label::new(
-                        RichText::new(&value)
-                            .monospace()
-                            .strong()
-                            .size(size)
-                            .color(color),
-                    )
-                    .truncate(),
-                )
-                .on_hover_text(value);
-            }
-        });
+        show_defense_headline_row(ui, s);
         ui.separator();
         let width = ui.available_width();
         let wide = width >= 515.;

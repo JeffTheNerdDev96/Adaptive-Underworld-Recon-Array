@@ -909,29 +909,7 @@ fn feed(
         });
 }
 
-fn network(ui: &mut egui::Ui, state: &mut IntelTabState, intel: &IntelService, bus: &EventBus) {
-    ui.monospace("// CARTEL   /   LOCAL NETWORK");
-    let origin = if intel.pilot_location_known {
-        intel.pilot_system.as_str()
-    } else {
-        ""
-    };
-    if state.origin != origin {
-        state.origin = origin.to_owned();
-        state.selected.clone_from(&state.origin);
-        state.graph = eve_map().build_local_subgraph(origin, 1);
-    }
-    let size = egui::vec2(
-        ui.available_width(),
-        (ui.available_height() - 100.).max(80.),
-    );
-    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-    let p = ui.painter_at(rect);
-    crate::ui::instruments::sky(ui, rect, true);
-    let center = rect.center();
-    let radius = (rect.width() * 0.5 - 48.)
-        .min(rect.height() * 0.5 - 24.)
-        .max(12.);
+fn draw_network_dial(p: &egui::Painter, center: egui::Pos2, radius: f32) {
     if radius > 48. {
         for tick in 0..120 {
             let dir = egui::Vec2::angled(std::f32::consts::TAU * tick as f32 / 120.);
@@ -957,6 +935,60 @@ fn network(ui: &mut egui::Ui, state: &mut IntelTabState, intel: &IntelService, b
             Stroke::new(1.0_f32, theme::BURNT_IRON_BORDER),
         );
     }
+}
+
+fn show_network_selection_footer(ui: &mut egui::Ui, state: &IntelTabState, bus: &EventBus) {
+    ui.small("DOMINATIONS  //  CURSE RELAY  ·  1 jump");
+    if !state.selected.is_empty() {
+        ui.horizontal(|ui| {
+            ui.strong(&state.selected);
+            if ui.small_button("Open Map").clicked() {
+                bus.publish(AppEvent::FocusSystemOnMap {
+                    system_name: state.selected.clone(),
+                });
+            }
+        });
+        if let Some(c) = state
+            .cached_cards
+            .iter()
+            .find(|c| c.system_name.eq_ignore_ascii_case(&state.selected))
+        {
+            ui.colored_label(
+                c.badge_col,
+                format!("{} · {} · {}", c.level, c.time_badge, c.channel),
+            );
+            ui.add(egui::Label::new(&c.message_line).truncate())
+                .on_hover_text(&c.message_line);
+        } else {
+            ui.small("No matching intel");
+        }
+    }
+}
+
+fn network(ui: &mut egui::Ui, state: &mut IntelTabState, intel: &IntelService, bus: &EventBus) {
+    ui.monospace("// CARTEL   /   LOCAL NETWORK");
+    let origin = if intel.pilot_location_known {
+        intel.pilot_system.as_str()
+    } else {
+        ""
+    };
+    if state.origin != origin {
+        state.origin = origin.to_owned();
+        state.selected.clone_from(&state.origin);
+        state.graph = eve_map().build_local_subgraph(origin, 1);
+    }
+    let size = egui::vec2(
+        ui.available_width(),
+        (ui.available_height() - 100.).max(80.),
+    );
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let p = ui.painter_at(rect);
+    crate::ui::instruments::sky(ui, rect, true);
+    let center = rect.center();
+    let radius = (rect.width() * 0.5 - 48.)
+        .min(rect.height() * 0.5 - 24.)
+        .max(12.);
+    draw_network_dial(&p, center, radius);
     if let Some(graph) = &state.graph {
         let count = graph.nodes.len().saturating_sub(1).max(1);
         let mut index = 0;
@@ -1009,31 +1041,7 @@ fn network(ui: &mut egui::Ui, state: &mut IntelTabState, intel: &IntelService, b
             theme::BONE_IVORY,
         );
     }
-    ui.small("DOMINATIONS  //  CURSE RELAY  ·  1 jump");
-    if !state.selected.is_empty() {
-        ui.horizontal(|ui| {
-            ui.strong(&state.selected);
-            if ui.small_button("Open Map").clicked() {
-                bus.publish(AppEvent::FocusSystemOnMap {
-                    system_name: state.selected.clone(),
-                });
-            }
-        });
-        if let Some(c) = state
-            .cached_cards
-            .iter()
-            .find(|c| c.system_name.eq_ignore_ascii_case(&state.selected))
-        {
-            ui.colored_label(
-                c.badge_col,
-                format!("{} · {} · {}", c.level, c.time_badge, c.channel),
-            );
-            ui.add(egui::Label::new(&c.message_line).truncate())
-                .on_hover_text(&c.message_line);
-        } else {
-            ui.small("No matching intel");
-        }
-    }
+    show_network_selection_footer(ui, state, bus);
 }
 
 fn draw_intel_feed_well(
@@ -1153,7 +1161,7 @@ mod relay_tests {
             }
             let rect = ctx
                 .memory(|m| m.area_rect(egui::Id::new("Radar Options")))
-                .unwrap();
+                .expect("Radar Options area rect should be recorded");
             assert!(
                 screen.contains_rect(rect),
                 "Options {rect:?} outside {screen:?}"
@@ -1200,7 +1208,7 @@ mod relay_tests {
                     "Manual",
                     "Jita",
                 )
-                .unwrap();
+                .expect("sample intel line should parse");
                 intel.ingest_report(rep);
             } else {
                 assert_eq!(state.cached_cards.len(), 1);

@@ -404,6 +404,13 @@ pub(crate) fn editor_at_height(
     .inner
 }
 
+/// Dim only empty-field hints. Actual input retains the normal foreground.
+pub fn placeholder(text: &str) -> RichText {
+    RichText::new(text)
+        .italics()
+        .color(BONE_IVORY.gamma_multiply(0.68))
+}
+
 #[cfg(test)]
 mod compact_layout_tests {
     use super::*;
@@ -507,11 +514,4 @@ mod compact_layout_tests {
             }
         }
     }
-}
-
-/// Dim only empty-field hints. Actual input retains the normal foreground.
-pub fn placeholder(text: &str) -> RichText {
-    RichText::new(text)
-        .italics()
-        .color(BONE_IVORY.gamma_multiply(0.68))
 }

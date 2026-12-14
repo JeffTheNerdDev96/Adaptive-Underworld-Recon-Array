@@ -1327,10 +1327,11 @@ mod tests {
         assert!(tab.chain.nodes[0].parent_id.is_none());
         tab.track_local("Jita");
         assert_eq!(tab.chain.nodes[1].parent_id, Some(tab.chain.nodes[0].id));
-        let json = serde_json::to_string(&tab.chain).unwrap();
+        let json = serde_json::to_string(&tab.chain).expect("wormhole chain should serialize");
         tab.replace_chain(WormholeChain::default());
         assert!(tab.home_sys_input.is_empty() && tab.chain.nodes.is_empty());
-        let mut saved: WormholeChain = serde_json::from_str(&json).unwrap();
+        let mut saved: WormholeChain =
+            serde_json::from_str(&json).expect("wormhole chain should deserialize");
         saved.sanitize_after_load();
         tab.replace_chain(saved);
         assert_eq!(tab.home_sys_input, "J105382");

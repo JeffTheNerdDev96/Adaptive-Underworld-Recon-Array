@@ -1119,11 +1119,18 @@ mod route_tests {
             &IntelService::default(),
             &mut AppConfig::default(),
         );
-        let route = state.route_result.as_ref().unwrap();
+        let route = state
+            .route_result
+            .as_ref()
+            .expect("Jita to Urlen route should be plotted");
         assert_eq!(route.hops, ["Jita", "Perimeter", "Urlen"]);
         assert_eq!(route.hops.len(), state.route_hop_secs.len());
         for (name, sec) in route.hops.iter().zip(&state.route_hop_secs) {
-            let expected = eve_map().lookup_system_view(name).unwrap().1.security;
+            let expected = eve_map()
+                .lookup_system_view(name)
+                .expect("route hop system should exist in SDE map")
+                .1
+                .security;
             assert!(expected >= 0.85);
             assert_eq!(*sec, Some(expected));
         }
