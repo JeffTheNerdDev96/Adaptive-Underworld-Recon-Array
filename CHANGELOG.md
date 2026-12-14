@@ -11,6 +11,8 @@ The Standard Edition is currently on **Beta 2** (`v1.0.0-beta-2`). The [Python e
 
 #### Changed
 
+- Adopted a Khizriel-inspired palette of umber panels, copper edges and softer sand text across the main window, menus and dialogs. Settings groups related controls and keeps **Save Settings** visible while scrolling.
+- The six Utilities subtabs now share the main navigation styling, with their own icons, compact labels and copper selection. Tall windows show seven cargo rows.
 - All ten tabs now have drawn icons and a crimson selection with an angled edge. Tab labels shorten as the window narrows. The top bar shows independent Radar and Combat watcher states when space allows.
 - Live Intel Radar highlights threat levels in their own column and adds range markings to the one-jump network. A planetary horizon fills the empty feed. Anokis has a separate rift backdrop behind the chain.
 - Combat, D-Scan, XMPP and VOIP show instrument graphics in empty panes. Reports and messages take their place as data arrives.
@@ -21,7 +23,7 @@ The Standard Edition is currently on **Beta 2** (`v1.0.0-beta-2`). The [Python e
 #### Fixed
 
 - Corrected the Map gallery route by plotting it through the normal planner. Missing security ratings now display as `?` instead of `0.0`.
-- Removed the rift behind the empty Combat feed, dimmed the VOIP standby display and changed selected Radar rows to blue-gray so threat colors stand out.
+- Removed the rift behind the empty Combat feed, dimmed the VOIP standby display and changed selected Radar rows to muted olive-brown so threat colors stand out.
 - Both Composition inputs now show six full lines in tall windows. Longer lists still scroll inside each field.
 - Reserved space for the twin slash marks beside Fitting, XMPP and VOIP headings so they stay clear of the text at different scales.
 

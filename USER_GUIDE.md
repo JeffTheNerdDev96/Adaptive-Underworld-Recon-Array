@@ -51,7 +51,7 @@ Log monitoring is off when the app starts. Turn it on in the Live Intel Radar ta
 
 ## Settings
 
-Open **Settings** in the top bar. Click **Save Settings** to save your changes.
+Open **Settings** in the top bar. The [Settings window](docs/assets/settings.png) groups controls under **Logs & Channels**, **Alerts & Filters**, and **Display & Push to Talk**. Scroll through the groups and click **Save Settings** at the bottom.
 
 | Setting | Default | Range / Options | Purpose |
 | :--- | :--- | :--- | :--- |
@@ -312,7 +312,7 @@ Anokis tracks a wormhole chain: systems, links, mass, lifetime, statics, weather
 
 [Utilities screenshot](docs/assets/utilities-tool.png)
 
-Choose a sub-tab at the top.
+The copper outline marks the active tool below the crimson Utilities tab. Smaller windows use **Cargo**, **Refining**, **Mining**, **Killmail**, **PI** and **Prices**. Hover over an icon for the full name.
 
 | Sub-tab | How to use it |
 | :--- | :--- |

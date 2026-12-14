@@ -140,6 +140,67 @@ fn emblem(p: &egui::Painter, c: egui::Pos2, index: usize, color: Color32) {
             (-7., 4.),
             (-7., -6.),
         ]),
+        // Cargo, refining, survey, killmail, planetary industry and price index.
+        10 => {
+            path(&[
+                (0., -7.),
+                (7., -4.),
+                (7., 4.),
+                (0., 7.),
+                (-7., 4.),
+                (-7., -4.),
+                (0., -7.),
+            ]);
+            path(&[(-7., -4.), (0., 0.), (7., -4.)]);
+            path(&[(0., 0.), (0., 7.)]);
+        }
+        11 => {
+            path(&[
+                (-7., -6.),
+                (7., -6.),
+                (2., 1.),
+                (2., 6.),
+                (-2., 6.),
+                (-2., 1.),
+                (-7., -6.),
+            ]);
+            path(&[(-4., -2.), (4., -2.)]);
+        }
+        12 => {
+            ring(5.);
+            for d in [vec2(1., 0.), vec2(0., 1.), vec2(-1., 0.), vec2(0., -1.)] {
+                p.line_segment([c + d * 3., c + d * 8.], ink);
+            }
+        }
+        13 => {
+            path(&[
+                (-5., -7.),
+                (2., -7.),
+                (6., -3.),
+                (6., 7.),
+                (-5., 7.),
+                (-5., -7.),
+            ]);
+            path(&[(-2., -1.), (3., -1.)]);
+            path(&[(-2., 3.), (3., 3.)]);
+        }
+        14 => {
+            ring(6.);
+            path(&[(-6., 0.), (6., 0.)]);
+            path(&[
+                (0., -6.),
+                (2., -2.),
+                (2., 2.),
+                (0., 6.),
+                (-2., 2.),
+                (-2., -2.),
+                (0., -6.),
+            ]);
+        }
+        15 => {
+            path(&[(-7., -6.), (-7., 6.), (7., 6.)]);
+            path(&[(-5., 2.), (-1., -2.), (2., 0.), (7., -6.)]);
+        }
         _ => {
             for (x, h) in [(-6., 2.), (-3., 5.), (0., 8.), (3., 4.), (6., 2.)] {
                 path(&[(x, -h), (x, h)]);
@@ -152,14 +213,27 @@ pub fn tabs<T: Copy + PartialEq>(ui: &mut Ui, items: [(T, &str); 10], current: &
     let short = [
         "Radar", "Combat", "D-Scan", "Fleets", "Map", "Anokis", "Tools", "Fitting", "XMPP", "VOIP",
     ];
+    tab_row(ui, items, current, short, false);
+}
+pub(crate) fn tab_row<T: Copy + PartialEq, const N: usize>(
+    ui: &mut Ui,
+    items: [(T, &str); N],
+    current: &mut T,
+    short: [&str; N],
+    secondary: bool,
+) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.;
-        let available = ui.available_width() - 18.;
-        let compact = available < 1000.;
-        let icons_only = available < 480.;
-        let icons = available > 770. || icons_only;
-        let font = FontId::proportional(if available < 670. { 12. } else { 14. });
-        let labels = std::array::from_fn::<_, 10, _>(|i| {
+        let available = ui.available_width() - 2. * (N - 1) as f32;
+        let compact = available < if secondary { 1100. } else { 1000. };
+        let icons_only = available < if secondary { 360. } else { 480. };
+        let icons = available > if secondary { 550. } else { 770. } || icons_only;
+        let font = FontId::proportional(if secondary || available < 670. {
+            12.
+        } else {
+            14.
+        });
+        let labels = std::array::from_fn::<_, N, _>(|i| {
             ui.painter().layout_no_wrap(
                 if icons_only {
                     ""
@@ -173,18 +247,23 @@ pub fn tabs<T: Copy + PartialEq>(ui: &mut Ui, items: [(T, &str); 10], current: &
                 Color32::WHITE,
             )
         });
-        let padding = (available - labels.iter().map(|g| g.size().x).sum::<f32>()) / 10.;
+        let padding = (available - labels.iter().map(|g| g.size().x).sum::<f32>()) / N as f32;
         for (i, (tab, title)) in items.into_iter().enumerate() {
             let label = &labels[i];
+            let icon = if secondary { 10 + i } else { i };
             let selected = *current == tab;
-            let (r, response) =
-                ui.allocate_exact_size(vec2(label.size().x + padding, 34.), egui::Sense::click());
+            let (r, response) = ui.allocate_exact_size(
+                vec2(label.size().x + padding, if secondary { 28. } else { 34. }),
+                egui::Sense::click(),
+            );
             response.widget_info(|| {
                 egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, title)
             });
             let focus = response.hovered() || response.has_focus();
-            let (fill, border, text) = if selected {
-                (CARTEL_CRIMSON, CARTEL_VERMILION, Color32::WHITE)
+            let (fill, border, text) = if secondary && selected {
+                (BURNT_IRON_LIGHT, COPPER, BONE_WHITE)
+            } else if selected {
+                (CARTEL_CRIMSON, CARTEL_VERMILION, BONE_WHITE)
             } else if focus {
                 (VOID_ELEVATED, HUD_AMBER, BONE_WHITE)
             } else {
@@ -205,17 +284,17 @@ pub fn tabs<T: Copy + PartialEq>(ui: &mut Ui, items: [(T, &str); 10], current: &
             if selected {
                 p.line_segment(
                     [r.min + vec2(1., 1.), r.right_top() + vec2(-8., 1.)],
-                    Stroke::new(2_f32, Color32::from_rgb(255, 146, 87)),
+                    Stroke::new(2_f32, COPPER),
                 );
             }
             let mut origin = r.center() - label.size() / 2.;
             if icons_only {
-                emblem(p, r.center(), i, text);
+                emblem(p, r.center(), icon, text);
             } else if icons && padding >= 30. {
                 emblem(
                     p,
                     pos2(origin.x - 5., r.center().y),
-                    i,
+                    icon,
                     if selected || focus { text } else { COPPER },
                 );
                 origin.x += 11.;

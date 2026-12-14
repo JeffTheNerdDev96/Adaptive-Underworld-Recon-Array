@@ -1375,22 +1375,29 @@ impl AuraApp {
         }
         let mut open = true;
         let mut close_after_save = false;
-        egui::Window::new("A.U.R.A. Settings")
+        theme::dialog(ctx, "A.U.R.A. Settings")
             .open(&mut open)
             .resizable(false)
+            .default_width(540.)
+            .default_pos(ctx.screen_rect().center() - egui::vec2(270., 205.))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt("aura_settings_modal_scroll")
-                    .max_height(520.0)
+                    .max_height((ctx.screen_rect().height() - 115.).clamp(100., 520.))
                     .show(ui, |ui| {
-                        self.show_settings_intel_rows(ui, ctx);
+                        theme::card_frame().show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            theme::readout(ui, "LOGS & CHANNELS");
+                            self.show_settings_intel_rows(ui, ctx);
+                        });
                         self.show_settings_alert_and_display_rows(ui, ctx);
-                        ui.add_space(6.0);
-                        if ui.add(theme::crimson_button("Save Settings")).clicked() {
-                            let _ = self.config.save();
-                            close_after_save = true;
-                        }
                     });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(theme::crimson_button("Save Settings")).clicked() {
+                        let _ = self.config.save();
+                        close_after_save = true;
+                    }
+                });
             });
         if !open || close_after_save {
             self.intel.ttl_minutes = self.config.intel_ttl_minutes;
@@ -1401,7 +1408,7 @@ impl AuraApp {
 
     /// Renders the EVE logs directory, TTL/hops/multibox, channel filter, and keyword settings rows.
     fn show_settings_intel_rows(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("EVE Logs Directory:");
             ui.add(egui::TextEdit::singleline(&mut self.config.eve_logs_dir).desired_width(280.0));
             let picking = self.settings_folder_rx.is_some();
@@ -1420,7 +1427,7 @@ impl AuraApp {
                 });
             }
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Intel TTL (minutes):");
             ui.add(egui::DragValue::new(&mut self.config.intel_ttl_minutes).range(1..=120));
             ui.label("Alert Hops:");
@@ -1428,7 +1435,7 @@ impl AuraApp {
             ui.label("Multibox Clients:");
             ui.add(egui::DragValue::new(&mut self.config.max_multibox_clients).range(1..=32));
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Channel Filter:");
             egui::ComboBox::from_id_salt("settings_ch_filter")
                 .selected_text(self.config.channel_filter_mode.label())
@@ -1438,13 +1445,15 @@ impl AuraApp {
                         ui.selectable_value(&mut self.config.channel_filter_mode, m, m.label());
                     }
                 });
+        });
+        ui.horizontal(|ui| {
             ui.label("Character:");
             ui.add(
                 egui::TextEdit::singleline(&mut self.config.monitored_character)
-                    .desired_width(110.0),
+                    .desired_width(230.0),
             );
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Custom Keywords:");
             ui.add(
                 egui::TextEdit::singleline(&mut self.config.custom_intel_channels)
@@ -1455,65 +1464,77 @@ impl AuraApp {
 
     /// Renders alert thresholds, notification toggles, UI scaling, chime volume, and VoIP PTT key rows.
     fn show_settings_alert_and_display_rows(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.horizontal(|ui| {
-            ui.label("Alert Min Level:");
-            egui::ComboBox::from_id_salt("settings_alert_min")
-                .selected_text(&self.config.alert_min_level)
-                .width(100.0)
-                .show_ui(ui, |ui| {
-                    for lvl in ["LOW", "ELEVATED", "HIGH", "CRITICAL"] {
-                        ui.selectable_value(&mut self.config.alert_min_level, lvl.to_string(), lvl);
-                    }
-                });
-            ui.label("Debounce (s):");
-            ui.add(egui::DragValue::new(&mut self.config.alert_debounce_sec).range(0..=120));
-            ui.checkbox(&mut self.config.feed_in_range_only, "In-Range Only");
-            ui.checkbox(&mut self.config.feed_hide_system_clears, "Hide CLR");
-        });
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut self.config.alert_sound_enabled, "Audio Alert Chimes");
-            ui.checkbox(
-                &mut self.config.desktop_alerts_enabled,
-                "Desktop Notifications",
-            );
-        });
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut self.config.auto_ui_scale, "Auto-Scale to Window")
-                .on_hover_text(
-                    "Automatically scale the UI proportionally to the window dimensions",
+        theme::card_frame().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            theme::readout(ui, "ALERTS & FILTERS");
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Alert Min Level:");
+                egui::ComboBox::from_id_salt("settings_alert_min")
+                    .selected_text(&self.config.alert_min_level)
+                    .width(100.0)
+                    .show_ui(ui, |ui| {
+                        for lvl in ["LOW", "ELEVATED", "HIGH", "CRITICAL"] {
+                            ui.selectable_value(
+                                &mut self.config.alert_min_level,
+                                lvl.to_string(),
+                                lvl,
+                            );
+                        }
+                    });
+                ui.label("Debounce (s):");
+                ui.add(egui::DragValue::new(&mut self.config.alert_debounce_sec).range(0..=120));
+                ui.checkbox(&mut self.config.feed_in_range_only, "In-Range Only");
+                ui.checkbox(&mut self.config.feed_hide_system_clears, "Hide CLR");
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut self.config.alert_sound_enabled, "Audio Alert Chimes");
+                ui.checkbox(
+                    &mut self.config.desktop_alerts_enabled,
+                    "Desktop Notifications",
                 );
-            ui.label("UI Scale:");
-            ui.add(
-                egui::Slider::new(&mut self.config.ui_scale, 0.75..=1.75)
-                    .step_by(0.05)
-                    .suffix("x"),
-            );
-            ui.label(
-                RichText::new(format!("({:.0}%)", ctx.zoom_factor() * 100.0))
-                    .color(theme::BONE_MUTED)
-                    .small(),
-            );
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Alert Volume:");
+                ui.add(egui::Slider::new(&mut self.config.alert_volume_pct, 0..=100).suffix("%"));
+                if ui.add(theme::slate_button("Test Chime")).clicked() {
+                    crate::core::alerts::play_alert_tone(
+                        AlertTone::IntelWarning,
+                        self.config.alert_volume_pct,
+                    );
+                }
+            });
         });
-        ui.horizontal(|ui| {
-            ui.label("Alert Volume:");
-            ui.add(egui::Slider::new(&mut self.config.alert_volume_pct, 0..=100).suffix("%"));
-            if ui.add(theme::slate_button("Test Chime")).clicked() {
-                crate::core::alerts::play_alert_tone(
-                    AlertTone::IntelWarning,
-                    self.config.alert_volume_pct,
+        theme::card_frame().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            theme::readout(ui, "DISPLAY & PUSH TO TALK");
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut self.config.auto_ui_scale, "Auto-Scale to Window")
+                    .on_hover_text(
+                        "Automatically scale the UI proportionally to the window dimensions",
+                    );
+                ui.label("UI Scale:");
+                ui.add(
+                    egui::Slider::new(&mut self.config.ui_scale, 0.75..=1.75)
+                        .step_by(0.05)
+                        .suffix("x"),
                 );
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label("Global VOIP PTT Key:");
-            egui::ComboBox::from_id_salt("settings_ptt_key")
-                .selected_text(&self.config.voip_ptt_key)
-                .width(160.0)
-                .show_ui(ui, |ui| {
-                    for &k in PTT_KEY_OPTIONS {
-                        ui.selectable_value(&mut self.config.voip_ptt_key, k.to_string(), k);
-                    }
-                });
+                ui.label(
+                    RichText::new(format!("({:.0}%)", ctx.zoom_factor() * 100.0))
+                        .color(theme::BONE_MUTED)
+                        .small(),
+                );
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Global VOIP PTT Key:");
+                egui::ComboBox::from_id_salt("settings_ptt_key")
+                    .selected_text(&self.config.voip_ptt_key)
+                    .width(160.0)
+                    .show_ui(ui, |ui| {
+                        for &k in PTT_KEY_OPTIONS {
+                            ui.selectable_value(&mut self.config.voip_ptt_key, k.to_string(), k);
+                        }
+                    });
+            });
         });
     }
 
@@ -1523,7 +1544,7 @@ impl AuraApp {
             return;
         }
         let mut open = true;
-        egui::Window::new("About & Credits — A.U.R.A.")
+        theme::dialog(ctx,"About & Credits — A.U.R.A.")
             .open(&mut open)
             .resizable(true)
             .default_size([520.0, 420.0])
@@ -1544,19 +1565,19 @@ impl AuraApp {
                     ui.separator();
                     ui.label("Adaptive Underworld Recon Array is an unofficial, offline-first EVE Online tactical companion built in 100% Pure Rust with zero ESI calls, zero cloud telemetry, and zero AI/LLM dependencies.");
                     ui.add_space(8.0);
-                    ui.label(RichText::new("Community Inspirations & Data Sources").color(theme::HUD_AMBER).strong());
+                    theme::readout(ui,"Community Inspirations & Data Sources");
                     ui.label("• Tactical & Fitting Inspiration: RIFT, PYFA, dscan.info, Tripwire, Pathfinder, Wanderer");
                     ui.label("• Map & Static Data Export (SDE): CCP Games SDE & Fuzzwork Enterprises");
                     ui.label("• Communications Specifications: XMPP Standards Foundation (RFC 6120/6121, XEP-0045/0048/0199/0280) & The Mumble Project (Protobuf + Opus)");
                     ui.label("• Typography: Orbitron Display Font (SIL Open Font License 1.1)");
                     ui.add_space(8.0);
-                    ui.label(RichText::new("Rust Ecosystem Crates").color(theme::HUD_AMBER).strong());
+                    theme::readout(ui,"Rust Ecosystem Crates");
                     ui.label("• GUI & Rendering: eframe / egui / rfd");
                     ui.label("• Serialization & Data: pure-Rust binary SDE / serde / serde_json / regex / chrono / directories");
                     ui.label("• Concurrency & Networking: crossbeam-channel / native-tls / zeroize");
                     ui.label("• Audio & Voice: cpal / rusty-opus (pure-Rust Opus VoIP codec)");
                     ui.add_space(8.0);
-                    ui.label(RichText::new("Legal & Trademark Notice").color(theme::HUD_AMBER).strong());
+                    theme::readout(ui,"Legal & Trademark Notice");
                     ui.label("EVE Online, the EVE logo, and all associated logos, designs, artwork, and game mechanics are intellectual property of Fenris Creations / CCP Games. A.U.R.A. is an unofficial, fan-made open-source tool with zero affiliation or endorsement.");
                 });
             });

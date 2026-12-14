@@ -588,7 +588,7 @@ fn show_radar_options_modal(
         (bounds.x - 48.).clamp(300., 540.),
         (bounds.y - 92.).clamp(180., 465.),
     );
-    egui::Window::new("Radar Options")
+    theme::dialog(ctx, "Radar Options")
         .open(&mut open)
         .resizable(true)
         .default_size(limit.min(egui::vec2(480., 420.)))
@@ -740,7 +740,7 @@ fn row(ui: &mut egui::Ui, card: Option<&CachedIntelCard>, selected: &mut String,
         fill = if response.hovered() {
             theme::VOID_ELEVATED
         } else if *selected == c.system_name {
-            egui::Color32::from_rgb(27, 38, 51)
+            egui::Color32::from_rgb(46, 43, 31)
         } else {
             theme::VOID_GRAY
         };

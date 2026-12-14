@@ -1043,7 +1043,7 @@ fn show_teamspeak_dialog(ctx: &egui::Context, state: &mut VoipTabState) {
         return;
     }
     let mut open = true;
-    egui::Window::new("Open in TeamSpeak")
+    theme::dialog(ctx, "Open in TeamSpeak")
         .open(&mut open)
         .collapsible(false)
         .resizable(false)

@@ -13,52 +13,52 @@ use egui::{
 };
 use std::sync::{Arc, OnceLock};
 
-// --- Angel Cartel tactical design tokens ---
+// --- Khizriel night palette: dark umber plating, sand lettering and copper trim ---
 
 /// Deepest obsidian background used for main content panels.
-pub const VOID_OBSIDIAN: Color32 = Color32::from_rgb(0x08, 0x0a, 0x10);
-/// Dark slate gray used for top/bottom chrome and window backgrounds.
-pub const VOID_GRAY: Color32 = Color32::from_rgb(0x12, 0x14, 0x1c);
+pub const VOID_OBSIDIAN: Color32 = Color32::from_rgb(0x0d, 0x0a, 0x08);
+/// Dark bronze used for top/bottom chrome and window backgrounds.
+pub const VOID_GRAY: Color32 = Color32::from_rgb(0x1a, 0x15, 0x11);
 /// Panel fill for inactive controls and secondary surfaces.
-pub const VOID_PANEL: Color32 = Color32::from_rgb(0x23, 0x28, 0x32);
+pub const VOID_PANEL: Color32 = Color32::from_rgb(0x33, 0x29, 0x1f);
 /// Elevated surface fill for hovered interactive controls.
-pub const VOID_ELEVATED: Color32 = Color32::from_rgb(0x38, 0x39, 0x47);
+pub const VOID_ELEVATED: Color32 = Color32::from_rgb(0x48, 0x39, 0x2a);
 /// Subtle graphite border for unselected tabs and dividers.
-pub const GRAPHITE: Color32 = Color32::from_rgb(0x30, 0x31, 0x3c);
+pub const GRAPHITE: Color32 = Color32::from_rgb(0x40, 0x34, 0x28);
 /// Lighter graphite border for inactive buttons and window frames.
-pub const GRAPHITE_LIGHT: Color32 = Color32::from_rgb(0x52, 0x53, 0x61);
+pub const GRAPHITE_LIGHT: Color32 = Color32::from_rgb(0x64, 0x51, 0x3d);
 
 /// Deep blackened metal background for data tables and wells.
-pub const BLACKENED_METAL: Color32 = Color32::from_rgb(0x0b, 0x0e, 0x15);
+pub const BLACKENED_METAL: Color32 = Color32::from_rgb(0x11, 0x0e, 0x0b);
 /// Warm burnt-iron surface used for active tab panes and header pills.
-pub const BURNT_IRON: Color32 = Color32::from_rgb(0x18, 0x18, 0x1f);
+pub const BURNT_IRON: Color32 = Color32::from_rgb(0x21, 0x1a, 0x14);
 /// Dark burnt-iron fill for framed cards and non-interactive containers.
-pub const BURNT_IRON_DARK: Color32 = Color32::from_rgb(0x1c, 0x1d, 0x25);
+pub const BURNT_IRON_DARK: Color32 = Color32::from_rgb(0x27, 0x1f, 0x18);
 /// Highlighted burnt-iron fill for selected sub-tabs.
-pub const BURNT_IRON_LIGHT: Color32 = Color32::from_rgb(0x43, 0x2c, 0x28);
+pub const BURNT_IRON_LIGHT: Color32 = Color32::from_rgb(0x42, 0x2e, 0x21);
 /// Warm metallic border stroke for cards, wells, and panes.
-pub const BURNT_IRON_BORDER: Color32 = Color32::from_rgb(0x49, 0x40, 0x45);
+pub const BURNT_IRON_BORDER: Color32 = Color32::from_rgb(0x51, 0x41, 0x31);
 /// Recessed dark well background for text inputs.
-pub const INPUT_WELL: Color32 = Color32::from_rgb(0x0d, 0x10, 0x19);
+pub const INPUT_WELL: Color32 = Color32::from_rgb(0x15, 0x10, 0x0d);
 
 /// Primary Angel Cartel crimson fill for active/primary action buttons.
-pub const CARTEL_CRIMSON: Color32 = Color32::from_rgb(0xa4, 0x2b, 0x20);
+pub const CARTEL_CRIMSON: Color32 = Color32::from_rgb(0x86, 0x29, 0x1c);
 /// Bright vermilion accent for active tab bars, headers, and hover strokes.
-pub const CARTEL_VERMILION: Color32 = Color32::from_rgb(0xff, 0x68, 0x4f);
+pub const CARTEL_VERMILION: Color32 = Color32::from_rgb(0xe4, 0x77, 0x51);
 /// High-visibility red used for critical threats, nullsec, and error states.
 pub const CARTEL_ALERT: Color32 = Color32::from_rgb(0xFF, 0x4B, 0x4B);
 /// Dimmed crimson background used for text selection highlights.
 pub const CARTEL_CRIMSON_DIM: Color32 = Color32::from_rgb(0x4E, 0x18, 0x13);
 
-/// Primary high-contrast off-white text color.
-pub const BONE_WHITE: Color32 = Color32::from_rgb(0xfa, 0xf4, 0xef);
+/// Primary warm sand text color.
+pub const BONE_WHITE: Color32 = Color32::from_rgb(0xe0, 0xd2, 0xba);
 /// Secondary ivory text color for telemetry and inactive tab labels.
-pub const BONE_IVORY: Color32 = Color32::from_rgb(0xe1, 0xdc, 0xd8);
-/// Muted warm gray text color for secondary metadata and hints.
-pub const BONE_MUTED: Color32 = Color32::from_rgb(0xa8, 0xab, 0xb9);
+pub const BONE_IVORY: Color32 = Color32::from_rgb(0xcb, 0xbb, 0x9f);
+/// Muted tan text color for secondary metadata and hints.
+pub const BONE_MUTED: Color32 = Color32::from_rgb(0xb0, 0x9f, 0x87);
 
 /// Tactical amber accent for warnings, summaries, and headings.
-pub const HUD_AMBER: Color32 = Color32::from_rgb(0xff, 0xad, 0x49);
+pub const HUD_AMBER: Color32 = Color32::from_rgb(0xe8, 0xa6, 0x4e);
 /// Emerald green indicator for online/active status and positive values.
 pub const STATUS_ONLINE: Color32 = Color32::from_rgb(0x34, 0xD3, 0x99);
 /// Dark emerald pill background paired with [`STATUS_ONLINE`].
@@ -105,34 +105,47 @@ fn build_angel_cartel_visuals() -> Visuals {
     visuals.window_fill = VOID_GRAY;
     visuals.panel_fill = VOID_OBSIDIAN;
     visuals.extreme_bg_color = INPUT_WELL;
+    visuals.code_bg_color = INPUT_WELL;
     visuals.faint_bg_color = BURNT_IRON_DARK;
     visuals.override_text_color = Some(BONE_WHITE);
 
-    visuals.selection.bg_fill = CARTEL_CRIMSON_DIM;
     visuals.selection.stroke = Stroke::new(1.0_f32, CARTEL_VERMILION);
 
     visuals.widgets.noninteractive.bg_fill = BURNT_IRON_DARK;
+    visuals.widgets.noninteractive.weak_bg_fill = BURNT_IRON_DARK;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BURNT_IRON_BORDER);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, BONE_IVORY);
     visuals.widgets.noninteractive.corner_radius = CornerRadius::same(2);
 
     visuals.widgets.inactive.bg_fill = VOID_PANEL;
+    visuals.widgets.inactive.weak_bg_fill = VOID_PANEL;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, GRAPHITE_LIGHT);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, BONE_WHITE);
     visuals.widgets.inactive.corner_radius = CornerRadius::same(2);
 
     visuals.widgets.hovered.bg_fill = VOID_ELEVATED;
+    visuals.widgets.hovered.weak_bg_fill = VOID_ELEVATED;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, CARTEL_VERMILION);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, BONE_WHITE);
     visuals.widgets.hovered.corner_radius = CornerRadius::same(2);
 
     visuals.widgets.active.bg_fill = CARTEL_CRIMSON;
+    visuals.widgets.active.weak_bg_fill = CARTEL_CRIMSON;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, CARTEL_ALERT);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, BONE_WHITE);
     visuals.widgets.active.corner_radius = CornerRadius::same(2);
 
+    visuals.widgets.open = visuals.widgets.hovered;
     visuals.window_stroke = Stroke::new(1.0_f32, GRAPHITE_LIGHT);
-    visuals.window_corner_radius = CornerRadius::same(6);
+    visuals.window_corner_radius = CornerRadius {
+        nw: 2,
+        ne: 9,
+        sw: 2,
+        se: 2,
+    };
+    visuals.menu_corner_radius = CornerRadius::same(2);
+    visuals.hyperlink_color = COPPER;
+    visuals.selection.bg_fill = Color32::from_rgb(94, 48, 27);
     visuals
 }
 
@@ -141,6 +154,7 @@ pub fn apply_angel_cartel_theme(ctx: &egui::Context) {
     configure_orbitron_fonts(ctx);
     ctx.set_visuals(build_angel_cartel_visuals());
     ctx.all_styles_mut(|style| {
+        style.spacing.menu_margin = egui::Margin::same(5);
         style.spacing.interact_size.y = CONTROL_HEIGHT;
         style.spacing.button_padding = egui::vec2(7., 3.);
         style.spacing.item_spacing = egui::vec2(5., 4.);
@@ -158,7 +172,7 @@ pub fn apply_angel_cartel_theme(ctx: &egui::Context) {
     });
 }
 
-pub const COPPER: Color32 = Color32::from_rgb(232, 168, 113);
+pub const COPPER: Color32 = Color32::from_rgb(0xd3, 0x9b, 0x63);
 
 /// Twin cuts mark the start of a new readout without adding a toolbar row.
 pub fn readout(ui: &mut egui::Ui, title: &str) {
@@ -186,6 +200,19 @@ pub fn readout(ui: &mut egui::Ui, title: &str) {
     response.on_hover_text(title);
 }
 
+/// Shared Cartel window frame. The title text also supplies the persistent window ID.
+pub fn dialog(ctx: &egui::Context, title: &'static str) -> egui::Window<'static> {
+    let title = RichText::new(title)
+        .family(orbitron_family().clone())
+        .size(14.)
+        .color(COPPER);
+    let frame = egui::Frame::window(&ctx.style())
+        .fill(VOID_GRAY)
+        .stroke(Stroke::new(1_f32, Color32::from_rgb(145, 94, 56)))
+        .inner_margin(egui::Margin::same(9));
+    egui::Window::new(title).frame(frame)
+}
+
 /// Uppercase Orbitron section header (e.g. `D-SCAN`, `COMPOSITION`, `ANOKIS`, `FITTING`).
 pub fn tab_kicker(ui: &mut egui::Ui, text: &str) {
     ui.label(
@@ -209,7 +236,7 @@ pub fn crimson_button(label: impl Into<egui::WidgetText>) -> egui::Button<'stati
         .corner_radius(CornerRadius::same(2))
 }
 
-/// Secondary dark slate button.
+/// Secondary bronze button.
 pub fn slate_button(label: impl Into<egui::WidgetText>) -> egui::Button<'static> {
     egui::Button::new(label.into())
         .fill(VOID_PANEL)

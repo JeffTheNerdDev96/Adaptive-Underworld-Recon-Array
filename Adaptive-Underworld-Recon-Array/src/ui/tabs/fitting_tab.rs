@@ -669,12 +669,17 @@ fn render_slot_context_menu(
     cached_charges: &mut FxHashMap<String, Vec<String>>,
     actions: &mut SlotRackActions,
 ) {
+    theme::readout(ui, "MODULE OPTIONS");
     let charges = get_or_insert_charges(cached_charges, &m.name);
     if !charges.is_empty() {
         ui.menu_button("Load Charge / Ammo", |ui| {
+            theme::readout(ui, "COMPATIBLE CHARGES");
             ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                 for c in charges.iter().take(60) {
-                    if ui.button(c).clicked() {
+                    if ui
+                        .selectable_label(m.charge.as_deref() == Some(c.as_str()), c)
+                        .clicked()
+                    {
                         actions.set_charge = Some((idx, Some(c.clone())));
                         ui.close_menu();
                     }
@@ -2116,7 +2121,7 @@ fn show_limit_alert_modal(ctx: &egui::Context, state: &mut FittingTabState) {
     };
     let mut open = true;
     let mut dismiss = false;
-    egui::Window::new("Fitting Limit Reached")
+    theme::dialog(ctx, "Fitting Limit Reached")
         .open(&mut open)
         .collapsible(false)
         .resizable(false)

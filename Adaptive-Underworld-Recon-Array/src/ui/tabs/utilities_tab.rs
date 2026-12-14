@@ -19,7 +19,7 @@ use crate::subsystems::utilities::{
     parse_killmail, parse_survey_scan,
 };
 use crate::ui::theme;
-use egui::{CornerRadius, RichText, ScrollArea, Stroke};
+use egui::{RichText, ScrollArea};
 use std::time::{Duration, Instant};
 
 /// Debounce interval before re-parsing typed clipboard inputs.
@@ -261,43 +261,13 @@ fn show_subtab_bar(ui: &mut egui::Ui, state: &mut UtilitiesTabState) {
         (UtilSubTab::MarketIndex, "Item & Price Index"),
     ];
 
-    ui.horizontal_wrapped(|ui| {
-        for (sub, label) in subtabs {
-            let sel = state.active_sub == sub;
-            let btn = egui::Button::new(
-                RichText::new(label)
-                    .color(if sel {
-                        theme::BONE_WHITE
-                    } else {
-                        theme::BONE_MUTED
-                    })
-                    .size(12.0)
-                    .strong(),
-            )
-            .fill(if sel {
-                theme::CARTEL_CRIMSON
-            } else {
-                theme::BLACKENED_METAL
-            })
-            .stroke(Stroke::new(
-                1.0_f32,
-                if sel {
-                    theme::CARTEL_VERMILION
-                } else {
-                    theme::GRAPHITE
-                },
-            ))
-            .corner_radius(CornerRadius {
-                nw: 5,
-                ne: 5,
-                sw: 0,
-                se: 0,
-            });
-            if ui.add(btn).clicked() {
-                state.active_sub = sub;
-            }
-        }
-    });
+    crate::ui::instruments::tab_row(
+        ui,
+        subtabs,
+        &mut state.active_sub,
+        ["Cargo", "Refining", "Mining", "Killmail", "PI", "Prices"],
+        true,
+    );
 }
 
 /// Renders the Cargo & Loot Valuation sub-tab.
@@ -309,16 +279,11 @@ fn show_valuation(ui: &mut egui::Ui, state: &mut UtilitiesTabState) {
 
 /// Renders the cargo clipboard input box with paste-immediate / typed-debounced appraisal.
 fn show_valuation_input(ui: &mut egui::Ui, state: &mut UtilitiesTabState) {
-    ui.label(
-        RichText::new("Paste EVE Inventory, Cargo Hold, or Loot Clipboard:")
-            .color(theme::BONE_WHITE)
-            .strong()
-            .small(),
-    );
+    theme::readout(ui, "Paste EVE Inventory, Cargo Hold, or Loot Clipboard");
     let r = theme::bounded_editor(
         ui,
         "utilities_paste_0",
-        5,
+        7,
         ui.available_width(),
         egui::TextEdit::multiline(&mut state.cargo_input)
             .code_editor()
@@ -365,7 +330,7 @@ fn show_valuation_toolbar(ui: &mut egui::Ui, state: &mut UtilitiesTabState) {
                             &state.valuation.recommended_hauler
                         }
                     ))
-                    .color(theme::BONE_WHITE)
+                    .color(theme::HUD_AMBER)
                     .small()
                     .strong(),
                 );
@@ -394,7 +359,7 @@ fn show_valuation_table(ui: &mut egui::Ui, valuation: &ValuationReport) {
             for (w, title) in cols.iter().zip(headers) {
                 ui.add_sized(
                     [*w, 18.0],
-                    egui::Label::new(RichText::new(title).strong().small()),
+                    egui::Label::new(RichText::new(title).color(theme::COPPER).strong().small()),
                 );
             }
         });
@@ -473,6 +438,7 @@ fn show_valuation_row(
 
 /// Renders the Reprocessing & Refining sub-tab.
 fn show_reprocessing(ui: &mut egui::Ui, state: &mut UtilitiesTabState) {
+    theme::readout(ui, "ORE REPROCESSING");
     show_reprocessing_controls(ui, state);
     show_reprocessing_results(ui, state.reproc_report.as_ref());
 }
@@ -596,10 +562,14 @@ fn show_reprocessing_mineral_grid(ui: &mut egui::Ui, rep: &ReprocessingReport) {
             .striped(true)
             .min_col_width(120.0)
             .show(ui, |ui| {
-                ui.label(RichText::new("Mineral").strong());
-                ui.label(RichText::new("Yield Qty").strong());
-                ui.label(RichText::new("Unit Price (ISK)").strong());
-                ui.label(RichText::new("Est. ISK").strong());
+                ui.label(RichText::new("Mineral").color(theme::COPPER).strong());
+                ui.label(RichText::new("Yield Qty").color(theme::COPPER).strong());
+                ui.label(
+                    RichText::new("Unit Price (ISK)")
+                        .color(theme::COPPER)
+                        .strong(),
+                );
+                ui.label(RichText::new("Est. ISK").color(theme::COPPER).strong());
                 ui.end_row();
                 for (m, q, isk) in &rep.minerals {
                     let up = rep.mineral_unit_prices.get(m).copied().unwrap_or(0.0);
@@ -623,12 +593,7 @@ fn show_survey(ui: &mut egui::Ui, state: &mut UtilitiesTabState, combat: &mut Co
 
 /// Renders the left-hand Survey Scanner Depletion Planner controls, input, and rock table.
 fn show_survey_scanner_panel(ui: &mut egui::Ui, state: &mut UtilitiesTabState) {
-    ui.label(
-        RichText::new("SURVEY SCANNER DEPLETION PLANNER")
-            .color(theme::BONE_WHITE)
-            .strong()
-            .small(),
-    );
+    theme::readout(ui, "SURVEY SCANNER DEPLETION PLANNER");
     ui.horizontal_wrapped(|ui| {
         ui.label("m³/Cycle:");
         ui.add(egui::DragValue::new(&mut state.laser_m3).range(10.0..=20000.0));
@@ -696,7 +661,7 @@ fn show_survey_rocks_table(ui: &mut egui::Ui, report: &SurveyScanReport) {
             ] {
                 ui.add_sized(
                     [w, 18.0],
-                    egui::Label::new(RichText::new(title).strong().small()),
+                    egui::Label::new(RichText::new(title).color(theme::COPPER).strong().small()),
                 );
             }
         });
@@ -745,12 +710,7 @@ fn show_survey_rocks_table(ui: &mut egui::Ui, report: &SurveyScanReport) {
 fn show_mining_ledger_panel(ui: &mut egui::Ui, combat: &mut CombatService) {
     let ledger = combat.mining_ledger_summary();
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("LIVE GAMELOG MINING LEDGER")
-                .color(theme::HUD_CYAN)
-                .strong()
-                .small(),
-        );
+        theme::readout(ui, "LIVE GAMELOG MINING LEDGER");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.add(theme::slate_button("Reset Ledger")).clicked() {
                 combat.clear_mining_ledger();
@@ -819,7 +779,7 @@ fn show_mining_ledger_table(ui: &mut egui::Ui, ledger: &MiningLedgerSummary) {
             ] {
                 ui.add_sized(
                     [w, 18.0],
-                    egui::Label::new(RichText::new(title).strong().small()),
+                    egui::Label::new(RichText::new(title).color(theme::COPPER).strong().small()),
                 );
             }
         });
@@ -878,12 +838,7 @@ fn show_killmail(ui: &mut egui::Ui, state: &mut UtilitiesTabState, bus: &EventBu
 
 /// Renders the left-hand killmail clipboard input box and Parse button.
 fn show_killmail_input_panel(ui: &mut egui::Ui, state: &mut UtilitiesTabState) {
-    ui.label(
-        RichText::new("Paste EVE Killmail or zKillboard Report:")
-            .color(theme::BONE_WHITE)
-            .strong()
-            .small(),
-    );
+    theme::readout(ui, "Paste EVE Killmail or zKillboard Report");
     let r = theme::bounded_editor(
         ui,
         "utilities_paste_2",
@@ -951,6 +906,7 @@ fn show_killmail_output_panel(ui: &mut egui::Ui, state: &UtilitiesTabState, bus:
 
 /// Renders the Planetary Industry (PI) sub-tab.
 fn show_pi(ui: &mut egui::Ui, state: &mut UtilitiesTabState) {
+    theme::readout(ui, "PRODUCTION & CUSTOMS TAX");
     show_pi_controls(ui, state);
     show_pi_demands_table(ui, &state.pi_calc);
 }
@@ -1023,7 +979,7 @@ fn show_pi_demands_table(ui: &mut egui::Ui, calc: &PiCalculation) {
             for (w, title) in cols.iter().zip(headers) {
                 ui.add_sized(
                     [*w, 18.0],
-                    egui::Label::new(RichText::new(title).strong().small()),
+                    egui::Label::new(RichText::new(title).color(theme::COPPER).strong().small()),
                 );
             }
         });
@@ -1106,10 +1062,13 @@ fn show_pi_demand_row(
 /// Renders the searchable offline SDE Item & Price Index sub-tab.
 fn show_market_index(ui: &mut egui::Ui, state: &mut UtilitiesTabState) {
     ui.horizontal(|ui| {
-        ui.label(format!(
-            "Search Offline Price Index ({} bundled prices):",
-            eve_data().item_price_snapshot().len()
-        ));
+        theme::readout(
+            ui,
+            &format!(
+                "OFFLINE PRICE INDEX  /  {} prices",
+                eve_data().item_price_snapshot().len()
+            ),
+        );
         ui.add(
             egui::TextEdit::singleline(&mut state.market_search)
                 .desired_width(260.0)
@@ -1131,15 +1090,23 @@ fn show_market_index(ui: &mut egui::Ui, state: &mut UtilitiesTabState) {
         ui.horizontal(|ui| {
             ui.add_sized(
                 [c_name, 18.0],
-                egui::Label::new(RichText::new("Item / Mineral").strong()),
+                egui::Label::new(
+                    RichText::new("Item / Mineral")
+                        .color(theme::COPPER)
+                        .strong(),
+                ),
             );
             ui.add_sized(
                 [c_price, 18.0],
-                egui::Label::new(RichText::new("Est. ISK").strong()),
+                egui::Label::new(RichText::new("Est. ISK").color(theme::COPPER).strong()),
             );
             ui.add_sized(
                 [c_cat, 18.0],
-                egui::Label::new(RichText::new("Category / Type").strong()),
+                egui::Label::new(
+                    RichText::new("Category / Type")
+                        .color(theme::COPPER)
+                        .strong(),
+                ),
             );
         });
         ui.separator();
@@ -1215,6 +1182,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn utilities_strip_stays_on_one_row() {
+        let ctx = egui::Context::default();
+        theme::apply_angel_cartel_theme(&ctx);
+        let mut state = UtilitiesTabState::default();
+        for width in [340., 420., 600., 760., 960., 1120., 1360.] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 300.),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let used = ui
+                            .scope(|ui| show_subtab_bar(ui, &mut state))
+                            .response
+                            .rect
+                            .size();
+                        assert!(
+                            (used.x - width).abs() < 2. && used.y <= 29.,
+                            "{width}: {used:?}"
+                        );
+                    });
+            });
+        }
+    }
     #[test]
     fn market_index_search_dedupes_curated_items() {
         let mut state = UtilitiesTabState {
