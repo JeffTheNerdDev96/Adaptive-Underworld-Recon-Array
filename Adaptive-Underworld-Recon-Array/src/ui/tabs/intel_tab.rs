@@ -727,6 +727,36 @@ fn columns(width: f32) -> [f32; 8] {
     [0., 65., 139., 235., 283., 324., width - channel, width]
 }
 
+fn paint_cell(
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    x: f32,
+    end: f32,
+    text: &str,
+    color: Color32,
+) {
+    let max_w = end - x - 5.;
+    if max_w <= 1. {
+        return;
+    }
+    let galley =
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), egui::FontId::proportional(12.5), color);
+    let pos = egui::pos2(x + 3., rect.center().y - galley.size().y * 0.5);
+    if galley.size().x <= max_w {
+        painter.galley(pos, galley, color);
+    } else {
+        let clip = egui::Rect::from_min_max(
+            egui::pos2(x, rect.top()),
+            egui::pos2(end - 2., rect.bottom()),
+        );
+        painter
+            .with_clip_rect(clip.intersect(ui.clip_rect()))
+            .galley(pos, galley, color);
+    }
+}
+
 fn row(ui: &mut egui::Ui, card: Option<&CachedIntelCard>, selected: &mut String, bus: &EventBus) {
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 25.), egui::Sense::click());
@@ -771,12 +801,6 @@ fn row(ui: &mut egui::Ui, card: Option<&CachedIntelCard>, selected: &mut String,
         );
     }
     for (i, s) in fields.iter().enumerate() {
-        let x = rect.left() + edges[i];
-        let end = rect.left() + edges[i + 1];
-        let max_w = end - x - 5.;
-        if max_w <= 1. {
-            continue;
-        }
         let color = if card.is_none() {
             theme::COPPER
         } else if i == 1 {
@@ -788,23 +812,15 @@ fn row(ui: &mut egui::Ui, card: Option<&CachedIntelCard>, selected: &mut String,
         } else {
             fg
         };
-        let galley = ui.painter().layout_no_wrap(
-            (*s).to_owned(),
-            egui::FontId::proportional(12.5),
+        paint_cell(
+            ui,
+            painter,
+            rect,
+            rect.left() + edges[i],
+            rect.left() + edges[i + 1],
+            s,
             color,
         );
-        let pos = egui::pos2(x + 3., rect.center().y - galley.size().y * 0.5);
-        if galley.size().x <= max_w {
-            painter.galley(pos, galley, color);
-        } else {
-            let clip = egui::Rect::from_min_max(
-                egui::pos2(x, rect.top()),
-                egui::pos2(end - 2., rect.bottom()),
-            );
-            painter
-                .with_clip_rect(clip.intersect(ui.clip_rect()))
-                .galley(pos, galley, color);
-        }
     }
     if let Some(c) = card {
         painter.vline(

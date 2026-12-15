@@ -604,14 +604,7 @@ mod win_timer {
         // SAFETY: `handle` is a valid non-null handle created by `CreateWaitableTimerExW` and
         // `due_time` points to an initialized stack `i64` for the duration of the call.
         let ok = unsafe {
-            SetWaitableTimer(
-                handle,
-                &due_time,
-                0,
-                std::ptr::null(),
-                std::ptr::null(),
-                0,
-            )
+            SetWaitableTimer(handle, &due_time, 0, std::ptr::null(), std::ptr::null(), 0)
         };
         if ok != 0 {
             // SAFETY: `handle` is a valid waitable timer armed by `SetWaitableTimer` above.
