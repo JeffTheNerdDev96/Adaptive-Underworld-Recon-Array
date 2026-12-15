@@ -131,15 +131,19 @@ fn draw_dps_sparkline(
         );
 
     fill_sparkline_pts(in_series, rect, max_val, in_buf);
-    let in_stroke = Stroke::new(1.8_f32, theme::CARTEL_ALERT);
-    for w in in_buf.windows(2) {
-        painter.line_segment([w[0], w[1]], in_stroke);
+    if in_buf.len() >= 2 {
+        painter.add(egui::Shape::line(
+            in_buf.clone(),
+            Stroke::new(1.8_f32, theme::CARTEL_ALERT),
+        ));
     }
 
     fill_sparkline_pts(out_series, rect, max_val, out_buf);
-    let out_stroke = Stroke::new(1.8_f32, theme::STATUS_ONLINE);
-    for w in out_buf.windows(2) {
-        painter.line_segment([w[0], w[1]], out_stroke);
+    if out_buf.len() >= 2 {
+        painter.add(egui::Shape::line(
+            out_buf.clone(),
+            Stroke::new(1.8_f32, theme::STATUS_ONLINE),
+        ));
     }
 
     painter.text(
@@ -262,7 +266,10 @@ fn render_metrics(ui: &mut egui::Ui, m: &CombatMetrics) {
                     .stroke(Stroke::new(1.0_f32, theme::GRAPHITE_LIGHT))
                     .truncate(),
             )
-            .on_hover_text(format!("{hint}\n{text}"));
+            .on_hover_ui(|ui| {
+                ui.label(hint);
+                ui.label(&text);
+            });
         }
     });
 }
@@ -650,7 +657,7 @@ crate::ui::instruments::standby(ui,stream_h,1);
 /// Render Tab 2 (Combat Threat HUD).
 pub fn show(ui: &mut egui::Ui, state: &mut CombatTabState, combat: &mut CombatService) {
     poll_csv_export(state);
-    let m = combat.metrics();
+    let m = combat.metrics_arc();
     render_telemetry_bar(ui, state, combat, &m);
     render_mid_panels(ui, &m);
     render_event_stream(ui, state, combat);

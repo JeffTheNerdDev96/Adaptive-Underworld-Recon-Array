@@ -324,8 +324,13 @@ pub(crate) fn tab_row<T: Copy + PartialEq, const N: usize>(
 
 /// A segmented resource scale with the exact value still provided in the label.
 pub fn meter(ui: &mut Ui, frac: f32, over: bool) {
+    let frac = if frac.is_finite() {
+        frac.clamp(0., 1.)
+    } else {
+        0.
+    };
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 5.), egui::Sense::hover());
-    let p = ui.painter_at(rect);
+    let p = ui.painter();
     let color = if over {
         CARTEL_ALERT
     } else if frac >= 0.9 {

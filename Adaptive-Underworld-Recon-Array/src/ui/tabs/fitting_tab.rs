@@ -1039,7 +1039,7 @@ fn show_module_browser(ui: &mut egui::Ui, state: &mut FittingTabState) {
                         egui::vec2(ui.available_width(), row_h),
                         egui::Sense::click(),
                     );
-                    let painter = ui.painter_at(rect);
+                    let painter = ui.painter();
                     let fill = if sel {
                         theme::CARTEL_CRIMSON_DIM
                     } else if resp.hovered() {

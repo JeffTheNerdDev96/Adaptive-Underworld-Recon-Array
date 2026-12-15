@@ -48,6 +48,12 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
+/// Maximum UI frame rate (Hz) enforced by [`FramePacer`] so high-refresh monitors
+/// (240 Hz / 360 Hz) or rapid input bursts stay smooth without burning excess CPU/GPU.
+pub const MAX_UI_FPS: u32 = 144;
+/// Minimum interval between consecutive UI frames (~6.944 ms for 144 Hz).
+pub const MIN_FRAME_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / MAX_UI_FPS as u64);
+
 /// Reference window width (in OS logical points) that the UI layout is designed around.
 pub const BASE_WINDOW_WIDTH: f32 = 1360.0;
 /// Reference window height (in OS logical points) that the UI layout is designed around.
@@ -532,6 +538,137 @@ pub enum ActiveTab {
     Voip,
 }
 
+/// Hard frame-rate pacer that caps UI rendering to [`MAX_UI_FPS`] (144 Hz).
+///
+/// Uses a reusable high-resolution waitable timer on Windows (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`)
+/// so sub-7 ms sleeps stay accurate without changing the system-wide timer tick or busy-spinning.
+/// When the app has been idle for at least [`MIN_FRAME_INTERVAL`], [`Self::pace`] returns immediately
+/// with zero added input latency.
+struct FramePacer {
+    min_interval: Duration,
+    last_frame: Option<Instant>,
+    #[cfg(windows)]
+    timer_handle: *mut std::ffi::c_void,
+}
+
+#[cfg(windows)]
+mod win_timer {
+    use std::ffi::c_void;
+    use std::time::Duration;
+
+    const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+    const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateWaitableTimerExW(
+            lp_timer_attributes: *const c_void,
+            lp_timer_name: *const u16,
+            dw_flags: u32,
+            dw_desired_access: u32,
+        ) -> *mut c_void;
+        fn SetWaitableTimer(
+            h_timer: *mut c_void,
+            lp_due_time: *const i64,
+            l_period: i32,
+            pfn_completion_routine: *const c_void,
+            lp_arg_to_completion_routine: *const c_void,
+            f_resume: i32,
+        ) -> i32;
+        fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    pub(super) fn create() -> *mut c_void {
+        // SAFETY: Passing null security attributes and null name requests an unnamed local
+        // high-resolution waitable timer; kernel32 returns null on failure, which callers handle.
+        unsafe {
+            CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            )
+        }
+    }
+
+    pub(super) fn sleep(handle: *mut c_void, duration: Duration) {
+        if handle.is_null() {
+            std::thread::sleep(duration);
+            return;
+        }
+        // Negative 100-nanosecond intervals specify a relative wait time for SetWaitableTimer.
+        let ticks = (duration.as_nanos() / 100).max(1).min(i64::MAX as u128) as i64;
+        let due_time = -ticks;
+        // SAFETY: `handle` is a valid non-null handle created by `CreateWaitableTimerExW` and
+        // `due_time` points to an initialized stack `i64` for the duration of the call.
+        let ok = unsafe {
+            SetWaitableTimer(
+                handle,
+                &due_time,
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+            )
+        };
+        if ok != 0 {
+            // SAFETY: `handle` is a valid waitable timer armed by `SetWaitableTimer` above.
+            unsafe {
+                WaitForSingleObject(handle, INFINITE);
+            }
+        } else {
+            std::thread::sleep(duration);
+        }
+    }
+
+    pub(super) fn close(handle: *mut c_void) {
+        if !handle.is_null() {
+            // SAFETY: `handle` was returned by `CreateWaitableTimerExW` and is closed once in Drop.
+            unsafe {
+                CloseHandle(handle);
+            }
+        }
+    }
+}
+
+impl FramePacer {
+    fn new(min_interval: Duration) -> Self {
+        Self {
+            min_interval,
+            last_frame: None,
+            #[cfg(windows)]
+            timer_handle: win_timer::create(),
+        }
+    }
+
+    /// Sleeps only the remaining fraction of `min_interval` if the previous frame started
+    /// less than `min_interval` ago, then stamps the current frame start time.
+    fn pace(&mut self) {
+        let now = Instant::now();
+        if let Some(last) = self.last_frame {
+            let elapsed = now.saturating_duration_since(last);
+            if elapsed < self.min_interval {
+                let remaining = self.min_interval - elapsed;
+                #[cfg(windows)]
+                win_timer::sleep(self.timer_handle, remaining);
+                #[cfg(not(windows))]
+                std::thread::sleep(remaining);
+            }
+        }
+        self.last_frame = Some(Instant::now());
+    }
+}
+
+#[cfg(windows)]
+impl Drop for FramePacer {
+    fn drop(&mut self) {
+        win_timer::close(self.timer_handle);
+        self.timer_handle = std::ptr::null_mut();
+    }
+}
+
 /// Root `eframe` application state owning all subsystems, tab UI states, and worker handles.
 pub struct AuraApp {
     footer_logo: egui::TextureHandle,
@@ -565,6 +702,7 @@ pub struct AuraApp {
     cached_header_sys: String,
     cached_header_text: String,
     zoom_sync_pending: bool,
+    frame_pacer: FramePacer,
 }
 
 /// Formats the top-bar telemetry string (`Current System: ...`) for a pilot system name.
@@ -722,6 +860,7 @@ impl AuraApp {
             cached_header_sys: String::new(),
             cached_header_text: String::new(),
             zoom_sync_pending: false,
+            frame_pacer: FramePacer::new(MIN_FRAME_INTERVAL),
         }
     }
 
@@ -1657,6 +1796,7 @@ impl eframe::App for AuraApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.frame_pacer.pace();
         self.update_responsive_zoom(ctx);
         self.poll_subsystems(ctx);
 
@@ -1714,5 +1854,39 @@ mod tests {
     #[test]
     fn current_system_header_text_empty() {
         assert_eq!(current_system_header_text(""), "Current System: Unknown");
+    }
+
+    #[test]
+    fn frame_pacer_caps_burst_at_144_hz() {
+        let mut pacer = FramePacer::new(MIN_FRAME_INTERVAL);
+        let frames = 12_u32;
+        let start = Instant::now();
+        for _ in 0..frames {
+            pacer.pace();
+        }
+        let elapsed = start.elapsed();
+        let min_expected = MIN_FRAME_INTERVAL * (frames - 1);
+        assert!(
+            elapsed >= min_expected.saturating_sub(Duration::from_millis(2)),
+            "12 paced frames completed too fast: {elapsed:?} < {min_expected:?}"
+        );
+        // Guard against coarse 15.6 ms OS timer overshoot (11 * 15.6 ms ≈ 172 ms).
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "12 paced frames overshot 144 Hz target excessively: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn frame_pacer_zero_delay_when_idle() {
+        let mut pacer = FramePacer::new(MIN_FRAME_INTERVAL);
+        pacer.pace();
+        std::thread::sleep(MIN_FRAME_INTERVAL + Duration::from_millis(4));
+        let start = Instant::now();
+        pacer.pace();
+        assert!(
+            start.elapsed() < Duration::from_millis(2),
+            "idle wake-up should not sleep"
+        );
     }
 }
