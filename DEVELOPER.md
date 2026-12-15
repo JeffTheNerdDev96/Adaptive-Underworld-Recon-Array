@@ -58,7 +58,7 @@ The local Windows helper `tools/capture_screenshots.ps1` builds a separate copy 
     │   │   ├── wormhole.rs         # Anokis chain model, mass and lifetime, probe parsing
     │   │   └── xmpp_chat.rs        # XMPP client over TLS, stanza dispatch, ping classifier
     │   └── ui/
-    │       ├── app.rs              # Main window: header, tab bar, settings, credits, toasts
+    │       ├── app.rs              # Main window: header, tab bar, settings, credits, toasts, 144 Hz frame pacer
     │       ├── theme.rs            # Colors, button styles, Orbitron font
     │       ├── instruments.rs      # Navigation, cached textures, meters and standby graphics
     │       ├── sky_asset.rs        # Build-time procedural artwork
@@ -138,7 +138,8 @@ Opening a TeamSpeak join link starts the installed TeamSpeak client through the 
 - The XMPP and Mumble clients each run a session thread and send events to the UI through channels. Credentials are wrapped in `zeroize::Zeroizing` and zeroized when the thread exits.
 - The Mumble client uses `cpal` audio streams for capture and playback.
 - Global push-to-talk polling runs on a 50 Hz background thread (`spawn_ptt_poller` in `ui/app.rs`) while connected in PTT mode. `ui/tabs/voip_tab.rs` also checks the key for the on-screen Hold to Talk button.
-- The app repaints on demand: the log worker requests a repaint when it sends a batch, and `schedule_periodic_repaints` schedules 2 s intel expiry/refresh, 80 ms VOIP level meters while the VOIP tab is open, and toast-expiry repaints.
+- The app repaints on demand: the top-bar UTC clock schedules a 1 s repaint, the log worker requests a repaint when it sends a batch, and `schedule_periodic_repaints` schedules 2 s intel expiry/refresh, 80 ms VOIP level meters while the VOIP tab is open, and toast-expiry repaints.
+- `FramePacer` in `ui/app.rs` caps active UI updates to 144 Hz (`MIN_FRAME_INTERVAL`, using a reusable Windows high-resolution waitable timer with `std::thread::sleep` fallback on other platforms) while returning immediately after idle periods.
 
 ---
 

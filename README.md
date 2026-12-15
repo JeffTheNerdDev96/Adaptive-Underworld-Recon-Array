@@ -195,7 +195,7 @@ The separate integration-test crate is local and is not included in a fresh clon
 
 - **Full Production Beta:** Expected by the end of December 2026 or early January 2027.
 - **Beta Window:** 3 to 6 months of planned beta development.
-- **Versioning:** Major beta reworks will be released as `v1.0.0-beta-2`, `v1.0.0-beta-3`, and so on. Version numbering will reset to `v1.0.0` at full production release.
+- **Versioning:** Major beta reworks follow `v1.0.0-beta-2`, `v1.0.0-beta-3`, and so on. Version numbering will reset to `v1.0.0` at full production release.
 
 ---
 

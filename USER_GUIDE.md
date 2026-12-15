@@ -41,7 +41,7 @@ The selected tab is solid crimson. In smaller windows, look for **Fleets** for C
 
 The horizon, rift and instrument rings are decorative. They require no internet connection. Use the watcher labels for monitoring status and the report rows for actual activity. See [Radar standby](docs/assets/standby.png), [Combat with an empty feed](docs/assets/combat-empty.png), [D-Scan before a paste](docs/assets/scan-empty.png) and [VOIP before messages arrive](docs/assets/voice-empty.png).
 
- The footer shows the app version, author, GitHub link and **Report a bug**.
+The footer shows the app version, author, GitHub link and **Report a bug**.
 
 Dim italic text is a hint. It disappears when you type. Long pastes scroll inside the editor so the controls below stay accessible.
 
@@ -73,7 +73,7 @@ Open **Settings** in the top bar. The [Settings window](docs/assets/settings.png
 | UI Scale | 1.0 | 0.75–1.75 | Interface scaling multiplier |
 | Global VOIP PTT Key | RightCtrl | See [VOIP](#voip) | Hotkey for push-to-talk |
 
-Some settings are saved as soon as you change them: Ansiblex bridges, and the VOIP transmit mode, VAD threshold, volume sliders, and PTT key. Radar Options are saved when you click **Done**. The Map **Avoid** list is stored when you plot a route and is written to disk the next time settings are saved or the app closes.
+Some settings are saved as soon as you change them: Ansiblex bridges, and the VOIP transmit mode, VAD threshold, volume sliders, and PTT key. Radar Options are saved when you click **Done**. The Map **Avoid** list is stored when you plot a route and is written to disk the next time settings are saved or the app closes. The interface frame rate is capped at 144 Hz so high refresh rate monitors stay smooth without excessive CPU or GPU usage.
 
 ---
 
