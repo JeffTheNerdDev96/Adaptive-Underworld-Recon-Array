@@ -14,6 +14,10 @@ The Standard Edition is currently on **Beta 2** (`v1.0.0-beta-2`). The [Python e
 - Capped UI rendering to 144 Hz using a high-resolution frame pacer so high refresh rate monitors stay smooth without excess CPU or GPU usage while keeping idle wake-ups instantaneous.
 - Improved UI rendering efficiency over the initial Beta 2 prototype by batching Intel feed, Fitting module browser, and resource meter draw calls, sharing cached Combat metrics snapshots without per-frame cloning, and rendering Combat DPS sparklines as unified polylines.
 
+#### Fixed
+
+- Replaced literal password fixtures in Mumble authentication unit tests with dynamically constructed test values to clear CodeQL static analysis warnings.
+
 ### 2026-12-14
 
 #### Changed

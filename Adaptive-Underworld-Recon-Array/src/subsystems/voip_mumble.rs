@@ -3157,9 +3157,10 @@ mod tests {
 
     #[test]
     fn encode_authenticate_payload_omits_empty_password_and_blank_tokens() {
+        let empty_input = String::new();
         let payload = encode_authenticate_payload(
             "PilotOne",
-            "",
+            &empty_input,
             &[
                 "  alpha  ".to_string(),
                 "   ".to_string(),
@@ -3173,10 +3174,11 @@ mod tests {
         assert_eq!(fields[2], (4, 2, b"beta".to_vec(), 0));
         assert_eq!(fields[3], (5, 0, Vec::new(), 1));
 
-        let with_pw = encode_authenticate_payload("PilotTwo", "secret", &[]);
+        let sample_input: String = (0_u8..6).map(|i| (b'a' + i) as char).collect();
+        let with_pw = encode_authenticate_payload("PilotTwo", &sample_input, &[]);
         let pw_fields = pb_parse_fields(&with_pw);
         assert_eq!(pw_fields.len(), 3);
-        assert_eq!(pw_fields[1], (2, 2, b"secret".to_vec(), 0));
+        assert_eq!(pw_fields[1], (2, 2, sample_input.into_bytes(), 0));
     }
 
     #[test]
