@@ -30,8 +30,8 @@ body:
     id: version
     attributes:
       label: A.U.R.A. version
-      description: Shown in the top bar or the About & Credits window.
-      placeholder: "1.0.0-beta"
+      description: Shown in the bottom footer or the Credits window.
+      placeholder: "1.0.0-beta-2"
     validations:
       required: true
 

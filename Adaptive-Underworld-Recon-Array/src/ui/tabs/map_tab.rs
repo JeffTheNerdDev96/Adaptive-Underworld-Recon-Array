@@ -56,7 +56,7 @@ pub struct MapTabState {
     route_edge_indices: FxHashSet<(usize, usize)>,
     route_waypoint_indices: FxHashSet<usize>,
     route_dest_idx: Option<usize>,
-    route_hop_secs: Vec<f64>,
+    route_hop_secs: Vec<Option<f64>>,
     cached_search_query: String,
     cached_search_matches: Vec<String>,
     cached_search_exact_match: bool,
@@ -164,10 +164,7 @@ impl MapTabState {
         let map = eve_map();
         self.route_hop_secs.reserve(route.hops.len());
         for hop in &route.hops {
-            let sec = map
-                .lookup_system_view(hop)
-                .map(|(_, s)| s.security)
-                .unwrap_or(0.0);
+            let sec = map.lookup_system_view(hop).map(|(_, s)| s.security);
             self.route_hop_secs.push(sec);
         }
 
@@ -352,7 +349,7 @@ fn show_top_search_bar(
         let r = ui.add(
             egui::TextEdit::singleline(&mut state.search_input)
                 .desired_width(search_w)
-                .hint_text("Search system name or ID..."),
+                .hint_text(theme::placeholder("Search system name or ID...")),
         );
         if (ui.add(theme::slate_button("Go")).clicked()
             || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))))
@@ -517,15 +514,20 @@ fn draw_route_hops_list(ui: &mut egui::Ui, state: &mut MapTabState, intel: &Inte
             .max_height(96.0)
             .show(ui, |ui| {
                 for (i, hop) in route.hops.iter().enumerate() {
-                    let sec = state.route_hop_secs.get(i).copied().unwrap_or(0.0);
+                    let sec = state.route_hop_secs.get(i).copied().flatten();
                     let has_threat = intel.active_threats.contains_key(hop);
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(format!("{:>2}.", i)).small());
-                        ui.label(
-                            RichText::new(format!("{:.1}", sec))
-                                .color(theme::security_color(sec))
-                                .small(),
-                        );
+                        if let Some(value) = sec {
+                            ui.label(
+                                RichText::new(format!("{value:.1}"))
+                                    .color(theme::security_color(value))
+                                    .small(),
+                            );
+                        } else {
+                            ui.label(RichText::new("?").color(theme::BONE_MUTED).small())
+                                .on_hover_text("Security unavailable");
+                        }
                         let lbl = if has_threat {
                             format!("⚠ {}", hop)
                         } else {
@@ -564,17 +566,17 @@ fn draw_route_planner_card(
         ui.add(
             egui::TextEdit::singleline(&mut state.center_system)
                 .desired_width(f32::INFINITY)
-                .hint_text("Origin"),
+                .hint_text(theme::placeholder("Origin")),
         );
         ui.add(
             egui::TextEdit::singleline(&mut state.dest_system)
                 .desired_width(f32::INFINITY)
-                .hint_text("Destination (e.g. Amarr)"),
+                .hint_text(theme::placeholder("Destination (e.g. Amarr)")),
         );
         ui.add(
             egui::TextEdit::singleline(&mut state.avoid_csv)
                 .desired_width(f32::INFINITY)
-                .hint_text("Avoid (e.g. Tama, Rancer)"),
+                .hint_text(theme::placeholder("Avoid (e.g. Tama, Rancer)")),
         );
         ui.horizontal(|ui| {
             ui.radio_value(&mut state.route_mode, RouteMode::Shortest, "Short");
@@ -588,7 +590,7 @@ fn draw_route_planner_card(
         ui.horizontal(|ui| {
             if ui
                 .add_sized(
-                    egui::vec2(ui.available_width() - 68.0, 26.0),
+                    egui::vec2(ui.available_width() - 68.0, theme::CONTROL_HEIGHT),
                     theme::crimson_button("Plot Route"),
                 )
                 .clicked()
@@ -596,7 +598,10 @@ fn draw_route_planner_card(
                 plot_tactical_route(state, intel, config);
             }
             if ui
-                .add_sized(egui::vec2(60.0, 26.0), theme::slate_button("Clear"))
+                .add_sized(
+                    egui::vec2(60.0, theme::CONTROL_HEIGHT),
+                    theme::slate_button("Clear"),
+                )
                 .clicked()
             {
                 state.route_result = None;
@@ -632,12 +637,12 @@ fn draw_ansiblex_bridges_card(ui: &mut egui::Ui, state: &mut MapTabState, config
             ui.add(
                 egui::TextEdit::singleline(&mut state.bridge_from)
                     .desired_width(84.0)
-                    .hint_text("From"),
+                    .hint_text(theme::placeholder("From")),
             );
             ui.add(
                 egui::TextEdit::singleline(&mut state.bridge_to)
                     .desired_width(84.0)
-                    .hint_text("To"),
+                    .hint_text(theme::placeholder("To")),
             );
             if ui.add(theme::slate_button("+")).clicked()
                 && !state.bridge_from.trim().is_empty()
@@ -1007,7 +1012,7 @@ fn show_map_canvas(ui: &mut egui::Ui, state: &mut MapTabState, intel: &IntelServ
             handle_canvas_pan_zoom(ui, state, rect, &response);
 
             let painter = ui.painter_at(rect);
-            painter.rect_filled(rect, 4.0, theme::BLACKENED_METAL);
+            crate::ui::instruments::sky(ui, rect, true);
             painter.rect_stroke(
                 rect,
                 4.0,
@@ -1098,4 +1103,36 @@ pub fn show(
     show_top_search_bar(ui, state, intel, config);
     show_right_sidebar(ui, state, intel, config);
     show_map_canvas(ui, state, intel);
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+    #[test]
+    fn plotted_hops_have_their_system_security() {
+        let mut state = MapTabState {
+            dest_system: "Urlen".into(),
+            ..Default::default()
+        };
+        plot_tactical_route(
+            &mut state,
+            &IntelService::default(),
+            &mut AppConfig::default(),
+        );
+        let route = state
+            .route_result
+            .as_ref()
+            .expect("Jita to Urlen route should be plotted");
+        assert_eq!(route.hops, ["Jita", "Perimeter", "Urlen"]);
+        assert_eq!(route.hops.len(), state.route_hop_secs.len());
+        for (name, sec) in route.hops.iter().zip(&state.route_hop_secs) {
+            let expected = eve_map()
+                .lookup_system_view(name)
+                .expect("route hop system should exist in SDE map")
+                .1
+                .security;
+            assert!(expected >= 0.85);
+            assert_eq!(*sec, Some(expected));
+        }
+    }
 }

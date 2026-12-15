@@ -737,6 +737,7 @@ enum KmSection {
 
 /// Normalized item extracted from a single killmail item line.
 struct ParsedKmItem {
+    qty: usize,
     name: String,
     is_cargo: bool,
     is_drone: bool,
@@ -824,13 +825,20 @@ fn classify_km_section(line: &str) -> Option<KmSection> {
 fn parse_km_item_line(line: &str) -> Option<ParsedKmItem> {
     let is_cargo = line.contains("(Cargo)");
     let is_drone = line.contains("(Drone Bay)");
-    let base = line
-        .split(", Qty:")
+    let (base, count) = line
+        .split_once(", Qty:")
+        .or_else(|| line.split_once('\t'))
+        .or_else(|| {
+            line.rsplit_once("  ")
+                .filter(|(_, q)| q.trim().parse::<usize>().is_ok())
+        })
+        .unwrap_or((line, ""));
+    let qty = count
+        .split_whitespace()
         .next()
-        .unwrap_or(line)
-        .split('\t')
-        .next()
-        .unwrap_or(line);
+        .and_then(|q| q.replace(',', "").parse::<usize>().ok())
+        .unwrap_or(1)
+        .max(1);
     let name = if is_cargo || is_drone {
         base.replace("(Cargo)", "")
             .replace("(Drone Bay)", "")
@@ -843,6 +851,7 @@ fn parse_km_item_line(line: &str) -> Option<ParsedKmItem> {
         return None;
     }
     Some(ParsedKmItem {
+        qty,
         name,
         is_cargo,
         is_drone,
@@ -850,28 +859,34 @@ fn parse_km_item_line(line: &str) -> Option<ParsedKmItem> {
 }
 
 /// Routes an auto-classified killmail item to its slot list via exact SDE module lookup.
-fn assign_auto_km_slot(name: String, mods: &ModulesIndex, km: &mut KillmailReport) {
+fn assign_auto_km_slot(name: String, qty: usize, mods: &ModulesIndex, km: &mut KillmailReport) {
     let Some((canon, mod_info)) = mods.lookup_module_exact(&name) else {
         km.cargo.push(name);
         return;
     };
     let canon_name = canon.to_string();
     if mod_info.slot.eq_ignore_ascii_case("high") {
-        km.high_slots.push(canon_name);
+        push_km_modules(&mut km.high_slots, canon_name, qty);
     } else if mod_info.slot.eq_ignore_ascii_case("med")
         || mod_info.slot.eq_ignore_ascii_case("medium")
         || mod_info.slot.eq_ignore_ascii_case("mid")
     {
-        km.med_slots.push(canon_name);
+        push_km_modules(&mut km.med_slots, canon_name, qty);
     } else if mod_info.slot.eq_ignore_ascii_case("low") {
-        km.low_slots.push(canon_name);
+        push_km_modules(&mut km.low_slots, canon_name, qty);
     } else if mod_info.slot.eq_ignore_ascii_case("rig") {
-        km.rig_slots.push(canon_name);
+        push_km_modules(&mut km.rig_slots, canon_name, qty);
     } else if mod_info.slot.eq_ignore_ascii_case("subsystem") {
-        km.subsystems.push(canon_name);
+        push_km_modules(&mut km.subsystems, canon_name, qty);
     } else {
         km.cargo.push(canon_name);
     }
+}
+
+/// EFT uses one line per fitted module. Bound expansion of untrusted clipboard counts.
+fn push_km_modules(slots: &mut Vec<String>, name: String, qty: usize) {
+    let copies = if qty <= 8 { qty } else { 1 };
+    slots.extend(std::iter::repeat_n(name, copies));
 }
 
 /// Assigns a parsed killmail item to the appropriate slot, drone, or cargo vector on `km`.
@@ -886,16 +901,20 @@ fn assign_km_item_slot(
         return;
     }
     if item.is_drone || section == KmSection::Drone {
-        km.drones.push(item.name);
+        km.drones.push(if item.qty > 1 {
+            format!("{} x{}", item.name, item.qty)
+        } else {
+            item.name
+        });
         return;
     }
     match section {
-        KmSection::High => km.high_slots.push(item.name),
-        KmSection::Med => km.med_slots.push(item.name),
-        KmSection::Low => km.low_slots.push(item.name),
-        KmSection::Rig => km.rig_slots.push(item.name),
-        KmSection::Subsystem => km.subsystems.push(item.name),
-        KmSection::Auto => assign_auto_km_slot(item.name, mods, km),
+        KmSection::High => push_km_modules(&mut km.high_slots, item.name, item.qty),
+        KmSection::Med => push_km_modules(&mut km.med_slots, item.name, item.qty),
+        KmSection::Low => push_km_modules(&mut km.low_slots, item.name, item.qty),
+        KmSection::Rig => push_km_modules(&mut km.rig_slots, item.name, item.qty),
+        KmSection::Subsystem => push_km_modules(&mut km.subsystems, item.name, item.qty),
+        KmSection::Auto => assign_auto_km_slot(item.name, item.qty, mods, km),
         KmSection::None | KmSection::Drone | KmSection::Cargo => {}
     }
 }
@@ -1221,7 +1240,7 @@ Scourge Heavy Missile, Qty: 1000 (Cargo)
         );
         assert_eq!(km.low_slots, vec!["Damage Control II"]);
         assert_eq!(km.med_slots, vec!["Medium Shield Extender II"]);
-        assert_eq!(km.drones, vec!["Hobgoblin II"]);
+        assert_eq!(km.drones, vec!["Hobgoblin II x5"]);
         assert_eq!(
             km.cargo,
             vec!["Nanite Repair Paste", "Scourge Heavy Missile"]
@@ -1235,7 +1254,7 @@ Scourge Heavy Missile, Qty: 1000 (Cargo)
             "Medium Shield Extender II\n",
             "[Empty High slot]\n",
             "[Empty Rig slot]\n",
-            "Hobgoblin II\n",
+            "Hobgoblin II x5\n",
         ] {
             assert!(km.eft_export.contains(expected), "missing {expected:?}");
         }
@@ -1267,7 +1286,7 @@ Scourge Rage Heavy Assault Missile, Qty: 2000
         let km = parse_killmail(raw);
         assert_eq!(km.victim, "Tengu Pilot");
         assert_eq!(km.ship_hull, "Tengu");
-        assert_eq!(km.high_slots, vec!["Heavy Assault Missile Launcher II"]);
+        assert_eq!(km.high_slots, vec!["Heavy Assault Missile Launcher II"; 6]);
         assert_eq!(km.med_slots, vec!["10MN Afterburner II"]);
         assert_eq!(km.low_slots, vec!["Ballistic Control System II"]);
         assert_eq!(km.rig_slots, vec!["Medium Hydraulic Bay Thrusters II"]);
@@ -1289,6 +1308,18 @@ Scourge Rage Heavy Assault Missile, Qty: 2000
         assert!(!km.eft_export.contains("[Empty "));
     }
 
+    #[test]
+    fn killmail_counts_survive_eft_import() {
+        let km = parse_killmail(
+            "Ship: Caracal\nHigh Power\nRapid Light Missile Launcher II\t5\nMedium Power\nLarge Shield Extender II   2\nDestroyed items:\nBallistic Control System II, Qty: 2\nDrone Bay\nHobgoblin II\t2\nCargo\nTritanium\t500000",
+        );
+        let fit = crate::subsystems::fitting::parse_eft(&km.eft_export);
+        assert_eq!(fit.high_slots.len(), 5);
+        assert_eq!(fit.med_slots.len(), 2);
+        assert_eq!(fit.low_slots.len(), 2);
+        assert_eq!(fit.drones[0].qty, 2);
+        assert!(!km.eft_export.contains("Tritanium"));
+    }
     #[test]
     fn parse_killmail_without_ship_hull_leaves_eft_empty() {
         let km = parse_killmail("Victim: Nobody\nDestroyed items:\nTritanium (Cargo)\n");

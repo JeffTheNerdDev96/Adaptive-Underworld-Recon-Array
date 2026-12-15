@@ -19,7 +19,7 @@ use crate::subsystems::utilities::{
     parse_killmail, parse_survey_scan,
 };
 use crate::ui::theme;
-use egui::{CornerRadius, RichText, ScrollArea, Stroke};
+use egui::{RichText, ScrollArea};
 use std::time::{Duration, Instant};
 
 /// Debounce interval before re-parsing typed clipboard inputs.
@@ -261,43 +261,13 @@ fn show_subtab_bar(ui: &mut egui::Ui, state: &mut UtilitiesTabState) {
         (UtilSubTab::MarketIndex, "Item & Price Index"),
     ];
 
-    ui.horizontal_wrapped(|ui| {
-        for (sub, label) in subtabs {
-            let sel = state.active_sub == sub;
-            let btn = egui::Button::new(
-                RichText::new(label)
-                    .color(if sel {
-                        theme::BONE_WHITE
-                    } else {
-                        theme::BONE_MUTED
-                    })
-                    .size(12.0)
-                    .strong(),
-            )
-            .fill(if sel {
-                theme::BURNT_IRON_LIGHT
-            } else {
-                theme::BLACKENED_METAL
-            })
-            .stroke(Stroke::new(
-                1.0_f32,
-                if sel {
-                    theme::BURNT_IRON_BORDER
-                } else {
-                    theme::GRAPHITE
-                },
-            ))
-            .corner_radius(CornerRadius {
-                nw: 5,
-                ne: 5,
-                sw: 0,
-                se: 0,
-            });
-            if ui.add(btn).clicked() {
-                state.active_sub = sub;
-            }
-        }
-    });
+    crate::ui::instruments::tab_row(
+        ui,
+        subtabs,
+        &mut state.active_sub,
+        ["Cargo", "Refining", "Mining", "Killmail", "PI", "Prices"],
+        true,
+    );
 }
 
 /// Renders the Cargo & Loot Valuation sub-tab.
@@ -309,18 +279,17 @@ fn show_valuation(ui: &mut egui::Ui, state: &mut UtilitiesTabState) {
 
 /// Renders the cargo clipboard input box with paste-immediate / typed-debounced appraisal.
 fn show_valuation_input(ui: &mut egui::Ui, state: &mut UtilitiesTabState) {
-    ui.label(
-        RichText::new("Paste EVE Inventory, Cargo Hold, or Loot Clipboard:")
-            .color(theme::BONE_WHITE)
-            .strong()
-            .small(),
-    );
-    let r = ui.add(
+    theme::readout(ui, "Paste EVE Inventory, Cargo Hold, or Loot Clipboard");
+    let r = theme::bounded_editor(
+        ui,
+        "utilities_paste_0",
+        7,
+        ui.available_width(),
         egui::TextEdit::multiline(&mut state.cargo_input)
-            .desired_width(f32::INFINITY)
-            .desired_rows(5)
             .code_editor()
-            .hint_text("Paste tab-separated inventory rows, '100x Tritanium', or '10 Sabre'..."),
+            .hint_text(theme::placeholder(
+                "Paste tab-separated inventory rows, '100x Tritanium', or '10 Sabre'...",
+            )),
     );
     if poll_debounced_edit(ui, r.changed(), &mut state.val_dirty_since) {
         state.valuation = appraise_cargo_with_options(&state.cargo_input, state.use_tier_fallback);
@@ -361,7 +330,7 @@ fn show_valuation_toolbar(ui: &mut egui::Ui, state: &mut UtilitiesTabState) {
                             &state.valuation.recommended_hauler
                         }
                     ))
-                    .color(theme::BONE_WHITE)
+                    .color(theme::HUD_AMBER)
                     .small()
                     .strong(),
                 );
@@ -390,7 +359,7 @@ fn show_valuation_table(ui: &mut egui::Ui, valuation: &ValuationReport) {
             for (w, title) in cols.iter().zip(headers) {
                 ui.add_sized(
                     [*w, 18.0],
-                    egui::Label::new(RichText::new(title).strong().small()),
+                    egui::Label::new(RichText::new(title).color(theme::COPPER).strong().small()),
                 );
             }
         });
@@ -469,6 +438,7 @@ fn show_valuation_row(
 
 /// Renders the Reprocessing & Refining sub-tab.
 fn show_reprocessing(ui: &mut egui::Ui, state: &mut UtilitiesTabState) {
+    theme::readout(ui, "ORE REPROCESSING");
     show_reprocessing_controls(ui, state);
     show_reprocessing_results(ui, state.reproc_report.as_ref());
 }
@@ -494,7 +464,7 @@ fn show_reprocessing_controls(ui: &mut egui::Ui, state: &mut UtilitiesTabState) 
         let r1 = ui.add(
             egui::TextEdit::singleline(&mut state.ore_name)
                 .desired_width(155.0)
-                .hint_text("or type Compressed..."),
+                .hint_text(theme::placeholder("or type Compressed...")),
         );
         ui.label("Units:");
         let r2 = ui.add(egui::DragValue::new(&mut state.ore_units).speed(100));
@@ -592,10 +562,14 @@ fn show_reprocessing_mineral_grid(ui: &mut egui::Ui, rep: &ReprocessingReport) {
             .striped(true)
             .min_col_width(120.0)
             .show(ui, |ui| {
-                ui.label(RichText::new("Mineral").strong());
-                ui.label(RichText::new("Yield Qty").strong());
-                ui.label(RichText::new("Unit Price (ISK)").strong());
-                ui.label(RichText::new("Est. ISK").strong());
+                ui.label(RichText::new("Mineral").color(theme::COPPER).strong());
+                ui.label(RichText::new("Yield Qty").color(theme::COPPER).strong());
+                ui.label(
+                    RichText::new("Unit Price (ISK)")
+                        .color(theme::COPPER)
+                        .strong(),
+                );
+                ui.label(RichText::new("Est. ISK").color(theme::COPPER).strong());
                 ui.end_row();
                 for (m, q, isk) in &rep.minerals {
                     let up = rep.mineral_unit_prices.get(m).copied().unwrap_or(0.0);
@@ -619,12 +593,7 @@ fn show_survey(ui: &mut egui::Ui, state: &mut UtilitiesTabState, combat: &mut Co
 
 /// Renders the left-hand Survey Scanner Depletion Planner controls, input, and rock table.
 fn show_survey_scanner_panel(ui: &mut egui::Ui, state: &mut UtilitiesTabState) {
-    ui.label(
-        RichText::new("SURVEY SCANNER DEPLETION PLANNER")
-            .color(theme::BONE_WHITE)
-            .strong()
-            .small(),
-    );
+    theme::readout(ui, "SURVEY SCANNER DEPLETION PLANNER");
     ui.horizontal_wrapped(|ui| {
         ui.label("m³/Cycle:");
         ui.add(egui::DragValue::new(&mut state.laser_m3).range(10.0..=20000.0));
@@ -641,12 +610,16 @@ fn show_survey_scanner_panel(ui: &mut egui::Ui, state: &mut UtilitiesTabState) {
             );
         }
     });
-    ui.add(
+    theme::bounded_editor(
+        ui,
+        "utilities_paste_1",
+        5,
+        ui.available_width(),
         egui::TextEdit::multiline(&mut state.survey_input)
-            .desired_width(f32::INFINITY)
-            .desired_rows(5)
             .code_editor()
-            .hint_text("Paste EVE Survey Scanner results (Ore\\tQty\\tVolume m3\\tDistance)..."),
+            .hint_text(theme::placeholder(
+                "Paste EVE Survey Scanner results (Ore\\tQty\\tVolume m3\\tDistance)...",
+            )),
     );
     ui.label(
         RichText::new(format!(
@@ -688,7 +661,7 @@ fn show_survey_rocks_table(ui: &mut egui::Ui, report: &SurveyScanReport) {
             ] {
                 ui.add_sized(
                     [w, 18.0],
-                    egui::Label::new(RichText::new(title).strong().small()),
+                    egui::Label::new(RichText::new(title).color(theme::COPPER).strong().small()),
                 );
             }
         });
@@ -737,12 +710,7 @@ fn show_survey_rocks_table(ui: &mut egui::Ui, report: &SurveyScanReport) {
 fn show_mining_ledger_panel(ui: &mut egui::Ui, combat: &mut CombatService) {
     let ledger = combat.mining_ledger_summary();
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("LIVE GAMELOG MINING LEDGER")
-                .color(theme::HUD_CYAN)
-                .strong()
-                .small(),
-        );
+        theme::readout(ui, "LIVE GAMELOG MINING LEDGER");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.add(theme::slate_button("Reset Ledger")).clicked() {
                 combat.clear_mining_ledger();
@@ -811,7 +779,7 @@ fn show_mining_ledger_table(ui: &mut egui::Ui, ledger: &MiningLedgerSummary) {
             ] {
                 ui.add_sized(
                     [w, 18.0],
-                    egui::Label::new(RichText::new(title).strong().small()),
+                    egui::Label::new(RichText::new(title).color(theme::COPPER).strong().small()),
                 );
             }
         });
@@ -860,87 +828,97 @@ fn show_mining_ledger_table(ui: &mut egui::Ui, ledger: &MiningLedgerSummary) {
     });
 }
 
-/// Renders the Killmail Importer & EFT two-column sub-tab.
+/// Keep report metadata out of the two editors so long names cannot shift either pane.
 fn show_killmail(ui: &mut egui::Ui, state: &mut UtilitiesTabState, bus: &EventBus) {
+    let line = ui.text_style_height(&egui::TextStyle::Monospace);
+    let rows = ((ui.available_height() - 122.) / line)
+        .floor()
+        .clamp(3., 32.);
+    let height = rows * line + 8.;
     ui.columns(2, |cols| {
-        show_killmail_input_panel(&mut cols[0], state);
-        show_killmail_output_panel(&mut cols[1], state, bus);
-    });
-}
-
-/// Renders the left-hand killmail clipboard input box and Parse button.
-fn show_killmail_input_panel(ui: &mut egui::Ui, state: &mut UtilitiesTabState) {
-    ui.label(
-        RichText::new("Paste EVE Killmail or zKillboard Report:")
-            .color(theme::BONE_WHITE)
-            .strong()
-            .small(),
-    );
-    let r = ui.add(
-        egui::TextEdit::multiline(&mut state.km_input)
-            .desired_width(f32::INFINITY)
-            .desired_rows(15)
-            .code_editor(),
-    );
-    if ui.add(theme::crimson_button("Parse Killmail")).clicked() {
-        state.km_dirty_since = None;
-        state.km_report = parse_killmail(&state.km_input);
-    } else if poll_debounced_edit(ui, r.changed(), &mut state.km_dirty_since) {
-        state.km_report = parse_killmail(&state.km_input);
-    }
-}
-
-/// Renders the right-hand parsed killmail summary, EFT export actions, and read-only EFT block.
-fn show_killmail_output_panel(ui: &mut egui::Ui, state: &UtilitiesTabState, bus: &EventBus) {
-    ui.horizontal_wrapped(|ui| {
-        let val_part = if state.km_report.total_value_isk.is_empty() {
-            String::new()
-        } else {
-            format!(" | Value: {}", state.km_report.total_value_isk)
-        };
-        let dmg_part = if state.km_report.total_damage.is_empty() {
-            String::new()
-        } else {
-            format!(" | Dmg: {}", state.km_report.total_damage)
-        };
-        ui.label(
-            RichText::new(format!(
-                "Victim: {} | Ship: {} | System: {}{}{}",
-                state.km_report.victim,
-                state.km_report.ship_hull,
-                state.km_report.system,
-                val_part,
-                dmg_part
-            ))
-            .color(theme::HUD_AMBER)
-            .strong()
-            .small(),
+        let left = &mut cols[0];
+        theme::readout(left, "KILLMAIL INPUT");
+        let r = theme::editor_at_height(
+            left,
+            "utilities_paste_2",
+            height,
+            left.available_width(),
+            egui::TextEdit::multiline(&mut state.km_input)
+                .code_editor()
+                .hint_text(theme::placeholder(
+                    "Paste an EVE killmail or zKillboard report here",
+                )),
         );
-        if !state.km_report.eft_export.is_empty() {
-            if ui.add(theme::slate_button("📋 Copy EFT")).clicked() {
-                ui.ctx().copy_text(state.km_report.eft_export.clone());
+        let parse = left
+            .horizontal(|ui| ui.add(theme::crimson_button("Parse Killmail")).clicked())
+            .inner;
+        if parse {
+            state.km_dirty_since = None;
+        }
+        if parse || poll_debounced_edit(left, r.changed(), &mut state.km_dirty_since) {
+            state.km_report = parse_killmail(&state.km_input);
+        }
+
+        let right = &mut cols[1];
+        theme::readout(right, "EFT PREVIEW");
+        let mut eft = state.km_report.eft_export.as_str();
+        theme::editor_at_height(
+            right,
+            "utilities_paste_3",
+            height,
+            right.available_width(),
+            egui::TextEdit::multiline(&mut eft)
+                .code_editor()
+                .background_color(theme::INPUT_WELL)
+                .hint_text(theme::placeholder("The exported fit will appear here")),
+        );
+        right.horizontal_wrapped(|ui| {
+            let ready = !eft.is_empty();
+            if ui
+                .add_enabled(ready, theme::slate_button("Copy EFT"))
+                .clicked()
+            {
+                ui.ctx().copy_text(eft.to_owned());
             }
             if ui
-                .add(theme::crimson_button("Open in Fitting ->"))
+                .add_enabled(ready, theme::crimson_button("Open in Fitting"))
                 .clicked()
             {
                 bus.publish(AppEvent::ImportEftToFitting {
-                    eft_text: state.km_report.eft_export.clone(),
+                    eft_text: eft.to_owned(),
                 });
             }
-        }
+        });
     });
-    let mut readonly_eft: &str = state.km_report.eft_export.as_str();
-    ui.add(
-        egui::TextEdit::multiline(&mut readonly_eft)
-            .desired_width(f32::INFINITY)
-            .desired_rows(15)
-            .code_editor(),
-    );
+    let report = &state.km_report;
+    let fields = [
+        ("Victim", &report.victim),
+        ("Ship", &report.ship_hull),
+        ("System", &report.system),
+        ("Value", &report.total_value_isk),
+        ("Damage", &report.total_damage),
+    ];
+    if fields.iter().any(|(_, v)| !v.is_empty()) {
+        theme::well_frame().show(ui, |ui| {
+            ui.columns(fields.len(), |cols| {
+                for (col, (name, value)) in cols.iter_mut().zip(fields) {
+                    col.label(RichText::new(name).small().color(theme::COPPER));
+                    let text = if value.is_empty() {
+                        "-"
+                    } else {
+                        value.as_str()
+                    };
+                    col.add(egui::Label::new(text).truncate())
+                        .on_hover_text(text);
+                }
+            });
+        });
+    }
 }
 
 /// Renders the Planetary Industry (PI) sub-tab.
 fn show_pi(ui: &mut egui::Ui, state: &mut UtilitiesTabState) {
+    theme::readout(ui, "PRODUCTION & CUSTOMS TAX");
     show_pi_controls(ui, state);
     show_pi_demands_table(ui, &state.pi_calc);
 }
@@ -1013,7 +991,7 @@ fn show_pi_demands_table(ui: &mut egui::Ui, calc: &PiCalculation) {
             for (w, title) in cols.iter().zip(headers) {
                 ui.add_sized(
                     [*w, 18.0],
-                    egui::Label::new(RichText::new(title).strong().small()),
+                    egui::Label::new(RichText::new(title).color(theme::COPPER).strong().small()),
                 );
             }
         });
@@ -1096,14 +1074,19 @@ fn show_pi_demand_row(
 /// Renders the searchable offline SDE Item & Price Index sub-tab.
 fn show_market_index(ui: &mut egui::Ui, state: &mut UtilitiesTabState) {
     ui.horizontal(|ui| {
-        ui.label(format!(
-            "Search Offline Price Index ({} bundled prices):",
-            eve_data().item_price_snapshot().len()
-        ));
+        theme::readout(
+            ui,
+            &format!(
+                "OFFLINE PRICE INDEX  /  {} prices",
+                eve_data().item_price_snapshot().len()
+            ),
+        );
         ui.add(
             egui::TextEdit::singleline(&mut state.market_search)
                 .desired_width(260.0)
-                .hint_text("Search item name, 'mineral', 'salvage'..."),
+                .hint_text(theme::placeholder(
+                    "Search item name, 'mineral', 'salvage'...",
+                )),
         );
     });
     state.ensure_market_rows_cached();
@@ -1119,15 +1102,23 @@ fn show_market_index(ui: &mut egui::Ui, state: &mut UtilitiesTabState) {
         ui.horizontal(|ui| {
             ui.add_sized(
                 [c_name, 18.0],
-                egui::Label::new(RichText::new("Item / Mineral").strong()),
+                egui::Label::new(
+                    RichText::new("Item / Mineral")
+                        .color(theme::COPPER)
+                        .strong(),
+                ),
             );
             ui.add_sized(
                 [c_price, 18.0],
-                egui::Label::new(RichText::new("Est. ISK").strong()),
+                egui::Label::new(RichText::new("Est. ISK").color(theme::COPPER).strong()),
             );
             ui.add_sized(
                 [c_cat, 18.0],
-                egui::Label::new(RichText::new("Category / Type").strong()),
+                egui::Label::new(
+                    RichText::new("Category / Type")
+                        .color(theme::COPPER)
+                        .strong(),
+                ),
             );
         });
         ui.separator();
@@ -1203,6 +1194,71 @@ mod tests {
         );
     }
 
+    #[test]
+    fn long_killmails_and_exports_stay_inside_the_panel() {
+        let ctx = egui::Context::default();
+        theme::apply_angel_cartel_theme(&ctx);
+        let bus = EventBus::new();
+        let mut state = UtilitiesTabState {
+            km_input: "Cargo item\n".repeat(150),
+            ..Default::default()
+        };
+        state.km_report.eft_export = "Module\n".repeat(150);
+        state.km_report.victim = "Long name ".repeat(80);
+        for size in [egui::vec2(640., 275.), egui::vec2(1280., 640.)] {
+            for _ in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            let used = ui
+                                .scope(|ui| show_killmail(ui, &mut state, &bus))
+                                .response
+                                .rect
+                                .size();
+                            assert!(
+                                used.x <= size.x + 1. && used.y <= size.y + 1.,
+                                "{size:?}: {used:?}"
+                            );
+                        });
+                });
+            }
+        }
+    }
+    #[test]
+    fn utilities_strip_stays_on_one_row() {
+        let ctx = egui::Context::default();
+        theme::apply_angel_cartel_theme(&ctx);
+        let mut state = UtilitiesTabState::default();
+        for width in [340., 420., 600., 760., 960., 1120., 1360.] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 300.),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let used = ui
+                            .scope(|ui| show_subtab_bar(ui, &mut state))
+                            .response
+                            .rect
+                            .size();
+                        assert!(
+                            (used.x - width).abs() < 2. && used.y <= 29.,
+                            "{width}: {used:?}"
+                        );
+                    });
+            });
+        }
+    }
     #[test]
     fn market_index_search_dedupes_curated_items() {
         let mut state = UtilitiesTabState {

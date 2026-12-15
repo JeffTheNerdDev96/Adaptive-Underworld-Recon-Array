@@ -20,7 +20,7 @@ use std::thread;
 
 const STREAM_ROW_HEIGHT: f32 = 20.0;
 
-const SIMULATED_COMBAT_LOG: &str = "\
+pub(crate) const SIMULATED_COMBAT_LOG: &str = "\
 [ 2026.11.30 12:00:01 ] (combat) 412 from HostilePilot [Sabre] - 200mm AutoCannon II - Hits\n\
 [ 2026.11.30 12:00:02 ] (combat) 285 to You - AngelScout [Dramiel] - Heavy Pulse Laser II - EM - Penetrates\n\
 [ 2026.11.30 12:00:03 ] (combat) 510 to HostilePilot - 200mm AutoCannon II - Smashes\n\
@@ -49,24 +49,18 @@ fn damage_bar_row(ui: &mut egui::Ui, label: &str, pct: f32, col: Color32) {
         0.0
     };
     ui.horizontal(|ui| {
-        egui::Frame::NONE
-            .fill(theme::VOID_PANEL)
-            .stroke(Stroke::new(1.0_f32, theme::GRAPHITE_LIGHT))
-            .inner_margin(egui::Margin::symmetric(8, 2))
-            .corner_radius(CornerRadius::same(4))
-            .show(ui, |ui| {
-                ui.label(RichText::new(label).color(col).strong().small());
-            });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(
-                RichText::new(format!("{:.1}%", pct_clean * 100.0))
-                    .color(theme::BONE_WHITE)
-                    .small(),
-            );
-        });
+        ui.add_sized(
+            [52., 16.],
+            egui::Label::new(RichText::new(label).color(col).small()).truncate(),
+        );
+        ui.add(
+            ProgressBar::new(pct_clean)
+                .desired_width((ui.available_width() - 54.).max(28.))
+                .desired_height(6.)
+                .fill(col),
+        );
+        ui.label(RichText::new(format!("{:.1}%", pct_clean * 100.)).small());
     });
-    ui.add(ProgressBar::new(pct_clean).desired_height(5.0).fill(col));
-    ui.add_space(2.0);
 }
 
 /// Project a DPS time series into screen-space polyline coordinates inside `rect`.
@@ -94,7 +88,13 @@ fn draw_dps_sparkline(
     in_buf: &mut Vec<Pos2>,
     out_buf: &mut Vec<Pos2>,
 ) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 72.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(
+        Vec2::new(
+            ui.available_width(),
+            (ui.available_height() * 0.10).clamp(24., 72.),
+        ),
+        Sense::hover(),
+    );
     if rect.width() < 8.0 || rect.height() < 12.0 {
         return;
     }
@@ -107,6 +107,21 @@ fn draw_dps_sparkline(
         egui::StrokeKind::Inside,
     );
 
+    let grid = Stroke::new(1_f32, theme::VOID_PANEL);
+    for i in 1..12 {
+        painter.vline(
+            rect.left() + rect.width() * i as f32 / 12.,
+            rect.y_range(),
+            grid,
+        );
+    }
+    for i in 1..4 {
+        painter.hline(
+            rect.x_range(),
+            rect.top() + rect.height() * i as f32 / 4.,
+            grid,
+        );
+    }
     let max_val = in_series
         .iter()
         .chain(out_series.iter())
@@ -116,15 +131,19 @@ fn draw_dps_sparkline(
         );
 
     fill_sparkline_pts(in_series, rect, max_val, in_buf);
-    let in_stroke = Stroke::new(1.8_f32, theme::CARTEL_ALERT);
-    for w in in_buf.windows(2) {
-        painter.line_segment([w[0], w[1]], in_stroke);
+    if in_buf.len() >= 2 {
+        painter.add(egui::Shape::line(
+            in_buf.clone(),
+            Stroke::new(1.8_f32, theme::CARTEL_ALERT),
+        ));
     }
 
     fill_sparkline_pts(out_series, rect, max_val, out_buf);
-    let out_stroke = Stroke::new(1.8_f32, theme::STATUS_ONLINE);
-    for w in out_buf.windows(2) {
-        painter.line_segment([w[0], w[1]], out_stroke);
+    if out_buf.len() >= 2 {
+        painter.add(egui::Shape::line(
+            out_buf.clone(),
+            Stroke::new(1.8_f32, theme::STATUS_ONLINE),
+        ));
     }
 
     painter.text(
@@ -184,91 +203,76 @@ fn spawn_csv_export(ctx: egui::Context, state: &mut CombatTabState, combat: &Com
     });
 }
 
-/// Render engagement status, gamelog monitor toggle, and rolling DPS/rep/cap pills.
-fn render_telemetry_pills(ui: &mut egui::Ui, m: &CombatMetrics, combat: &mut CombatService) {
-    let (eng_txt, eng_fg, eng_bg) = if m.is_engaged {
-        (
-            "STATUS: HOSTILE ENGAGEMENT",
+/// Render engagement status and the gamelog monitor toggle.
+fn render_monitor(ui: &mut egui::Ui, m: &CombatMetrics, combat: &mut CombatService) {
+    theme::log_watcher_controls(ui, &mut combat.monitoring_active);
+    if m.is_engaged {
+        theme::status_pill(
+            ui,
+            "HOSTILE ENGAGEMENT",
             theme::CARTEL_ALERT,
             Color32::from_rgb(0x2E, 0x10, 0x10),
-        )
-    } else {
-        (
-            "STATUS: STANDBY",
-            theme::STATUS_ONLINE,
-            theme::STATUS_ONLINE_BG,
-        )
-    };
-    theme::status_pill(ui, eng_txt, eng_fg, eng_bg, eng_fg);
-
-    let (mon_txt, mon_fg, mon_bg) = if combat.monitoring_active {
-        (
-            "● WATCHING GAMELOGS",
-            theme::STATUS_ONLINE,
-            theme::STATUS_ONLINE_BG,
-        )
-    } else {
-        ("○ GAMELOGS PAUSED", theme::BONE_MUTED, theme::VOID_PANEL)
-    };
-    let mon_btn = egui::Button::new(RichText::new(mon_txt).color(mon_fg).strong().small())
-        .fill(mon_bg)
-        .stroke(Stroke::new(1.0_f32, mon_fg));
-    if ui.add(mon_btn).clicked() {
-        combat.monitoring_active = !combat.monitoring_active;
+            theme::CARTEL_ALERT,
+        );
     }
-
-    theme::status_pill(
-        ui,
-        &format!(
-            "IN DPS (10s/Peak): {:.0} / {:.0}",
-            m.in_dps_10s, m.peak_in_dps
-        ),
-        theme::CARTEL_ALERT,
-        theme::VOID_PANEL,
-        theme::GRAPHITE_LIGHT,
-    );
-    theme::status_pill(
-        ui,
-        &format!(
-            "OUT DPS (10s/Peak): {:.0} / {:.0}",
-            m.out_dps_10s, m.peak_out_dps
-        ),
-        theme::STATUS_ONLINE,
-        theme::VOID_PANEL,
-        theme::GRAPHITE_LIGHT,
-    );
-    theme::status_pill(
-        ui,
-        &format!(
-            "TOTAL (Dealt/Taken): {} / {}",
-            m.total_out_dmg, m.total_in_dmg
-        ),
-        theme::BONE_WHITE,
-        theme::VOID_PANEL,
-        theme::GRAPHITE_LIGHT,
-    );
-    theme::status_pill(
-        ui,
-        &format!(
-            "REP (10s): +{:.0} / {:.0} HP/s",
-            m.in_rep_10s, m.out_rep_10s
-        ),
-        theme::HUD_CYAN,
-        theme::VOID_PANEL,
-        theme::GRAPHITE_LIGHT,
-    );
-    theme::status_pill(
-        ui,
-        &format!(
-            "CAP (10s): -{:.0} / {:.0} GJ/s",
-            m.in_neut_10s, m.out_neut_10s
-        ),
-        theme::HUD_AMBER,
-        theme::VOID_PANEL,
-        theme::GRAPHITE_LIGHT,
-    );
 }
 
+fn render_metrics(ui: &mut egui::Ui, m: &CombatMetrics) {
+    let metrics = [
+        (
+            "IN DPS",
+            m.in_dps_10s,
+            m.peak_in_dps,
+            theme::CARTEL_ALERT,
+            "Incoming DPS · 10 seconds / peak",
+        ),
+        (
+            "OUT DPS",
+            m.out_dps_10s,
+            m.peak_out_dps,
+            theme::STATUS_ONLINE,
+            "Outgoing DPS · 10 seconds / peak",
+        ),
+        (
+            "Total",
+            m.total_out_dmg as f64,
+            m.total_in_dmg as f64,
+            theme::BONE_WHITE,
+            "Total damage · dealt / taken",
+        ),
+        (
+            "Rep",
+            m.in_rep_10s,
+            m.out_rep_10s,
+            theme::HUD_CYAN,
+            "HP/s · incoming / outgoing · 10 seconds",
+        ),
+        (
+            "Cap",
+            m.in_neut_10s,
+            m.out_neut_10s,
+            theme::HUD_AMBER,
+            "GJ/s · incoming / outgoing neutralization · 10 seconds",
+        ),
+    ];
+    ui.columns(metrics.len(), |cols| {
+        for (col, (label, a, b, color, hint)) in cols.iter_mut().zip(metrics) {
+            let text = format!("{label}  {a:.0} / {b:.0}");
+            col.add_sized(
+                [col.available_width(), theme::CONTROL_HEIGHT],
+                egui::Button::new(RichText::new(&text).size(12.).color(color))
+                    .sense(Sense::hover())
+                    .fill(theme::VOID_PANEL)
+                    .stroke(Stroke::new(1.0_f32, theme::GRAPHITE_LIGHT))
+                    .truncate(),
+            )
+            .on_hover_ui(|ui| {
+                ui.label(hint);
+                ui.label(&text);
+            });
+        }
+    });
+}
 /// Render the right-aligned RESET, Export CSV, and SIMULATE toolbar controls.
 fn render_telemetry_actions(
     ui: &mut egui::Ui,
@@ -308,11 +312,11 @@ fn render_telemetry_bar(
 ) {
     theme::card_frame().show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
-            render_telemetry_pills(ui, m, combat);
+            render_monitor(ui, m, combat);
             render_telemetry_actions(ui, state, combat);
         });
+        render_metrics(ui, m);
 
-        ui.add_space(4.0);
         draw_dps_sparkline(
             ui,
             &m.dps_series_in,
@@ -338,14 +342,17 @@ fn render_telemetry_bar(
 /// Render the 60-second incoming elemental damage profile card.
 fn render_damage_profile_card(ui: &mut egui::Ui, m: &CombatMetrics) {
     theme::card_frame().show(ui, |ui| {
-        ui.set_min_height(170.0);
+        let h = (ui.available_height() * 0.46).clamp(104., 170.);
+        ui.set_min_height(h);
         ui.label(
-            RichText::new("INCOMING DAMAGE PROFILE (60s)")
+            RichText::new("DAMAGE PROFILE (60s)")
                 .color(theme::BONE_WHITE)
                 .strong()
                 .small(),
         );
         ui.separator();
+        ui.spacing_mut().interact_size.y = 16.;
+        ui.spacing_mut().item_spacing.y = 2.;
         damage_bar_row(ui, "EM", m.em_pct, theme::HUD_CYAN);
         damage_bar_row(ui, "Thermal", m.thermal_pct, theme::ARMOR_ORANGE);
         damage_bar_row(ui, "Kinetic", m.kinetic_pct, theme::HULL_GRAY);
@@ -356,7 +363,8 @@ fn render_damage_profile_card(ui: &mut egui::Ui, m: &CombatMetrics) {
 /// Render the top hostile attackers table card.
 fn render_top_attackers_card(ui: &mut egui::Ui, m: &CombatMetrics) {
     theme::card_frame().show(ui, |ui| {
-        ui.set_min_height(170.0);
+        let h = (ui.available_height() * 0.46).clamp(104., 170.);
+        ui.set_min_height(h);
         ui.label(
             RichText::new("TOP HOSTILE ATTACKERS")
                 .color(theme::BONE_WHITE)
@@ -365,10 +373,11 @@ fn render_top_attackers_card(ui: &mut egui::Ui, m: &CombatMetrics) {
         );
         ui.separator();
         theme::well_frame().show(ui, |ui| {
-            ui.set_min_size(egui::vec2(ui.available_width(), 125.0));
+            ui.set_min_size(egui::vec2(ui.available_width(), h - 44.));
             ScrollArea::both()
                 .id_salt("combat_attackers")
-                .max_height(125.0)
+                .min_scrolled_height(40.)
+                .max_height(h - 44.)
                 .show(ui, |ui| {
                     egui::Grid::new("attackers_grid")
                         .striped(true)
@@ -399,10 +408,11 @@ fn render_top_attackers_card(ui: &mut egui::Ui, m: &CombatMetrics) {
 /// Render the 15-second deduplicated active incoming EWAR table card.
 fn render_active_ewar_card(ui: &mut egui::Ui, m: &CombatMetrics) {
     theme::card_frame().show(ui, |ui| {
-        ui.set_min_height(170.0);
+        let h = (ui.available_height() * 0.46).clamp(104., 170.);
+        ui.set_min_height(h);
         ui.label(
             RichText::new(format!(
-                "⚠ ACTIVE INCOMING EWAR (15s) [{}]",
+                "INCOMING EWAR (15s) [{}]",
                 m.active_ewar_rows.len()
             ))
             .color(theme::HUD_AMBER)
@@ -411,10 +421,11 @@ fn render_active_ewar_card(ui: &mut egui::Ui, m: &CombatMetrics) {
         );
         ui.separator();
         theme::well_frame().show(ui, |ui| {
-            ui.set_min_size(egui::vec2(ui.available_width(), 125.0));
+            ui.set_min_size(egui::vec2(ui.available_width(), h - 44.));
             ScrollArea::both()
                 .id_salt("combat_ewar_table")
-                .max_height(125.0)
+                .min_scrolled_height(40.)
+                .max_height(h - 44.)
                 .show(ui, |ui| {
                     egui::Grid::new("ewar_grid")
                         .striped(true)
@@ -580,10 +591,11 @@ fn render_event_stream_table(ui: &mut egui::Ui, combat: &CombatService, stream_h
             });
             ui.separator();
 
-            let v_h = (stream_h - 28.0).max(76.0);
+            let v_h = (stream_h - 32.0).max(16.0);
             let total_rows = combat.structured_feed.len();
             ScrollArea::vertical()
                 .id_salt("combat_stream_grid")
+                .min_scrolled_height(16.)
                 .max_height(v_h)
                 .show_rows(ui, STREAM_ROW_HEIGHT, total_rows, |ui, row_range| {
                     ui.spacing_mut().item_spacing.y = 0.0;
@@ -615,20 +627,21 @@ fn render_event_stream(ui: &mut egui::Ui, state: &mut CombatTabState, combat: &m
                 }
                 ui.add(
                     egui::TextEdit::singleline(&mut state.paste_log_input)
-                        .desired_width(300.0)
-                        .hint_text("Paste gamelog line to test..."),
+                        .desired_width(ui.available_width().clamp(80., 300.))
+                        .hint_text(theme::placeholder("Paste gamelog line to test...")),
                 );
             });
         });
         ui.separator();
 
-        let stream_h = (ui.available_height() - 12.0).max(110.0);
+        let stream_h = (ui.available_height() - 14.0).max(36.0);
         theme::well_frame().show(ui, |ui| {
             ui.set_min_size(egui::vec2(ui.available_width(), stream_h));
             if combat.structured_feed.is_empty() {
+crate::ui::instruments::standby(ui,stream_h,1);
                 ui.label(
                     RichText::new(
-                        "Waiting for EVE Gamelog events. Click WATCHING GAMELOGS or SIMULATE to test.",
+                        "Waiting for EVE Gamelog events. Click Start watching logs or SIMULATE to test.",
                     )
                     .color(theme::BONE_MUTED)
                     .italics()
@@ -644,7 +657,7 @@ fn render_event_stream(ui: &mut egui::Ui, state: &mut CombatTabState, combat: &m
 /// Render Tab 2 (Combat Threat HUD).
 pub fn show(ui: &mut egui::Ui, state: &mut CombatTabState, combat: &mut CombatService) {
     poll_csv_export(state);
-    let m = combat.metrics();
+    let m = combat.metrics_arc();
     render_telemetry_bar(ui, state, combat, &m);
     render_mid_panels(ui, &m);
     render_event_stream(ui, state, combat);

@@ -286,13 +286,15 @@ fn render_input_card(ui: &mut egui::Ui, state: &mut DScanTabState, bus: &EventBu
                 .small()
                 .strong(),
         );
-        let resp = ui.add(
-            egui::TextEdit::multiline(&mut state.raw_input)
-                .desired_width(f32::INFINITY)
-                .desired_rows(6)
+        let resp = theme::bounded_editor(
+ui,
+"directional_scan",
+6,
+ui.available_width(),
+egui::TextEdit::multiline(&mut state.raw_input)
                 .code_editor()
-                .hint_text("Paste raw Directional Scan clipboard rows, '5x Sabre, 3x Muninn', or '8 Muninn'..."),
-        );
+                .hint_text(theme::placeholder("Paste raw Directional Scan clipboard rows, '5x Sabre, 3x Muninn', or '8 Muninn'...")),
+);
         if resp.changed() {
             state.pending_eval_at =
                 Some(Instant::now() + Duration::from_millis(DSCAN_DEBOUNCE_MS));
@@ -357,11 +359,15 @@ fn render_breakdown_table(ui: &mut egui::Ui, state: &DScanTabState) {
         .striped(true)
         .min_col_width(82.0)
         .show(ui, |ui| {
-            ui.label(RichText::new("Ship Class / Category").strong());
-            ui.label(RichText::new("Threat").strong());
-            ui.label(RichText::new("Count").strong());
-            ui.label(RichText::new("Closest").strong());
-            ui.label(RichText::new("Vessel Breakdown (Types & Quantities)").strong());
+            for column in [
+                "Ship Class / Category",
+                "Threat",
+                "Count",
+                "Closest",
+                "Vessel Breakdown (Types & Quantities)",
+            ] {
+                ui.label(RichText::new(column).color(theme::COPPER).strong());
+            }
             ui.end_row();
             for row in &state.cached.class_rows {
                 ui.label(
@@ -418,6 +424,12 @@ fn render_analysis_card(ui: &mut egui::Ui, state: &DScanTabState) {
         let table_h = (ui.available_height() - 10.0).max(160.0);
         theme::well_frame().show(ui, |ui| {
             ui.set_min_size(egui::vec2(ui.available_width(), table_h));
+            if state.raw_input.trim().is_empty()
+                && state.cached.class_rows.is_empty()
+                && state.last_diff.is_none()
+            {
+                crate::ui::instruments::standby(ui, table_h, 2);
+            }
             ScrollArea::both()
                 .id_salt("dscan_table_scroll")
                 .max_height(table_h)

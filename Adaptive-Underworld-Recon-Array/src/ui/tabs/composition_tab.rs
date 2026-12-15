@@ -194,32 +194,46 @@ fn show_fleet_input_card(
     spec: FleetInputCardSpec<'_>,
 ) -> bool {
     let mut changed = false;
-    theme::card_frame().show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(spec.title)
-                    .color(theme::BONE_IVORY)
-                    .small()
-                    .strong(),
+    theme::card_frame()
+        .stroke(egui::Stroke::new(1_f32, spec.pill_fg.gamma_multiply(0.58)))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(spec.title)
+                        .color(spec.pill_fg)
+                        .small()
+                        .strong(),
+                );
+                if !spec.doctrine.is_empty() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        theme::status_pill(
+                            ui,
+                            spec.doctrine,
+                            spec.pill_fg,
+                            spec.pill_bg,
+                            spec.pill_fg,
+                        );
+                    });
+                }
+            });
+            let resp = theme::bounded_editor(
+                ui,
+                spec.title,
+                6,
+                ui.available_width(),
+                egui::TextEdit::multiline(input)
+                    .code_editor()
+                    .hint_text(theme::placeholder(spec.hint)),
             );
-            if !spec.doctrine.is_empty() {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    theme::status_pill(ui, spec.doctrine, spec.pill_fg, spec.pill_bg, spec.pill_fg);
-                });
+            if resp.changed() {
+                changed = true;
             }
+            ui.add(
+                egui::Label::new(RichText::new(spec.summary).color(theme::BONE_MUTED).small())
+                    .truncate(),
+            )
+            .on_hover_text(spec.summary);
         });
-        let resp = ui.add(
-            egui::TextEdit::multiline(input)
-                .desired_width(f32::INFINITY)
-                .desired_rows(5)
-                .code_editor()
-                .hint_text(spec.hint),
-        );
-        if resp.changed() {
-            changed = true;
-        }
-        ui.label(RichText::new(spec.summary).color(theme::BONE_MUTED).small());
-    });
     changed
 }
 
@@ -233,7 +247,7 @@ fn show_fleet_input_columns(ui: &mut egui::Ui, state: &mut CompositionTabState) 
             &mut cols[0],
             &mut state.friendly_input,
             FleetInputCardSpec {
-                title: "Friendly fleet (Fleet window / overview)",
+                title: "Friendly fleet",
                 hint: "Paste friendly hulls — fleet window, overview, intel, or a list.",
                 summary: &state.cached_friendly_summary,
                 doctrine: &state.assessment.friendly.detected_doctrine,
@@ -245,7 +259,7 @@ fn show_fleet_input_columns(ui: &mut egui::Ui, state: &mut CompositionTabState) 
             &mut cols[1],
             &mut state.hostile_input,
             FleetInputCardSpec {
-                title: "Hostile D-scan / overview",
+                title: "Hostile fleet",
                 hint: "Paste hostile D-scan, overview, or intel channel lines.",
                 summary: &state.cached_hostile_summary,
                 doctrine: &state.assessment.hostile.detected_doctrine,
@@ -274,18 +288,20 @@ fn show_tactical_breakdown_table(ui: &mut egui::Ui, state: &CompositionTabState)
     );
 
     theme::well_frame().show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ScrollArea::both()
+        ui.set_min_size(ui.available_size());
+        ScrollArea::vertical()
             .id_salt("comp_table")
-            .max_height(180.0)
+            .min_scrolled_height(26.)
+            .max_height(ui.available_height().max(26.))
             .show(ui, |ui| {
                 egui::Grid::new("comp_delta_grid")
                     .striped(true)
-                    .min_col_width(130.0)
+                    .min_col_width(36.)
+                    .max_col_width((ui.available_width() - 36.) / 4.)
                     .show(ui, |ui| {
-                        ui.label(RichText::new("Role / Category").strong());
-                        ui.label(RichText::new("Friendly (Hulls)").strong());
-                        ui.label(RichText::new("Enemy (Hulls)").strong());
+                        ui.label(RichText::new("Role").strong());
+                        ui.label(RichText::new("Friendly").strong());
+                        ui.label(RichText::new("Hostile").strong());
                         ui.label(RichText::new("Delta").strong());
                         ui.end_row();
                         for item in &state.cached_role_rows {
@@ -310,16 +326,17 @@ fn show_tactical_breakdown_table(ui: &mut egui::Ui, state: &CompositionTabState)
 /// Renders the engagement verdict, tactical notes, and recommended primary calling order.
 fn show_engagement_verdict_panel(ui: &mut egui::Ui, state: &CompositionTabState) {
     ui.label(
-        RichText::new("Engagement assessment & Primary priority")
+        RichText::new("Engagement assessment")
             .color(theme::BONE_IVORY)
             .small()
             .strong(),
     );
     theme::well_frame().show(ui, |ui| {
-        let verdict_h = ui.available_height().max(80.0);
+        let verdict_h = ui.available_height().max(26.0);
         ui.set_min_size(egui::vec2(ui.available_width(), verdict_h));
         ScrollArea::vertical()
             .id_salt("comp_verdict_scroll")
+            .min_scrolled_height(26.)
             .max_height(verdict_h)
             .show(ui, |ui| {
                 ui.label(
@@ -358,12 +375,11 @@ fn show_engagement_verdict_panel(ui: &mut egui::Ui, state: &CompositionTabState)
 pub fn show(ui: &mut egui::Ui, state: &mut CompositionTabState) {
     sync_composition_state(ui, state);
 
-    theme::tab_kicker(ui, "COMPOSITION");
     show_fleet_input_columns(ui, state);
 
     if ui
         .add_sized(
-            egui::vec2(ui.available_width(), 28.0),
+            egui::vec2(ui.available_width(), theme::CONTROL_HEIGHT),
             theme::crimson_button("Auto-Analyze Matchup"),
         )
         .clicked()
@@ -371,6 +387,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut CompositionTabState) {
         state.run_evaluation();
     }
 
-    show_tactical_breakdown_table(ui, state);
-    show_engagement_verdict_panel(ui, state);
+    // Align the results with the two input columns and scroll only overflow.
+    ui.columns(2, |cols| {
+        show_tactical_breakdown_table(&mut cols[0], state);
+        show_engagement_verdict_panel(&mut cols[1], state);
+    });
 }

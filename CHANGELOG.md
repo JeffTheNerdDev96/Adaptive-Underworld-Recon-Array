@@ -1,11 +1,68 @@
 # Changelog — A.U.R.A.
 
 All notable changes to **Adaptive Underworld Recon Array (A.U.R.A.) — Standard Edition** are documented here.
-This edition is in active development as **`v1.0.0-beta`** for launch alongside the Python/AI edition ([A.U.R.A-eve-tool](https://github.com/JeffTheNerdDev96/A.U.R.A-eve-tool)).
+The Standard Edition is currently on **Beta 2** (`v1.0.0-beta-2`). The [Python edition](https://github.com/JeffTheNerdDev96/A.U.R.A-eve-tool) has a separate development cycle.
 
 ---
 
-## [v1.0.0-beta] — In Development
+## [v1.0.0-beta-2] — Current beta
+
+### 2026-12-15
+
+#### Changed
+
+- Capped UI rendering to 144 Hz using a high-resolution frame pacer so high refresh rate monitors stay smooth without excess CPU or GPU usage while keeping idle wake-ups instantaneous.
+- Improved UI rendering efficiency over the initial Beta 2 prototype by batching Intel feed, Fitting module browser, and resource meter draw calls, sharing cached Combat metrics snapshots without per-frame cloning, and rendering Combat DPS sparklines as unified polylines.
+
+#### Fixed
+
+- Replaced literal password fixtures in Mumble authentication unit tests with dynamically constructed test values to clear CodeQL static analysis warnings.
+
+### 2026-12-14
+
+#### Changed
+
+- Adopted a Khizriel-inspired palette of umber panels, copper edges and softer sand text across the main window, menus and dialogs. Settings groups related controls and keeps **Save Settings** visible while scrolling.
+- The six Utilities subtabs now share the main navigation styling, with their own icons, compact labels and copper selection. Tall windows show seven cargo rows.
+- All ten tabs now have drawn icons and a crimson selection with an angled edge. Tab labels shorten as the window narrows. The top bar shows independent Radar and Combat watcher states when space allows.
+- Live Intel Radar highlights threat levels in their own column and adds range markings to the one-jump network. A planetary horizon fills the empty feed. Anokis has a separate rift backdrop behind the chain.
+- Combat, D-Scan, XMPP and VOIP show instrument graphics in empty panes. Reports and messages take their place as data arrives.
+- Fitting now uses segmented CPU, powergrid and calibration meters with amber and red capacity warnings. Combat adds a graph grid, Composition distinguishes the two fleets by color, and Utilities marks the selected subtab with a copper outline.
+- The build generates both space backgrounds locally. The app embeds them alongside the bundled font and draws icons directly in egui.
+- Refreshed the [screenshot gallery](README.md#screenshots) for all ten tools and added four standby and empty views, Settings and a populated Killmail importer.
+
+#### Fixed
+
+- Preserved module and drone quantities when exporting a killmail to EFT and opening it in Fitting.
+- Separated **Auto-Scale to Window** from the **UI Scale** slider in Settings.
+- Aligned the Killmail input and read-only EFT preview. Each pane scrolls independently, with actions below and a shared summary for victim, ship, system, value and damage.
+- Corrected the Map gallery route by plotting it through the normal planner. Missing security ratings now display as `?` instead of `0.0`.
+- Removed the rift behind the empty Combat feed, dimmed the VOIP standby display and changed selected Radar rows to muted olive-brown so threat colors stand out.
+- Both Composition inputs now show six full lines in tall windows. Longer lists still scroll inside each field.
+- Reserved space for the twin slash marks beside Fitting, XMPP and VOIP headings so they stay clear of the text at different scales.
+
+### 2026-12-13
+
+A.U.R.A. has entered **Beta 2**. This phase focuses on reading intel, comparing fits and keeping controls accessible in smaller windows.
+
+#### Changed
+
+- **Workspace** — Added UTC to the system and region bar. The selected tab has a crimson fill and a painted accent. The footer keeps the full name, logo, version, author credit and project links.
+- **Live Intel Radar** — Replaced tall report cards with a compact feed and a one-jump stargate network. Select a row or a node to inspect the latest matching report, or click the system name to open Map. Radar Options adapts to the window and keeps **Done** visible.
+- **Log monitoring** — Radar and Combat now share **Start watching logs** and **Stop watching logs** controls. Amber **STANDBY** and green **ACTIVE** show watcher state. Combat displays **HOSTILE ENGAGEMENT** separately in red.
+- **Combat and Composition** — Aligned the combat metrics, resized charts and tables for smaller displays, and matched the two lower Composition panels. Long pastes scroll inside their fields across the app.
+- **Fitting** — Added a full-width EFT editor, full fitted module and charge names, and a sidebar switch for smaller windows. Grouped headline stats, raw and effective HP, resistances, damage, tank and drone use. Resistance colors match Combat.
+- **Documentation** — Refreshed all ten tab screenshots with example data. Added views of Radar Options, compact Radar, the EFT editor and the lower Fitting panel.
+
+#### Fixed
+
+- Anokis now starts and resets with an empty chain. The first system detected with Auto-Track Local enabled becomes Home if the chain is empty. Loading a saved chain restores its home system.
+- Empty hull fields no longer trigger an unknown-hull warning. Unrecognized names still do.
+- Made field hints translucent and italic, widened the VOIP Tokens field and replaced unsupported tab and connection glyphs with painted indicators.
+
+---
+
+## [v1.0.0-beta] — Previous beta
 
 ### 2026-12-12
 

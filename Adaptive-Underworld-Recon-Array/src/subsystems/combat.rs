@@ -34,7 +34,7 @@ use std::fs::{self, File};
 use std::hash::Hasher;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 /// Elemental damage channel used by EVE Online weapons and resistances.
@@ -1359,7 +1359,7 @@ impl Ord for WindowVolley {
 struct MetricsCache {
     dirty: bool,
     computed_at: Option<Instant>,
-    value: CombatMetrics,
+    value: Arc<CombatMetrics>,
 }
 
 /// Short-lived cache for computed `MiningLedgerSummary` snapshots (250 ms TTL).
@@ -2212,8 +2212,10 @@ impl CombatService {
     }
 
     /// Compute rolling DPS, Peak DPS, lifetime totals, damage profiles, Top Attackers,
-    /// and live 15s Active EWAR rows using EVE UTC timestamps for accurate windowing.
-    pub fn metrics(&self) -> CombatMetrics {
+    /// Compute a cached `Arc<CombatMetrics>` snapshot (rolling 10s/30s/60s DPS,
+    /// repair/neut rates, damage profiles, top attackers, 60s sparklines, and
+    /// live 15s Active EWAR rows) without cloning internal vectors on cache hits.
+    pub fn metrics_arc(&self) -> Arc<CombatMetrics> {
         {
             let cache = self.metrics_cache.borrow();
             if !cache.dirty
@@ -2221,7 +2223,7 @@ impl CombatService {
                     .computed_at
                     .is_some_and(|t| t.elapsed() < Duration::from_millis(250))
             {
-                return cache.value.clone();
+                return Arc::clone(&cache.value);
             }
         }
 
@@ -2240,7 +2242,7 @@ impl CombatService {
         let out_dps_10s = agg.out_10s as f64 / 10.0;
         let is_engaged = in_dps_10s > 0.0 || out_dps_10s > 0.0 || !active_ewar_rows.is_empty();
 
-        let m = CombatMetrics {
+        let m = Arc::new(CombatMetrics {
             in_dps_10s,
             in_dps_30s: agg.in_30s as f64 / 30.0,
             in_dps_60s: agg.in_60s as f64 / 60.0,
@@ -2269,13 +2271,19 @@ impl CombatService {
             dps_series_in: agg.dps_series_in,
             dps_series_out: agg.dps_series_out,
             top_attackers: rank_top_attackers(agg.attacker_map),
-        };
+        });
 
         let mut cache = self.metrics_cache.borrow_mut();
-        cache.value = m.clone();
+        cache.value = Arc::clone(&m);
         cache.computed_at = Some(now);
         cache.dirty = false;
         m
+    }
+
+    /// Compute owned rolling 10s/30s/60s DPS, repair/neut rates, damage profiles,
+    /// and live 15s Active EWAR rows using EVE UTC timestamps for accurate windowing.
+    pub fn metrics(&self) -> CombatMetrics {
+        (*self.metrics_arc()).clone()
     }
 
     /// Apply a batch produced by `CombatLogTailer` (either from a background worker

@@ -381,33 +381,32 @@ fn safe_meter_level(v: f32) -> f32 {
 /// Renders the right-aligned VOIP connection status pill.
 fn show_connection_status_pill(ui: &mut egui::Ui, state: &VoipConnectionState) {
     let (txt, fg, bg) = match state {
-        VoipConnectionState::Disconnected => (
-            "● Offline".to_string(),
-            theme::BONE_MUTED,
-            theme::VOID_PANEL,
-        ),
+        VoipConnectionState::Disconnected => {
+            ("Offline".to_string(), theme::BONE_MUTED, theme::VOID_PANEL)
+        }
         VoipConnectionState::Connecting => (
-            "● Connecting...".to_string(),
+            "Connecting...".to_string(),
             theme::HUD_AMBER,
             theme::VOID_PANEL,
         ),
         VoipConnectionState::Authenticating => (
-            "● Authenticating...".to_string(),
+            "Authenticating...".to_string(),
             theme::HUD_CYAN,
             theme::VOID_PANEL,
         ),
         VoipConnectionState::Connected => (
-            "● Connected (Opus/TLS)".to_string(),
+            "Connected (Opus/TLS)".to_string(),
             theme::STATUS_ONLINE,
             theme::STATUS_ONLINE_BG,
         ),
         VoipConnectionState::Error(e) => (
-            format!("● Error: {}", e),
+            format!("Error: {}", e),
             theme::CARTEL_ALERT,
             theme::CARTEL_CRIMSON_DIM,
         ),
     };
     theme::status_pill(ui, &txt, fg, bg, fg);
+    theme::presence_dot(ui, fg, fg != theme::BONE_MUTED);
 }
 
 /// Renders the Mumble host, port, pilot username, password, and ACL token inputs.
@@ -417,7 +416,7 @@ fn show_session_credentials_row(ui: &mut egui::Ui, state: &mut VoipTabState) {
         ui.add(
             egui::TextEdit::singleline(&mut state.host)
                 .desired_width(170.0)
-                .hint_text("mumble.alliance.net"),
+                .hint_text(theme::placeholder("mumble.alliance.net")),
         );
         ui.label(RichText::new("Port:").small());
         ui.add(egui::DragValue::new(&mut state.port).range(1..=65535));
@@ -425,7 +424,7 @@ fn show_session_credentials_row(ui: &mut egui::Ui, state: &mut VoipTabState) {
         ui.add(
             egui::TextEdit::singleline(&mut state.username)
                 .desired_width(140.0)
-                .hint_text("PilotName"),
+                .hint_text(theme::placeholder("PilotName")),
         );
         ui.label(RichText::new("Password:").small());
         ui.add(
@@ -437,8 +436,8 @@ fn show_session_credentials_row(ui: &mut egui::Ui, state: &mut VoipTabState) {
         ui.add(
             egui::TextEdit::singleline(&mut state.tokens_input)
                 .password(true)
-                .desired_width(120.0)
-                .hint_text("ACL tokens (comma)"),
+                .desired_width(164.0)
+                .hint_text(theme::placeholder("ACL tokens (comma)")),
         );
     });
 }
@@ -451,7 +450,7 @@ fn show_session_actions_row(ui: &mut egui::Ui, state: &mut VoipTabState, voip: &
         ui.add(
             egui::TextEdit::singleline(&mut state.auto_channel)
                 .desired_width(ch_w)
-                .hint_text("Fleet 1 / Alpha (auto-join, blank for root)"),
+                .hint_text(theme::placeholder("Fleet 1 / Alpha (auto-join, blank for root)")),
         );
         ui.checkbox(&mut state.allow_self_signed, "Allow Self-Signed TLS")
             .on_hover_text("WARNING: Disables TLS certificate verification. Only enable for trusted alliance self-signed Mumble servers (MITM risk).");
@@ -559,9 +558,9 @@ fn show_channel_tree_row(
             let is_cur = *id == voip.current_channel_id;
             let indent = "  ".repeat((*depth).min(8));
             let label = if *user_count > 0 {
-                format!("{}📁 {} ({})", indent, name, user_count)
+                format!("{}{} ({})", indent, name, user_count)
             } else {
-                format!("{}📁 {}", indent, name)
+                format!("{}{}", indent, name)
             };
             ui.horizontal(|ui| {
                 let resp = ui.selectable_label(is_cur, label);
@@ -585,11 +584,11 @@ fn show_channel_tree_row(
         } => {
             let indent = "  ".repeat((*depth).min(8));
             let (icon, color) = if *is_speaking {
-                ("🔊", theme::STATUS_ONLINE)
+                ("[TX]", theme::STATUS_ONLINE)
             } else if Some(*session) == voip.self_session {
-                ("★", theme::HUD_CYAN)
+                ("[You]", theme::HUD_CYAN)
             } else {
-                ("•", theme::BONE_IVORY)
+                ("-", theme::BONE_IVORY)
             };
             ui.add(
                 egui::Label::new(
@@ -718,23 +717,23 @@ fn ptt_button_label(voip: &VoipService, mode: VoipTxMode) -> &'static str {
     match mode {
         VoipTxMode::Ptt => {
             if voip.ptt_active {
-                "🎙 TRANSMITTING (HOLD)"
+                "TRANSMITTING (HOLD)"
             } else {
-                "🎙 Hold to Talk"
+                "Hold to Talk"
             }
         }
         VoipTxMode::Vad => {
             if voip.is_transmitting {
-                "🎙 VOICE ACTIVE (TX)"
+                "VOICE ACTIVE (TX)"
             } else {
-                "🎙 Voice Activation Ready"
+                "Voice Activation Ready"
             }
         }
         VoipTxMode::OpenMic => {
             if voip.self_mute || voip.self_deaf {
-                "🎙 Open Mic (Muted)"
+                "Open Mic (Muted)"
             } else {
-                "🎙 OPEN MIC LIVE"
+                "OPEN MIC LIVE"
             }
         }
     }
@@ -745,7 +744,10 @@ fn show_ptt_and_mute_row(ui: &mut egui::Ui, voip: &mut VoipService, config: &App
     ui.horizontal(|ui| {
         let ptt_w = (ui.available_width() - 140.0).max(120.0);
         let ptt_lbl = ptt_button_label(voip, config.voip_tx_mode);
-        let ptt_btn = ui.add_sized(egui::vec2(ptt_w, 28.0), theme::crimson_button(ptt_lbl));
+        let ptt_btn = ui.add_sized(
+            egui::vec2(ptt_w, theme::CONTROL_HEIGHT),
+            theme::crimson_button(ptt_lbl),
+        );
         if config.voip_tx_mode == VoipTxMode::Ptt {
             let global_held = voip.state == VoipConnectionState::Connected
                 && is_global_ptt_key_pressed(&config.voip_ptt_key);
@@ -760,7 +762,7 @@ fn show_ptt_and_mute_row(ui: &mut egui::Ui, voip: &mut VoipService, config: &App
         if ui
             .selectable_label(
                 voip.self_mute,
-                if voip.self_mute { "🔇 Muted" } else { "Mute" },
+                if voip.self_mute { "Muted" } else { "Mute" },
             )
             .clicked()
         {
@@ -769,11 +771,7 @@ fn show_ptt_and_mute_row(ui: &mut egui::Ui, voip: &mut VoipService, config: &App
         if ui
             .selectable_label(
                 voip.self_deaf,
-                if voip.self_deaf {
-                    "🔕 Deaf"
-                } else {
-                    "Deafen"
-                },
+                if voip.self_deaf { "Deaf" } else { "Deafen" },
             )
             .clicked()
         {
@@ -906,12 +904,7 @@ fn show_channels_and_controls(
 ) {
     theme::card_frame().show(ui, |ui| {
         ui.set_min_height(ui.available_height());
-        ui.label(
-            RichText::new("Channels & Pilots (double-click to join)")
-                .color(theme::BONE_WHITE)
-                .strong()
-                .small(),
-        );
+        theme::readout(ui, "Channels & Pilots (double-click to join)");
 
         show_channel_tree_well(ui, state, voip);
         show_tx_mode_row(ui, state, voip, config);
@@ -925,12 +918,7 @@ fn show_channels_and_controls(
 /// Renders the channel text header with Clear View and Demo Msg controls.
 fn show_chat_header_row(ui: &mut egui::Ui, state: &mut VoipTabState, voip: &mut VoipService) {
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("Channel Text")
-                .color(theme::BONE_WHITE)
-                .strong()
-                .small(),
-        );
+        theme::readout(ui, "Channel Text");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.add(theme::slate_button("Clear View")).clicked() {
                 voip.text_messages.clear();
@@ -980,6 +968,7 @@ fn show_chat_messages_well(ui: &mut egui::Ui, state: &mut VoipTabState, voip: &V
     theme::well_frame().show(ui, |ui| {
         ui.set_min_size(egui::vec2(ui.available_width(), chat_h));
         if voip.text_messages.is_empty() && voip.logs.is_empty() {
+crate::ui::instruments::standby(ui,chat_h,9);
             ui.label(
                 RichText::new("VOIP ready (48 kHz Pure-Rust Opus). Enter alliance Mumble host and pilot name to connect.")
                     .color(theme::BONE_MUTED)
@@ -1023,7 +1012,9 @@ fn show_chat_compose_row(ui: &mut egui::Ui, state: &mut VoipTabState, voip: &mut
         let resp = ui.add(
             egui::TextEdit::singleline(&mut state.chat_input)
                 .desired_width(w)
-                .hint_text("Message active channel... (Enter to send)"),
+                .hint_text(theme::placeholder(
+                    "Message active channel... (Enter to send)",
+                )),
         );
         if (ui.add(theme::crimson_button("Send")).clicked()
             || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))))
@@ -1052,7 +1043,7 @@ fn show_teamspeak_dialog(ctx: &egui::Context, state: &mut VoipTabState) {
         return;
     }
     let mut open = true;
-    egui::Window::new("Open in TeamSpeak")
+    theme::dialog(ctx, "Open in TeamSpeak")
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
@@ -1093,7 +1084,7 @@ fn show_teamspeak_form(ui: &mut egui::Ui, state: &mut VoipTabState) {
             ui.add(
                 egui::TextEdit::singleline(&mut state.teamspeak_host)
                     .desired_width(260.0)
-                    .hint_text("ts.example.com"),
+                    .hint_text(theme::placeholder("ts.example.com")),
             );
             ui.end_row();
 
@@ -1105,7 +1096,7 @@ fn show_teamspeak_form(ui: &mut egui::Ui, state: &mut VoipTabState) {
             ui.add(
                 egui::TextEdit::singleline(&mut state.teamspeak_channel)
                     .desired_width(260.0)
-                    .hint_text("Optional name or numeric ID"),
+                    .hint_text(theme::placeholder("Optional name or numeric ID")),
             );
             ui.end_row();
         });
@@ -1185,4 +1176,29 @@ pub fn show(
     });
 
     show_teamspeak_dialog(ui.ctx(), state);
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    #[test]
+    fn token_hint_fits_credentials_row() {
+        let ctx = egui::Context::default();
+        theme::apply_angel_cartel_theme(&ctx);
+        let mut state = VoipTabState::default();
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1360., 840.),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .show(ctx, |ui| show_session_credentials_row(ui, &mut state));
+            },
+        );
+        assert!(output.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(t) if t.galley.text()=="ACL tokens (comma)" && shape.clip_rect.contains_rect(t.visual_bounding_rect()))));
+    }
 }

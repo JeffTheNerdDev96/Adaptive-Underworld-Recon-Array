@@ -4,7 +4,8 @@
 
 | Version | Supported | Edition | Runtime | Architecture |
 | :--- | :--- | :--- | :--- | :--- |
-| `1.0.0-beta` | Yes | Standard Edition (Rust, no AI) | Native | 64-bit |
+| `1.0.0-beta-2` | Yes | Standard Edition (Rust, no AI) | Native | 64-bit |
+| `1.0.0-beta` | No (superseded by `1.0.0-beta-2`) | Standard Edition (Rust, no AI) | Native | 64-bit |
 | [A.U.R.A-eve-tool](https://github.com/JeffTheNerdDev96/A.U.R.A-eve-tool) | Yes | Python edition with the AI copilot | Python 3.12+ | 64-bit |
 
 ---
@@ -62,7 +63,7 @@ The app does the following outside its own files:
 - **Polls one key.** When the VOIP tab is connected in push-to-talk mode, the app checks whether your chosen push-to-talk key is held, including while another window has focus. It checks only that key, and it does not record keystrokes. Choose `None (UI Button Only)` to turn this off.
 - **Starts external programs on macOS and Linux** for notifications and clipboard reading: `osascript`, `pbpaste`, `notify-send`, and `wl-paste`, `xclip`, or `xsel`. On Windows it calls the Windows API directly. The notification text contains intel and XMPP message text.
 - **Opens links in your browser** only when you click them.
-- **Opens TeamSpeak join links** in the installed TeamSpeak client only when you click **Open TeamSpeak** in the VOIP tab. A.U.R.A. does not connect to TeamSpeak, does not include passwords or tokens in the link, and does not store server credentials.
+- **Opens TeamSpeak join links** in the installed TeamSpeak client only when you click **Open in TeamSpeak...** in the VOIP tab. A.U.R.A. does not connect to TeamSpeak, does not include passwords or tokens in the link, and does not store server credentials.
 
 ---
 

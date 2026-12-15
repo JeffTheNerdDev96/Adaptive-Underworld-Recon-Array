@@ -48,6 +48,12 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
+/// Maximum UI frame rate (Hz) enforced by [`FramePacer`] so high-refresh monitors
+/// (240 Hz / 360 Hz) or rapid input bursts stay smooth without burning excess CPU/GPU.
+pub const MAX_UI_FPS: u32 = 144;
+/// Minimum interval between consecutive UI frames (~6.944 ms for 144 Hz).
+pub const MIN_FRAME_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / MAX_UI_FPS as u64);
+
 /// Reference window width (in OS logical points) that the UI layout is designed around.
 pub const BASE_WINDOW_WIDTH: f32 = 1360.0;
 /// Reference window height (in OS logical points) that the UI layout is designed around.
@@ -532,6 +538,130 @@ pub enum ActiveTab {
     Voip,
 }
 
+/// Hard frame-rate pacer that caps UI rendering to [`MAX_UI_FPS`] (144 Hz).
+///
+/// Uses a reusable high-resolution waitable timer on Windows (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`)
+/// so sub-7 ms sleeps stay accurate without changing the system-wide timer tick or busy-spinning.
+/// When the app has been idle for at least [`MIN_FRAME_INTERVAL`], [`Self::pace`] returns immediately
+/// with zero added input latency.
+struct FramePacer {
+    min_interval: Duration,
+    last_frame: Option<Instant>,
+    #[cfg(windows)]
+    timer_handle: *mut std::ffi::c_void,
+}
+
+#[cfg(windows)]
+mod win_timer {
+    use std::ffi::c_void;
+    use std::time::Duration;
+
+    const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+    const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateWaitableTimerExW(
+            lp_timer_attributes: *const c_void,
+            lp_timer_name: *const u16,
+            dw_flags: u32,
+            dw_desired_access: u32,
+        ) -> *mut c_void;
+        fn SetWaitableTimer(
+            h_timer: *mut c_void,
+            lp_due_time: *const i64,
+            l_period: i32,
+            pfn_completion_routine: *const c_void,
+            lp_arg_to_completion_routine: *const c_void,
+            f_resume: i32,
+        ) -> i32;
+        fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    pub(super) fn create() -> *mut c_void {
+        // SAFETY: Passing null security attributes and null name requests an unnamed local
+        // high-resolution waitable timer; kernel32 returns null on failure, which callers handle.
+        unsafe {
+            CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            )
+        }
+    }
+
+    pub(super) fn sleep(handle: *mut c_void, duration: Duration) {
+        if handle.is_null() {
+            std::thread::sleep(duration);
+            return;
+        }
+        // Negative 100-nanosecond intervals specify a relative wait time for SetWaitableTimer.
+        let ticks = (duration.as_nanos() / 100).max(1).min(i64::MAX as u128) as i64;
+        let due_time = -ticks;
+        // SAFETY: `handle` is a valid non-null handle created by `CreateWaitableTimerExW` and
+        // `due_time` points to an initialized stack `i64` for the duration of the call.
+        let ok = unsafe {
+            SetWaitableTimer(handle, &due_time, 0, std::ptr::null(), std::ptr::null(), 0)
+        };
+        if ok != 0 {
+            // SAFETY: `handle` is a valid waitable timer armed by `SetWaitableTimer` above.
+            unsafe {
+                WaitForSingleObject(handle, INFINITE);
+            }
+        } else {
+            std::thread::sleep(duration);
+        }
+    }
+
+    pub(super) fn close(handle: *mut c_void) {
+        if !handle.is_null() {
+            // SAFETY: `handle` was returned by `CreateWaitableTimerExW` and is closed once in Drop.
+            unsafe {
+                CloseHandle(handle);
+            }
+        }
+    }
+}
+
+impl FramePacer {
+    fn new(min_interval: Duration) -> Self {
+        Self {
+            min_interval,
+            last_frame: None,
+            #[cfg(windows)]
+            timer_handle: win_timer::create(),
+        }
+    }
+
+    /// Sleeps only the remaining fraction of `min_interval` if the previous frame started
+    /// less than `min_interval` ago, then stamps the current frame start time.
+    fn pace(&mut self) {
+        let now = Instant::now();
+        if let Some(last) = self.last_frame {
+            let elapsed = now.saturating_duration_since(last);
+            if elapsed < self.min_interval {
+                let remaining = self.min_interval - elapsed;
+                #[cfg(windows)]
+                win_timer::sleep(self.timer_handle, remaining);
+                #[cfg(not(windows))]
+                std::thread::sleep(remaining);
+            }
+        }
+        self.last_frame = Some(Instant::now());
+    }
+}
+
+#[cfg(windows)]
+impl Drop for FramePacer {
+    fn drop(&mut self) {
+        win_timer::close(self.timer_handle);
+        self.timer_handle = std::ptr::null_mut();
+    }
+}
+
 /// Root `eframe` application state owning all subsystems, tab UI states, and worker handles.
 pub struct AuraApp {
     footer_logo: egui::TextureHandle,
@@ -565,6 +695,7 @@ pub struct AuraApp {
     cached_header_sys: String,
     cached_header_text: String,
     zoom_sync_pending: bool,
+    frame_pacer: FramePacer,
 }
 
 /// Formats the top-bar telemetry string (`Current System: ...`) for a pilot system name.
@@ -722,6 +853,7 @@ impl AuraApp {
             cached_header_sys: String::new(),
             cached_header_text: String::new(),
             zoom_sync_pending: false,
+            frame_pacer: FramePacer::new(MIN_FRAME_INTERVAL),
         }
     }
 
@@ -818,11 +950,7 @@ impl AuraApp {
                     self.config.current_system = loc.clone();
                     self.update_map_location(&loc);
                     if self.wh_ui.auto_track_local {
-                        let next_id = self
-                            .wh_ui
-                            .chain
-                            .track_pilot_jump(&loc, self.wh_ui.selected_node_id);
-                        self.wh_ui.selected_node_id = next_id;
+                        self.wh_ui.track_local(&loc);
                     }
                 }
 
@@ -1055,6 +1183,10 @@ impl AuraApp {
         if self.cached_header_text.is_empty() || self.cached_header_sys != self.intel.pilot_system {
             self.cached_header_sys.clone_from(&self.intel.pilot_system);
             self.cached_header_text = current_system_header_text(&self.intel.pilot_system);
+            if let Some((_, system)) = eve_map().lookup_system_view(&self.intel.pilot_system) {
+                self.cached_header_text.push_str("  ·  ");
+                self.cached_header_text.push_str(system.region);
+            }
         }
         &self.cached_header_text
     }
@@ -1067,29 +1199,31 @@ impl AuraApp {
             .frame(
                 egui::Frame::NONE
                     .fill(theme::VOID_GRAY)
-                    .inner_margin(egui::Margin::symmetric(12, 8)),
+                    .inner_margin(egui::Margin::symmetric(12, 6)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    let pill_width = (ui.available_width() - 196.0).max(120.0);
-                    egui::Frame::NONE
-                        .fill(theme::BURNT_IRON)
-                        .stroke(Stroke::new(1.0_f32, theme::BURNT_IRON_BORDER))
-                        .inner_margin(egui::Margin::symmetric(14, 6))
-                        .corner_radius(CornerRadius::same(14))
-                        .show(ui, |ui| {
-                            ui.set_min_width(pill_width);
-                            ui.set_max_width(pill_width);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(self.header_telemetry_text())
-                                        .color(theme::BONE_IVORY)
-                                        .size(13.0),
-                                )
-                                .truncate(),
-                            );
-                        });
-
+                    let w = ui.available_width();
+                    let compact = w < 945.;
+                    ui.label(
+                        RichText::new(chrono::Utc::now().format("%H:%M:%S UTC").to_string())
+                            .monospace()
+                            .size(15.)
+                            .color(theme::COPPER),
+                    );
+                    ctx.request_repaint_after(std::time::Duration::from_secs(1));
+                    ui.separator();
+                    let status_width = if compact { 0. } else { 226. };
+                    let label = RichText::new(self.header_telemetry_text())
+                        .size(13.5)
+                        .color(theme::BONE_WHITE);
+                    ui.add_sized(
+                        [
+                            (ui.available_width() - 202. - status_width).max(90.),
+                            theme::CONTROL_HEIGHT,
+                        ],
+                        egui::Label::new(label).truncate(),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let credits_btn = egui::Button::new(
                             RichText::new("Credits")
@@ -1100,7 +1234,7 @@ impl AuraApp {
                         )
                         .fill(theme::VOID_PANEL)
                         .stroke(Stroke::new(1.0_f32, theme::GRAPHITE_LIGHT))
-                        .min_size(egui::vec2(82.0, 28.0));
+                        .min_size(egui::vec2(82.0, theme::CONTROL_HEIGHT));
                         if ui.add(credits_btn).clicked() {
                             self.show_credits_modal = true;
                         }
@@ -1114,18 +1248,50 @@ impl AuraApp {
                         )
                         .fill(theme::VOID_PANEL)
                         .stroke(Stroke::new(1.0_f32, theme::GRAPHITE_LIGHT))
-                        .min_size(egui::vec2(86.0, 28.0));
+                        .min_size(egui::vec2(86.0, theme::CONTROL_HEIGHT));
                         if ui.add(settings_btn).clicked() {
                             self.show_settings_modal = true;
+                        }
+                        if !compact {
+                            for (label, live) in [
+                                ("COMBAT", self.combat.monitoring_active),
+                                ("RADAR", self.intel.monitoring_active),
+                            ] {
+                                ui.separator();
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} {}",
+                                        label,
+                                        if live { "LIVE" } else { "OFF" }
+                                    ))
+                                    .monospace()
+                                    .size(12.)
+                                    .color(if live {
+                                        theme::STATUS_ONLINE
+                                    } else {
+                                        theme::BONE_MUTED
+                                    }),
+                                );
+                                theme::presence_dot(
+                                    ui,
+                                    if live {
+                                        theme::STATUS_ONLINE
+                                    } else {
+                                        theme::HUD_AMBER
+                                    },
+                                    live,
+                                );
+                            }
                         }
                     });
                 });
 
                 let rect = ui.max_rect();
+                super::instruments::rail(ui, rect.bottom() + 5., -1.);
                 ui.painter().line_segment(
                     [
-                        egui::pos2(rect.left() - 12.0, rect.bottom() + 7.0),
-                        egui::pos2(rect.right() + 12.0, rect.bottom() + 7.0),
+                        egui::pos2(rect.left() - 12.0, rect.bottom() + 5.0),
+                        egui::pos2(rect.right() + 12.0, rect.bottom() + 5.0),
                     ],
                     Stroke::new(1.5_f32, theme::CARTEL_CRIMSON),
                 );
@@ -1142,6 +1308,7 @@ impl AuraApp {
             )
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
+                super::instruments::rail(ui, rect.top() - 7., 1.);
                 ui.painter().line_segment(
                     [
                         egui::pos2(rect.left() - 14.0, rect.top() - 7.0),
@@ -1155,20 +1322,25 @@ impl AuraApp {
                         self.footer_logo.id(),
                         egui::vec2(26.0, 26.0),
                     )));
+                    let compact = ui.available_width() < 920.;
                     ui.label(
                         RichText::new("Adaptive Underworld Recon Array (A.U.R.A.)")
                             .family(theme::orbitron_family().clone())
-                            .size(14.0)
+                            .size(if compact { 10. } else { 14. })
                             .color(theme::BONE_WHITE)
                             .strong(),
                     );
-                    ui.add_space(10.0);
+                    ui.add_space(4.0);
                     ui.label(
-                        RichText::new(format!("Standard Edition v{}", version::APP_VERSION))
-                            .color(theme::HUD_AMBER)
-                            .size(12.5),
+                        RichText::new(if compact {
+                            format!("v{}", version::APP_VERSION)
+                        } else {
+                            format!("Standard Edition v{}", version::APP_VERSION)
+                        })
+                        .color(theme::HUD_AMBER)
+                        .size(12.5),
                     );
-                    ui.add_space(10.0);
+                    ui.add_space(4.0);
                     ui.label(
                         RichText::new("By JeffTheNerdDev96")
                             .color(theme::BONE_MUTED)
@@ -1182,7 +1354,7 @@ impl AuraApp {
                                 .size(12.5),
                             format!("{}/issues", version::REPO_URL),
                         );
-                        ui.add_space(10.0);
+                        ui.add_space(4.0);
                         ui.hyperlink_to(
                             RichText::new("GitHub")
                                 .color(theme::CARTEL_VERMILION)
@@ -1207,7 +1379,7 @@ impl AuraApp {
                 egui::Frame::NONE
                     .fill(theme::BURNT_IRON)
                     .stroke(Stroke::new(1.0_f32, theme::BURNT_IRON_BORDER))
-                    .inner_margin(egui::Margin::same(12))
+                    .inner_margin(egui::Margin::same(8))
                     .corner_radius(CornerRadius {
                         nw: 0,
                         ne: 6,
@@ -1216,13 +1388,13 @@ impl AuraApp {
                     })
                     .show(ui, |ui| {
                         ui.set_min_size(ui.available_size());
-                        ui.spacing_mut().item_spacing.y = 6.0;
+                        ui.spacing_mut().item_spacing.y = 4.0;
                         self.show_active_tab_content(ui);
                     });
             });
     }
 
-    /// Renders the horizontally scrollable 10-tab strip with a vermilion top accent on the active tab.
+    /// Renders the adaptive 10-tab strip with a vermilion top accent on the active tab.
     fn show_tab_strip(&mut self, ui: &mut egui::Ui) {
         let tabs = [
             (ActiveTab::Intel, "Live Intel Radar"),
@@ -1237,59 +1409,8 @@ impl AuraApp {
             (ActiveTab::Voip, "VOIP"),
         ];
 
-        ui.spacing_mut().item_spacing.x = 4.0;
-        ui.spacing_mut().item_spacing.y = 0.0;
-        egui::ScrollArea::horizontal()
-            .id_salt("aura_main_tabs_scroll")
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    for (tab, label) in tabs {
-                        let selected = self.active_tab == tab;
-                        let fill = if selected {
-                            theme::BURNT_IRON
-                        } else {
-                            theme::BURNT_IRON_DARK
-                        };
-                        let stroke = if selected {
-                            Stroke::new(1.0_f32, theme::BURNT_IRON_BORDER)
-                        } else {
-                            Stroke::new(1.0_f32, theme::GRAPHITE)
-                        };
-                        let text_col = if selected {
-                            theme::BONE_WHITE
-                        } else {
-                            theme::BONE_IVORY
-                        };
-                        let btn = egui::Button::new(
-                            RichText::new(label).color(text_col).size(13.0).strong(),
-                        )
-                        .fill(fill)
-                        .stroke(stroke)
-                        .corner_radius(CornerRadius {
-                            nw: 6,
-                            ne: 6,
-                            sw: 0,
-                            se: 0,
-                        })
-                        .min_size(egui::vec2(64.0, 32.0));
-                        let resp = ui.add(btn);
-                        if selected {
-                            let r = resp.rect;
-                            ui.painter().line_segment(
-                                [
-                                    egui::pos2(r.left() + 3.0, r.top() + 1.0),
-                                    egui::pos2(r.right() - 3.0, r.top() + 1.0),
-                                ],
-                                Stroke::new(2.5_f32, theme::CARTEL_VERMILION),
-                            );
-                        }
-                        if resp.clicked() {
-                            self.active_tab = tab;
-                        }
-                    }
-                });
-            });
+        ui.spacing_mut().item_spacing.y = 0.;
+        super::instruments::tabs(ui, tabs, &mut self.active_tab);
     }
 
     /// Dispatches rendering to the currently selected tab module.
@@ -1371,7 +1492,7 @@ impl AuraApp {
                             });
                             ui.label(RichText::new(&toast.body).color(theme::BONE_WHITE).small());
                         });
-                    ui.add_space(4.0);
+                    ui.add_space(10.0);
                 }
             });
         if let Some(idx) = dismiss_idx {
@@ -1386,22 +1507,29 @@ impl AuraApp {
         }
         let mut open = true;
         let mut close_after_save = false;
-        egui::Window::new("A.U.R.A. Settings")
+        theme::dialog(ctx, "A.U.R.A. Settings")
             .open(&mut open)
             .resizable(false)
+            .default_width(540.)
+            .default_pos(ctx.screen_rect().center() - egui::vec2(270., 205.))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt("aura_settings_modal_scroll")
-                    .max_height(520.0)
+                    .max_height((ctx.screen_rect().height() - 115.).clamp(100., 520.))
                     .show(ui, |ui| {
-                        self.show_settings_intel_rows(ui, ctx);
+                        theme::card_frame().show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            theme::readout(ui, "LOGS & CHANNELS");
+                            self.show_settings_intel_rows(ui, ctx);
+                        });
                         self.show_settings_alert_and_display_rows(ui, ctx);
-                        ui.add_space(6.0);
-                        if ui.add(theme::crimson_button("Save Settings")).clicked() {
-                            let _ = self.config.save();
-                            close_after_save = true;
-                        }
                     });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(theme::crimson_button("Save Settings")).clicked() {
+                        let _ = self.config.save();
+                        close_after_save = true;
+                    }
+                });
             });
         if !open || close_after_save {
             self.intel.ttl_minutes = self.config.intel_ttl_minutes;
@@ -1412,7 +1540,7 @@ impl AuraApp {
 
     /// Renders the EVE logs directory, TTL/hops/multibox, channel filter, and keyword settings rows.
     fn show_settings_intel_rows(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("EVE Logs Directory:");
             ui.add(egui::TextEdit::singleline(&mut self.config.eve_logs_dir).desired_width(280.0));
             let picking = self.settings_folder_rx.is_some();
@@ -1431,7 +1559,7 @@ impl AuraApp {
                 });
             }
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Intel TTL (minutes):");
             ui.add(egui::DragValue::new(&mut self.config.intel_ttl_minutes).range(1..=120));
             ui.label("Alert Hops:");
@@ -1439,7 +1567,7 @@ impl AuraApp {
             ui.label("Multibox Clients:");
             ui.add(egui::DragValue::new(&mut self.config.max_multibox_clients).range(1..=32));
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Channel Filter:");
             egui::ComboBox::from_id_salt("settings_ch_filter")
                 .selected_text(self.config.channel_filter_mode.label())
@@ -1449,13 +1577,15 @@ impl AuraApp {
                         ui.selectable_value(&mut self.config.channel_filter_mode, m, m.label());
                     }
                 });
+        });
+        ui.horizontal(|ui| {
             ui.label("Character:");
             ui.add(
                 egui::TextEdit::singleline(&mut self.config.monitored_character)
-                    .desired_width(110.0),
+                    .desired_width(230.0),
             );
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Custom Keywords:");
             ui.add(
                 egui::TextEdit::singleline(&mut self.config.custom_intel_channels)
@@ -1466,65 +1596,80 @@ impl AuraApp {
 
     /// Renders alert thresholds, notification toggles, UI scaling, chime volume, and VoIP PTT key rows.
     fn show_settings_alert_and_display_rows(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.horizontal(|ui| {
-            ui.label("Alert Min Level:");
-            egui::ComboBox::from_id_salt("settings_alert_min")
-                .selected_text(&self.config.alert_min_level)
-                .width(100.0)
-                .show_ui(ui, |ui| {
-                    for lvl in ["LOW", "ELEVATED", "HIGH", "CRITICAL"] {
-                        ui.selectable_value(&mut self.config.alert_min_level, lvl.to_string(), lvl);
-                    }
-                });
-            ui.label("Debounce (s):");
-            ui.add(egui::DragValue::new(&mut self.config.alert_debounce_sec).range(0..=120));
-            ui.checkbox(&mut self.config.feed_in_range_only, "In-Range Only");
-            ui.checkbox(&mut self.config.feed_hide_system_clears, "Hide CLR");
-        });
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut self.config.alert_sound_enabled, "Audio Alert Chimes");
-            ui.checkbox(
-                &mut self.config.desktop_alerts_enabled,
-                "Desktop Notifications",
-            );
-        });
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut self.config.auto_ui_scale, "Auto-Scale to Window")
-                .on_hover_text(
-                    "Automatically scale the UI proportionally to the window dimensions",
+        theme::card_frame().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            theme::readout(ui, "ALERTS & FILTERS");
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Alert Min Level:");
+                egui::ComboBox::from_id_salt("settings_alert_min")
+                    .selected_text(&self.config.alert_min_level)
+                    .width(100.0)
+                    .show_ui(ui, |ui| {
+                        for lvl in ["LOW", "ELEVATED", "HIGH", "CRITICAL"] {
+                            ui.selectable_value(
+                                &mut self.config.alert_min_level,
+                                lvl.to_string(),
+                                lvl,
+                            );
+                        }
+                    });
+                ui.label("Debounce (s):");
+                ui.add(egui::DragValue::new(&mut self.config.alert_debounce_sec).range(0..=120));
+                ui.checkbox(&mut self.config.feed_in_range_only, "In-Range Only");
+                ui.checkbox(&mut self.config.feed_hide_system_clears, "Hide CLR");
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut self.config.alert_sound_enabled, "Audio Alert Chimes");
+                ui.checkbox(
+                    &mut self.config.desktop_alerts_enabled,
+                    "Desktop Notifications",
                 );
-            ui.label("UI Scale:");
-            ui.add(
-                egui::Slider::new(&mut self.config.ui_scale, 0.75..=1.75)
-                    .step_by(0.05)
-                    .suffix("x"),
-            );
-            ui.label(
-                RichText::new(format!("({:.0}%)", ctx.zoom_factor() * 100.0))
-                    .color(theme::BONE_MUTED)
-                    .small(),
-            );
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Alert Volume:");
+                ui.add(egui::Slider::new(&mut self.config.alert_volume_pct, 0..=100).suffix("%"));
+                if ui.add(theme::slate_button("Test Chime")).clicked() {
+                    crate::core::alerts::play_alert_tone(
+                        AlertTone::IntelWarning,
+                        self.config.alert_volume_pct,
+                    );
+                }
+            });
         });
-        ui.horizontal(|ui| {
-            ui.label("Alert Volume:");
-            ui.add(egui::Slider::new(&mut self.config.alert_volume_pct, 0..=100).suffix("%"));
-            if ui.add(theme::slate_button("Test Chime")).clicked() {
-                crate::core::alerts::play_alert_tone(
-                    AlertTone::IntelWarning,
-                    self.config.alert_volume_pct,
+        theme::card_frame().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            theme::readout(ui, "DISPLAY & PUSH TO TALK");
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut self.config.auto_ui_scale, "Auto-Scale to Window")
+                    .on_hover_text(
+                        "Automatically scale the UI proportionally to the window dimensions",
+                    );
+                ui.add_space(8.);
+                ui.separator();
+                ui.add_space(8.);
+                ui.label("UI Scale:");
+                ui.add(
+                    egui::Slider::new(&mut self.config.ui_scale, 0.75..=1.75)
+                        .step_by(0.05)
+                        .suffix("x"),
                 );
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label("Global VOIP PTT Key:");
-            egui::ComboBox::from_id_salt("settings_ptt_key")
-                .selected_text(&self.config.voip_ptt_key)
-                .width(160.0)
-                .show_ui(ui, |ui| {
-                    for &k in PTT_KEY_OPTIONS {
-                        ui.selectable_value(&mut self.config.voip_ptt_key, k.to_string(), k);
-                    }
-                });
+                ui.label(
+                    RichText::new(format!("({:.0}%)", ctx.zoom_factor() * 100.0))
+                        .color(theme::BONE_MUTED)
+                        .small(),
+                );
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Global VOIP PTT Key:");
+                egui::ComboBox::from_id_salt("settings_ptt_key")
+                    .selected_text(&self.config.voip_ptt_key)
+                    .width(160.0)
+                    .show_ui(ui, |ui| {
+                        for &k in PTT_KEY_OPTIONS {
+                            ui.selectable_value(&mut self.config.voip_ptt_key, k.to_string(), k);
+                        }
+                    });
+            });
         });
     }
 
@@ -1534,7 +1679,7 @@ impl AuraApp {
             return;
         }
         let mut open = true;
-        egui::Window::new("About & Credits — A.U.R.A.")
+        theme::dialog(ctx,"About & Credits — A.U.R.A.")
             .open(&mut open)
             .resizable(true)
             .default_size([520.0, 420.0])
@@ -1555,19 +1700,19 @@ impl AuraApp {
                     ui.separator();
                     ui.label("Adaptive Underworld Recon Array is an unofficial, offline-first EVE Online tactical companion built in 100% Pure Rust with zero ESI calls, zero cloud telemetry, and zero AI/LLM dependencies.");
                     ui.add_space(8.0);
-                    ui.label(RichText::new("Community Inspirations & Data Sources").color(theme::HUD_AMBER).strong());
+                    theme::readout(ui,"Community Inspirations & Data Sources");
                     ui.label("• Tactical & Fitting Inspiration: RIFT, PYFA, dscan.info, Tripwire, Pathfinder, Wanderer");
                     ui.label("• Map & Static Data Export (SDE): CCP Games SDE & Fuzzwork Enterprises");
                     ui.label("• Communications Specifications: XMPP Standards Foundation (RFC 6120/6121, XEP-0045/0048/0199/0280) & The Mumble Project (Protobuf + Opus)");
                     ui.label("• Typography: Orbitron Display Font (SIL Open Font License 1.1)");
                     ui.add_space(8.0);
-                    ui.label(RichText::new("Rust Ecosystem Crates").color(theme::HUD_AMBER).strong());
+                    theme::readout(ui,"Rust Ecosystem Crates");
                     ui.label("• GUI & Rendering: eframe / egui / rfd");
                     ui.label("• Serialization & Data: pure-Rust binary SDE / serde / serde_json / regex / chrono / directories");
                     ui.label("• Concurrency & Networking: crossbeam-channel / native-tls / zeroize");
                     ui.label("• Audio & Voice: cpal / rusty-opus (pure-Rust Opus VoIP codec)");
                     ui.add_space(8.0);
-                    ui.label(RichText::new("Legal & Trademark Notice").color(theme::HUD_AMBER).strong());
+                    theme::readout(ui,"Legal & Trademark Notice");
                     ui.label("EVE Online, the EVE logo, and all associated logos, designs, artwork, and game mechanics are intellectual property of Fenris Creations / CCP Games. A.U.R.A. is an unofficial, fan-made open-source tool with zero affiliation or endorsement.");
                 });
             });
@@ -1644,6 +1789,7 @@ impl eframe::App for AuraApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.frame_pacer.pace();
         self.update_responsive_zoom(ctx);
         self.poll_subsystems(ctx);
 
@@ -1701,5 +1847,39 @@ mod tests {
     #[test]
     fn current_system_header_text_empty() {
         assert_eq!(current_system_header_text(""), "Current System: Unknown");
+    }
+
+    #[test]
+    fn frame_pacer_caps_burst_at_144_hz() {
+        let mut pacer = FramePacer::new(MIN_FRAME_INTERVAL);
+        let frames = 12_u32;
+        let start = Instant::now();
+        for _ in 0..frames {
+            pacer.pace();
+        }
+        let elapsed = start.elapsed();
+        let min_expected = MIN_FRAME_INTERVAL * (frames - 1);
+        assert!(
+            elapsed >= min_expected.saturating_sub(Duration::from_millis(2)),
+            "12 paced frames completed too fast: {elapsed:?} < {min_expected:?}"
+        );
+        // Guard against coarse 15.6 ms OS timer overshoot (11 * 15.6 ms ≈ 172 ms).
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "12 paced frames overshot 144 Hz target excessively: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn frame_pacer_zero_delay_when_idle() {
+        let mut pacer = FramePacer::new(MIN_FRAME_INTERVAL);
+        pacer.pace();
+        std::thread::sleep(MIN_FRAME_INTERVAL + Duration::from_millis(4));
+        let start = Instant::now();
+        pacer.pace();
+        assert!(
+            start.elapsed() < Duration::from_millis(2),
+            "idle wake-up should not sleep"
+        );
     }
 }

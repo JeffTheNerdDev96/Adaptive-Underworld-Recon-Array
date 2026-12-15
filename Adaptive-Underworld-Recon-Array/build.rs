@@ -23,6 +23,9 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
+#[path = "src/ui/sky_asset.rs"]
+mod sky_asset;
+
 fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=assets/brand/app_icon.png");
@@ -34,6 +37,8 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let out_dir = PathBuf::from(env::var("OUT_DIR")?);
 
+    println!("cargo:rerun-if-changed=src/ui/sky_asset.rs");
+    sky_asset::bake(&out_dir)?;
     compile_app_icon(&out_dir)?;
     compile_footer_logo(&out_dir)?;
     compile_eve_map(&out_dir)?;

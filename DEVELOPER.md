@@ -6,6 +6,10 @@ The Standard Edition is a Rust application built with `eframe`/`egui`. It makes 
 
 ---
 
+## Screenshot workflow
+
+The local Windows helper `tools/capture_screenshots.ps1` builds a separate copy under `tools/beta-gallery/` with fictional inputs from `tools/gallery_frame.rs`. Both files are local and git-ignored. The production crate contains no screenshot mode. Review the PNGs for personal paths, credentials and real messages before copying the selected captures to `docs/assets/`.
+
 ## Repository Layout
 
 ```text
@@ -17,11 +21,11 @@ The Standard Edition is a Rust application built with `eframe`/`egui`. It makes 
 ├── docs/assets/                    # Screenshots used in README.md
 ├── tools/                          # Local build, release, screenshot, CI, lint, and test/debug tooling (git-ignored; not production source)
 │   ├── build_release.ps1           # Windows build, Authenticode signing, packaging, and checksums
-│   ├── capture_screenshots.ps1     # Regenerates README screenshots in docs/assets/
+│   ├── capture_screenshots.ps1     # Stages screenshots for review in tools/beta-gallery/
 │   └── test-debug/                 # Standalone test suite and debug CLI (`aura-debug`)
 └── Adaptive-Underworld-Recon-Array/
     ├── Cargo.toml                  # Crate manifest (package: aura-rust, binary: aura)
-    ├── build.rs                    # Compile-time binary SDE compiler & 64×64 RGBA icon generator
+    ├── build.rs                    # Builds data tables, icons and space backgrounds
     ├── assets/
     │   ├── brand/                  # app_icon.png, app_icon.ico, aura_mark.png
     │   └── fonts/                  # Orbitron-wght.ttf and its OFL license
@@ -56,10 +60,20 @@ The Standard Edition is a Rust application built with `eframe`/`egui`. It makes 
     │   └── ui/
     │       ├── app.rs              # Main window: header, tab bar, settings, credits, toasts
     │       ├── theme.rs            # Colors, button styles, Orbitron font
+    │       ├── instruments.rs      # Navigation, cached textures, meters and standby graphics
+    │       ├── sky_asset.rs        # Build-time procedural artwork
     │       └── tabs/               # One file per tab (10 tabs)
 ```
 
 ---
+
+## Offline visuals
+
+`build.rs` compiles `src/ui/sky_asset.rs` as a build module. It generates two 1024 x 512 RGB images in `OUT_DIR` using deterministic noise and geometry. The compiler embeds `curse.rgb` and `rift.rgb` with `include_bytes!`. Keep the generator in source control and leave the generated files in the build directory.
+
+`src/ui/instruments.rs` loads each texture on first use and caches its handle in the egui context. It draws the tab icons, dial markings and segmented meters with the egui painter. `src/ui/theme.rs` embeds `assets/fonts/Orbitron-wght.ttf` and uses the bundled egui fallback fonts.
+
+With dependencies cached, run `cargo build --offline --locked` and `cargo test --offline --locked` from the crate directory. Check both empty and populated views when changing standby graphics. Keep text and controls clear of the decoration at compact widths.
 
 ## Embedded Data
 
