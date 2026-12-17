@@ -154,7 +154,15 @@ Run these from the repository root. They build from source, so Rust (`cargo`) mu
 
 None of the scripts needs administrator rights, except `--install-deps` on Linux and `--system` on macOS if the folder is not writable. The Windows uninstall keeps your settings.
 
-On Windows, double-click `release\installers\install-windows.cmd` in your local checkout. It runs `install-windows.ps1` with a process-only execution policy and keeps build errors visible. If `link.exe` is missing, the script can use an installed GNU Rust toolchain matching the active MSVC version and architecture. For this release on x64, install it with `rustup toolchain install 1.100.1-x86_64-pc-windows-gnu`, or install Visual Studio Build Tools with **Desktop development with C++**.
+**Windows PowerShell** can block direct execution of `install-windows.ps1` before installation starts. If you see “running scripts is disabled,” double-click `install-windows.cmd` or run this from the repository root in PowerShell.
+
+```powershell
+.\release\installers\install-windows.cmd -DesktopShortcut
+```
+
+The launcher runs the adjacent PowerShell script with a process-only execution policy and keeps errors visible. Your user and machine policies stay unchanged.
+
+If `link.exe` is missing, the script can use an installed GNU Rust toolchain matching the active MSVC version and architecture. For this release on x64, install it with `rustup toolchain install 1.100.1-x86_64-pc-windows-gnu`, or install Visual Studio Build Tools with **Desktop development with C++**.
 
 ### Portable mode
 

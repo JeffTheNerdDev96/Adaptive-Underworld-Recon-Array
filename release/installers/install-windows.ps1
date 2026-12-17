@@ -6,13 +6,14 @@
     Per-user installation into %LOCALAPPDATA%\Programs\AURA-Standard (no Administrator
     privileges required). Creates a Start Menu shortcut, optional Desktop shortcut,
     and Windows Installed Apps (Add/Remove Programs) entry.
+    If Windows PowerShell reports that running scripts is disabled, run the
+    adjacent install-windows.cmd from PowerShell. It accepts the same switches.
 
 .EXAMPLE
     .\release\installers\install-windows.cmd
-    .\release\installers\install-windows.ps1
-    .\release\installers\install-windows.ps1 -DesktopShortcut
-    .\release\installers\install-windows.ps1 -SkipBuild
-    .\release\installers\install-windows.ps1 -Uninstall
+    .\release\installers\install-windows.cmd -DesktopShortcut
+    .\release\installers\install-windows.cmd -SkipBuild
+    .\release\installers\install-windows.cmd -Uninstall
 #>
 [CmdletBinding()]
 param(
